@@ -8,6 +8,16 @@ import (
 )
 
 type Store struct{ DB *sql.DB }
+
+// AdminSyncConfig describes administrator accounts that should be promoted
+// from the application configuration during server startup.
+// SyncAdmins only promotes accounts; it never removes administrator access.
+type AdminSyncConfig struct {
+	Usernames     []string
+	UserIDs       []int64
+	SyncOnStartup bool
+}
+
 type DatabaseConfig struct {
 	Driver, DSN  string
 	MaxOpenConns int
@@ -46,6 +56,61 @@ func OpenWithConfig(c DatabaseConfig) (*Store, error) {
 	return s, nil
 }
 func (s *Store) Close() error { return s.DB.Close() }
+
+// CountUsers returns the total number of registered users.
+func (s *Store) CountUsers() (int64, error) {
+	if s == nil || s.DB == nil {
+		return 0, fmt.Errorf("store database is not initialized")
+	}
+
+	var count int64
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count users: %w", err)
+	}
+	return count, nil
+}
+
+// SyncAdmins promotes configured users when startup synchronization is
+// enabled. It deliberately does not demote users omitted from the config.
+func (s *Store) SyncAdmins(c AdminSyncConfig) error {
+	if !c.SyncOnStartup {
+		return nil
+	}
+	if s == nil || s.DB == nil {
+		return fmt.Errorf("store database is not initialized")
+	}
+
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin admin synchronization: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, id := range c.UserIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE users SET is_admin=1 WHERE id=?`, id); err != nil {
+			return fmt.Errorf("promote configured admin user id %d: %w", id, err)
+		}
+	}
+
+	for _, username := range c.Usernames {
+		username = strings.TrimSpace(username)
+		if username == "" {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE users SET is_admin=1 WHERE username=? COLLATE NOCASE`, username); err != nil {
+			return fmt.Errorf("promote configured admin username %q: %w", username, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit admin synchronization: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) init() error {
 	schema := []string{
 		`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,display_name TEXT,bio TEXT DEFAULT '',avatar_url TEXT DEFAULT '',presence INTEGER DEFAULT 0,is_admin INTEGER DEFAULT 0,created_at INTEGER)`,
