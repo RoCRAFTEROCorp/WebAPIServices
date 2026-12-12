@@ -789,6 +789,17 @@ authentication does not require a global `TOKEN_SECRET`. This build supports onl
 `auth.mode: "opaque_db"`; other authentication modes are rejected instead of being
 silently ignored. The ATPF, ATPM, and ATXM format handlers currently support version 1.
 
+`altoriaplay.groups` controls group creation and defaults:
+- `default_config.join_policy`: `open`, `invite_only`, or `closed`.
+- `default_config.max_members`: default membership cap for newly created groups.
+- `max_groups_per_user`: maximum groups one account may own (default 20; `0` disables the limit).
+- `max_members_limit`: upper bound accepted by group settings updates (default 10,000).
+
+Groups support optional `icon_url` and `cover_url` fields at creation and in owner settings.
+They are URL references (HTTP or HTTPS, maximum 2,048 characters); image hosting and
+upload storage remain the responsibility of the client/platform deployment. Existing
+SQLite databases receive additive `icon_url` and `cover_url` columns automatically.
+
 `altoriaplay.presence_codes` controls the accepted numeric values for the `online`,
 `in_studio`, and `in_game` states. Codes must be unique positive integers; the API
 rejects values that are not configured. Omitting the map restores the defaults 1, 2,
@@ -1133,7 +1144,7 @@ the same file.
 
 ## 13 · API surface
 
-All API responses are in English. All authenticated routes require
+All API error messages begin with an uppercase letter. All API responses are in English. All authenticated routes require
 `Authorization: Bearer <token>`.
 
 ### RoCRAFTERO AI Assistant
@@ -1210,10 +1221,31 @@ All API responses are in English. All authenticated routes require
 | POST | /altoriaplay-service/posts/{id}/replies | Reply to a post |
 | PATCH | /altoriaplay-service/forums/{id}/settings | Update forum settings (admin) |
 | GET | /altoriaplay-service/groups | List groups |
-| POST | /altoriaplay-service/groups | Create a group |
+| POST | /altoriaplay-service/groups | Create a group; optional `icon_url` and `cover_url` can be supplied in the creation body |
 | GET | /altoriaplay-service/groups/{id} | Group details + members |
-| PATCH | /altoriaplay-service/groups/{id}/config | Update config (owner) |
+| PATCH | /altoriaplay-service/groups/{id}/config | Update join policy/member cap (owner) |
+| PATCH | /altoriaplay-service/groups/{id}/settings | Update name, description, icon URL, and cover URL (owner) |
+| POST | /altoriaplay-service/groups/{id}/leave | Leave a group (owners cannot leave) |
 | POST | /altoriaplay-service/groups/{id}/join | Join a group |
+| POST | /altoriaplay-service/groups/{id}/leave | Leave a group (non-owners) |
+
+Group creation accepts `name`, `description`, `icon_url`, and `cover_url`. Example:
+
+```json
+{
+  "name": "Builders",
+  "description": "A place for creators.",
+  "icon_url": "https://cdn.example.com/groups/builders-icon.png",
+  "cover_url": "https://cdn.example.com/groups/builders-cover.jpg"
+}
+```
+
+The group list and detail responses include `icon_url` and `cover_url`. Owners update
+the group identity with `PATCH .../groups/{id}/settings` using the same four fields.
+The `PATCH .../groups/{id}/config` endpoint continues to accept a `config_json` object
+with `join_policy` and `max_members`. Image URLs must be absolute HTTP(S) URLs with a
+host; empty URLs clear the corresponding image. A group owner cannot leave their own
+group; ownership transfer is not implemented yet.
 | GET | /altoriaplay-service/chats | Chats the user is in |
 | POST | /altoriaplay-service/chats/dm | Open a 1:1 chat (friends only) |
 | POST | /altoriaplay-service/chats/group | Create a group chat |

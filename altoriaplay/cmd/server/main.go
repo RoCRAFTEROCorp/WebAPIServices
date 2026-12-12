@@ -141,9 +141,11 @@ func run() error {
 
 	// Groups and group chat.
 	mux.Handle("GET /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.ListGroups(st)))
-	mux.Handle("POST /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.CreateGroup(st, authMgr, cfg.AltoriaPlay.Groups.DefaultConfig)))
+	mux.Handle("POST /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.CreateGroup(st, authMgr, cfg.AltoriaPlay.Groups.DefaultConfig, cfg.AltoriaPlay.Groups.MaxGroupsPerUser)))
 	mux.Handle("GET /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.GetGroup(st)))
-	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config", gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config", gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr, cfg.AltoriaPlay.Groups.MaxMembersLimit)))
+	mux.Handle("PATCH /altoriaplay-service/groups/{id}/settings", gate(f.Groups, "groups", handlers.UpdateGroupSettings(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/leave", gate(f.Groups, "groups", handlers.LeaveGroup(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/groups/{id}/join", gate(f.Groups, "groups", handlers.JoinGroup(st, authMgr)))
 
 	// Chat.

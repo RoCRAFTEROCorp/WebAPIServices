@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"altoriaplay/internal/auth"
 	"altoriaplay/internal/store"
@@ -24,7 +26,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
+func capitalizeMessage(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return msg
+	}
+	r, size := utf8.DecodeRuneInString(msg)
+	return string(unicode.ToUpper(r)) + msg[size:]
+}
+
 func errJSON(w http.ResponseWriter, status int, msg string) {
+	msg = capitalizeMessage(msg)
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 

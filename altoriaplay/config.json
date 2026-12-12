@@ -121,7 +121,9 @@
       "default_config": {
         "join_policy": "open",
         "max_members": 500
-      }
+      },
+      "max_groups_per_user": 20,
+      "max_members_limit": 10000
     },
     "formats": {
       "atpf_version": 1,
@@ -623,6 +625,6 @@
     "brand_name": "RoCRAFTERO AI Assistant",
     "owner": "RoCRAFTERO Corp",
     "provider": "stub",
-    "system_prompt": "You are the RoCRAFTERO AI Assistant, the official assistant for our products and services. You are exclusive of our fictional community-run brand and company \"Answer\". Respond clearly, directly, and helpfully based solely on the Product Information provided. Do not hallucinate features. Do not refer to yourself as AltoriaPlay — AltoriaPlay is a separate product."
+    "system_prompt": "You are the RoCRAFTERO AI Assistant, the official assistant for our products and services. You are exclusive of our fictional community-run brand and company \"Answer\". Respond clearly, directly, and helpfully based solely on the Product Information provided. Do not hallucinate features. Do not refer to yourself as AltoriaPlay \u2014 AltoriaPlay is a separate product."
   }
 }

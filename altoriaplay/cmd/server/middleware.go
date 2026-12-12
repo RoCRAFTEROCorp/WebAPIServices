@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type rateEntry struct {
@@ -160,6 +162,11 @@ func withAPIBodyLimits(globalLimit, defaultLimit, assistantLimit, catalogLimit, 
 }
 
 func writeErrorJSON(w http.ResponseWriter, status int, message string) {
+	message = strings.TrimSpace(message)
+	if message != "" {
+		r, size := utf8.DecodeRuneInString(message)
+		message = string(unicode.ToUpper(r)) + message[size:]
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)

@@ -163,6 +163,40 @@ func (s *Store) init() error {
 			return err
 		}
 	}
+
+	// Additive migrations keep existing SQLite installations compatible.
+	for _, column := range []struct{ name, definition string }{
+		{"icon_url", "TEXT NOT NULL DEFAULT ''"},
+		{"cover_url", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		rows, err := s.DB.Query(`PRAGMA table_info(groups)`)
+		if err != nil {
+			return fmt.Errorf("inspect groups schema: %w", err)
+		}
+		found := false
+		for rows.Next() {
+			var cid, notnull, pk int
+			var name, typ string
+			var defaultValue any
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &defaultValue, &pk); err != nil {
+				rows.Close()
+				return fmt.Errorf("read groups schema: %w", err)
+			}
+			if name == column.name {
+				found = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if !found {
+			if _, err := s.DB.Exec(`ALTER TABLE groups ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+				return fmt.Errorf("migrate groups.%s: %w", column.name, err)
+			}
+		}
+	}
 	indexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)`,

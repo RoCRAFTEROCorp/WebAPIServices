@@ -125,7 +125,9 @@ type ForumsConfig struct {
 }
 
 type GroupsConfig struct {
-	DefaultConfig map[string]any `json:"default_config"`
+	DefaultConfig    map[string]any `json:"default_config"`
+	MaxGroupsPerUser int            `json:"max_groups_per_user"`
+	MaxMembersLimit  int            `json:"max_members_limit"`
 }
 
 type FormatsConfig struct {
@@ -170,7 +172,7 @@ func Defaults() Config {
 			Catalog:       CatalogConfig{AllowedAssetTypes: DefaultCatalogAssetTypes(), MaxAssetBytes: 50 << 20},
 			Avatar:        AvatarConfig{Enabled: true, MaxWearItems: 25, DefaultBodyColors: DefaultBodyColors(), Categories: DefaultAvatarCategories()},
 			Forums:        ForumsConfig{DefaultSettings: map[string]any{"locked": false, "allow_replies": true}},
-			Groups:        GroupsConfig{DefaultConfig: map[string]any{"join_policy": "open", "max_members": 500}},
+			Groups:        GroupsConfig{DefaultConfig: map[string]any{"join_policy": "open", "max_members": 500}, MaxGroupsPerUser: 20, MaxMembersLimit: 10000},
 			Formats:       FormatsConfig{ATPFVersion: 1, ATPMVersion: 1, ATXMVersion: 1},
 		},
 		AIAssistant: AIAssistantConfig{
@@ -334,6 +336,15 @@ func (c *Config) Validate() error {
 		if key != "locked" && key != "allow_replies" {
 			return fmt.Errorf("altoriaplay.forums.default_settings contains unsupported key %q", key)
 		}
+	}
+	if c.AltoriaPlay.Groups.MaxGroupsPerUser < 0 || c.AltoriaPlay.Groups.MaxGroupsPerUser > 10000 {
+		return fmt.Errorf("altoriaplay.groups.max_groups_per_user must be between 0 and 10000")
+	}
+	if c.AltoriaPlay.Groups.MaxMembersLimit <= 0 {
+		c.AltoriaPlay.Groups.MaxMembersLimit = 10000
+	}
+	if c.AltoriaPlay.Groups.MaxMembersLimit > 10000 {
+		return fmt.Errorf("altoriaplay.groups.max_members_limit cannot exceed 10000")
 	}
 	if c.AltoriaPlay.Groups.DefaultConfig == nil {
 		c.AltoriaPlay.Groups.DefaultConfig = map[string]any{"join_policy": "open", "max_members": 500}
