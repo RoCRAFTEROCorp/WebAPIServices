@@ -94,24 +94,18 @@ go test ./...
 ### Run on Linux / macOS
 
 ```bash
-export TOKEN_SECRET="$(openssl rand -hex 32)"
 go run ./cmd/server
 ```
 
 ### Run on Windows (PowerShell)
 
 ```powershell
-$bytes = New-Object byte[] 32
-$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-$rng.GetBytes($bytes)
-$env:TOKEN_SECRET = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-$rng.Dispose()
-
 go run .\cmd\server
 ```
 
-`TOKEN_SECRET` is required. Use a securely generated value of at least 32 random bytes
-and keep it private. Do not commit production secrets to source control.
+The current authentication implementation uses opaque, cryptographically random session
+tokens stored in the database. It does not use JWT signing, so `TOKEN_SECRET` is not
+required by this version of the server. Do not add a placeholder secret to `config.json`.
 
 The default listener is `:8080`, and the default SQLite database path is
 `./altoria.db`. The server loads `./config.json` when it is present; if the file is
@@ -173,14 +167,12 @@ routes are under `/ai-assistant-service/`.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CONFIG_PATH` | `./config.json` | Config file path |
-| `TOKEN_SECRET` | Required | Secret used by the authentication manager |
 | `LISTEN` | `config.json` value (`:8080`) | HTTP listen address override |
 | `DB_PATH` | `config.json` value (`./altoria.db`) | Database DSN/path override |
 | `DB_DRIVER` | `config.json` value (`sqlite`) | Database driver override |
 
 For deployment, place the server binary and `config.json` in the same working directory,
-set `TOKEN_SECRET` through the service manager or secret store, and ensure the process
-can write to the directory containing the SQLite database.
+and ensure the process can write to the directory containing the SQLite database.
 
 ## 3 · Studio Engine — prerequisites
 
@@ -602,12 +594,13 @@ dist/
     └── config.json
 ```
 
-Run from the directory containing `config.json`, and set `TOKEN_SECRET` in the
-process environment before starting the server:
+Run from the directory containing `config.json`. No `TOKEN_SECRET` environment variable
+is required by the current opaque-session implementation.
+
+Linux:
 
 ```bash
 cd dist/linux
-export TOKEN_SECRET="$(openssl rand -hex 32)"
 ./altoriaplay-server
 ```
 
@@ -615,7 +608,6 @@ PowerShell:
 
 ```powershell
 Set-Location .\dist\windows
-# Set TOKEN_SECRET using the secure random-byte example in section 2.
 .\altoriaplay-server.exe
 ```
 
@@ -709,7 +701,6 @@ Group=altoriaplay
 WorkingDirectory=/opt/altoriaplay
 Environment=CONFIG_PATH=/opt/altoriaplay/config.json
 Environment=DB_PATH=/var/lib/altoriaplay/altoria.db
-Environment=TOKEN_SECRET=replace-with-64-hex-chars
 ExecStart=/opt/altoriaplay/altoriaplay-server
 Restart=on-failure
 RestartSec=5s
@@ -737,7 +728,6 @@ nssm set AltoriaPlay AppDirectory "C:\AltoriaPlay"
 nssm set AltoriaPlay AppEnvironmentExtra `
     "CONFIG_PATH=C:\AltoriaPlay\config.json" `
     "DB_PATH=C:\AltoriaPlay\altoria.db" `
-    "TOKEN_SECRET=<64-hex-chars>"
 nssm set AltoriaPlay Start SERVICE_AUTO_START
 nssm start AltoriaPlay
 ```
@@ -785,7 +775,7 @@ and the platform can never leak into each other.
 
 Precedence (highest wins):
 
-Environment variables — LISTEN, DB_PATH, DB_DRIVER, TOKEN_SECRET, CONFIG_PATH
+Environment variables — LISTEN, DB_PATH, DB_DRIVER, CONFIG_PATH
 
 Values already in the platform_settings DB table (edited via the admin API)
 
@@ -793,8 +783,9 @@ config.json
 
 Hard-coded defaults in internal/config/config.go
 
-Secrets (`TOKEN_SECRET`, future `AI_API_KEY`) are only read from env, never from
-config.json, so the file can safely be committed to version control.
+Future secrets such as `AI_API_KEY` should be supplied through the process environment
+or a secret manager, never committed to `config.json`. The current opaque-session
+authentication does not require a global `TOKEN_SECRET`.
 
 ## 9 · Feature flags
 
@@ -936,7 +927,7 @@ revoke refuses on config-protected users or on the caller themselves.
 
 ```bash
 rm -f altoria.db
-TOKEN_SECRET=$(openssl rand -hex 32) go run ./cmd/server &
+go run ./cmd/server &
 
 curl -sX POST http://localhost:8080/altoriaplay-service/auth/register \
   -d '{"username":"alice","email":"alice@example.com","password":"hunter22"}'
@@ -1149,7 +1140,7 @@ out of source code and logs.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| TOKEN_SECRET env var is required | Env var not set | export TOKEN_SECRET=$(openssl rand -hex 32) |
+| `TOKEN_SECRET` env var is required | An older/stale executable is running | Rebuild from the current source; opaque database-backed sessions in this version do not require `TOKEN_SECRET`. |
 | `Physics backend: Built-in` (expected Jolt) | Jolt Physics was not detected | Check the `find_package(Jolt CONFIG)` output during CMake configuration; add the Jolt installation prefix to `CMAKE_PREFIX_PATH`, then re-run CMake. |
 | `Network backend: TCP` (expected ENet) | ENet was not detected | Install the ENet development package and its `pkg-config` metadata (for example `libenet-dev` on Debian/Ubuntu), then re-run CMake. |
 | `listen on <port> failed` | The requested port is already in use or cannot be bound | Choose another port, or stop the process currently using that port. |

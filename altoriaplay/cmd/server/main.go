@@ -19,11 +19,6 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	secret := os.Getenv("TOKEN_SECRET")
-	if secret == "" {
-		log.Fatal("TOKEN_SECRET env var is required")
-	}
-
 	st, err := store.OpenWithConfig(store.DatabaseConfig{
 		Driver:       cfg.Database.Driver,
 		DSN:          cfg.Database.DSN,
@@ -57,7 +52,7 @@ func main() {
 			cfg.AltoriaPlay.Admin.Usernames, cfg.AltoriaPlay.Admin.UserIDs)
 	}
 
-	authMgr := auth.New(secret, time.Duration(cfg.Auth.TokenTTLHours)*time.Hour)
+	authMgr := auth.New(time.Duration(cfg.Auth.TokenTTLHours) * time.Hour)
 
 	f := cfg.AltoriaPlay.Features
 	ai := cfg.AIAssistant

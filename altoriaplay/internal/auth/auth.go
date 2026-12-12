@@ -11,7 +11,10 @@ import (
 
 type Manager struct{ ttl time.Duration }
 
-func New(_ string, ttl time.Duration) *Manager {
+// New creates the opaque database-backed session manager. Session tokens are
+// generated with crypto/rand and persisted in the database, so this manager
+// does not require a global token-signing secret.
+func New(ttl time.Duration) *Manager {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
