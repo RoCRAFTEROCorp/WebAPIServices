@@ -101,7 +101,149 @@ runs in headless mode (useful for CI and scripted publishing).
 | libcurl | HTTP publishing to the AltoriaPlay API | Yes |
 | Vulkan loader (+ optional SDK) | Preferred rendering backend | Optional — falls back to OpenGL |
 | OpenGL 4.5 + GLFW 3.3+ | Fallback rendering backend | Optional — falls back to headless |
-| Jolt Physics, ENet | Physics + networking (planned) | Not yet wired |
+| Jolt Physics | Optional production physics backend | Optional |
+| ENet | Optional production networking backend | Optional |
+
+## Physics + networking dependencies (optional)
+
+Altoria Studio can use Jolt Physics and ENet when they are available at CMake
+configuration time. Both dependencies are optional. If either library is missing,
+the Studio uses its built-in fallback, so the project can still be built without
+installing them.
+
+| Library | Enables | Detection |
+| --- | --- | --- |
+| **Jolt Physics** | Production-grade rigid-body physics | `find_package(Jolt CONFIG)` |
+| **ENet** | Reliable UDP networking | `pkg-config enet` |
+
+The active backends are printed to the console at startup. For example, when the
+optional libraries are not detected:
+
+```text
+Physics backend: Built-in
+Network backend: TCP
+```
+
+When the corresponding optional libraries are detected, the output reports
+`Jolt` and `ENet` instead.
+
+The built-in physics implementation supports spheres and axis-aligned bounding
+boxes (AABBs), gravity, ground collision, and impulse-based collision resolution.
+This is sufficient for demonstration scenes and editor previews.
+
+The built-in networking implementation uses non-blocking TCP with length-prefixed
+message framing. ENet provides the optional reliable UDP networking backend.
+
+### Installing the optional libraries
+
+**Debian / Ubuntu**
+
+```bash
+sudo apt update
+sudo apt install -y libenet-dev
+```
+
+Jolt Physics can be built from source:
+
+```bash
+git clone https://github.com/jrouwe/JoltPhysics.git
+cd JoltPhysics/Build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTARGET_HELLO_WORLD=OFF
+cmake --build build -j"$(nproc)"
+sudo cmake --install build
+```
+
+**Fedora**
+
+```bash
+sudo dnf install enet-devel
+```
+
+**Arch Linux**
+
+```bash
+sudo pacman -S enet
+```
+
+**Windows (vcpkg)**
+
+```bat
+C:\vcpkg\vcpkg install enet:x64-windows
+```
+
+Jolt Physics is not available through the vcpkg installation command shown above.
+Build it from source and make its CMake package configuration available through
+`CMAKE_PREFIX_PATH`.
+
+After installing either dependency, configure the Studio again and rebuild it:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+```
+
+When CMake detects the libraries, its configuration output should include the
+corresponding messages:
+
+```text
+-- Altoria: Jolt Physics found, enabling Jolt backend
+-- Altoria: ENet found, enabling ENet backend
+```
+
+### Trying the new modules
+
+Run the physics demonstration:
+
+```bash
+./build/altoria-studio --physics-demo
+```
+
+Example output when the built-in physics backend is active:
+
+```text
+Physics backend: Built-in
+After 10s:
+  ball y = 0.500 (expected ~0.5)
+  box  y = 0.500
+```
+
+Start a networking server in one terminal:
+
+```bash
+./build/altoria-studio --network-server 7777
+```
+
+Example server output:
+
+```text
+Network backend: TCP
+Listening on :7777 — Ctrl+C to stop
+```
+
+Connect from a second terminal:
+
+```bash
+./build/altoria-studio --network-connect 127.0.0.1:7777
+```
+
+Example client output:
+
+```text
+Network backend: TCP
+[msg] hello from Altoria Studio
+```
+
+The exact output may differ depending on which optional libraries were detected
+and how the application reports its startup status.
+
+### Which backend is active?
+
+| Console output | Meaning |
+| --- | --- |
+| `Physics backend: Jolt` | Jolt Physics was detected and linked. |
+| `Physics backend: Built-in` | The built-in physics fallback is active. |
+| `Network backend: ENet` | ENet was detected and linked. |
+| `Network backend: TCP` | The built-in TCP networking fallback is active. |
 
 ## 4 · Studio Engine — build on Linux
 
@@ -996,6 +1138,10 @@ if (!result.ok) {
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | TOKEN_SECRET env var is required | Env var not set | export TOKEN_SECRET=$(openssl rand -hex 32) |
+| `Physics backend: Built-in` (expected Jolt) | Jolt Physics was not detected | Check the `find_package(Jolt CONFIG)` output during CMake configuration; add the Jolt installation prefix to `CMAKE_PREFIX_PATH`, then re-run CMake. |
+| `Network backend: TCP` (expected ENet) | ENet was not detected | Install `libenet-dev` on Debian/Ubuntu or run `vcpkg install enet:x64-windows` on Windows, then re-run CMake. |
+| `listen on <port> failed` | The requested port is already in use or cannot be bound | Choose another port, or stop the process currently using that port. |
+| `connect failed` | The server is not running or the host/port is incorrect | Confirm that the server is listening and that the client is using the correct host and port. |
 | open store: … no such table | config.json points to a fresh DB | Restart once — migrations run on boot |
 | No renderer available. | Neither Vulkan nor GLFW found | Install libvulkan-dev/glfw3, or run with --headless |
 | CMake Error: Could not find Vulkan | Vulkan SDK not installed | Install distro package or LunarG SDK, or -DALTORIA_USE_VULKAN=OFF |

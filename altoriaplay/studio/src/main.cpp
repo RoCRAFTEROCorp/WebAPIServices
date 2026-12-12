@@ -1,82 +1,111 @@
-#include "render/renderer.hpp"
-#include "formats/atpf.hpp"
-#include "publish/publisher.hpp"
-#include "tools/editor.hpp"
-#include <cstdio>
-#include <cstdlib>
-#include <string>
+#include "physics/physics.hpp"
+#include "network/network.hpp"
+#include <chrono>
+#include <thread>
 
-using namespace altoria;
+// ... existing includes ...
 
-static void usage() {
-    std::printf(
-        "Altoria Studio\n"
-        "  --open <file.atpf|.atpm>        Open a place/model file\n"
-        "  --new <name>                    Create a new place\n"
-        "  --save <file.atpf>              Save current place\n"
-        "  --publish <game_id> <token>     Publish to AltoriaPlay\n"
-        "  --api <url>                     Override API base URL\n"
-        "  --backend vulkan|opengl|auto    Renderer backend (default auto)\n"
-        "  --headless                      Run without a renderer (CI/publishing)\n");
+namespace {
+
+void run_physics_demo() {
+    using namespace altoria;
+    auto world = create_physics_world();
+    PhysicsConfig pc;
+    if (!world->init(pc)) {
+        std::fprintf(stderr, "physics init failed\n");
+        return;
+    }
+    std::printf("Physics backend: %s\n", world->backend_name());
+
+    // Ground
+    RigidBodyDesc ground;
+    ground.type         = BodyType::Static;
+    ground.shape        = ShapeType::Box;
+    ground.position     = {0, -0.5f, 0};
+    ground.half_extents = {50, 0.5f, 50};
+    world->add_body(ground);
+
+    // Ball at (0, 10, 0)
+    RigidBodyDesc ball;
+    ball.shape    = ShapeType::Sphere;
+    ball.position = {0, 10, 0};
+    ball.radius   = 0.5f;
+    ball.mass     = 1.0f;
+    const BodyID ball_id = world->add_body(ball);
+
+    // Box at (2, 8, 0)
+    RigidBodyDesc box;
+    box.shape        = ShapeType::Box;
+    box.position     = {2, 8, 0};
+    box.half_extents = {0.5f, 0.5f, 0.5f};
+    box.mass         = 2.0f;
+    const BodyID box_id = world->add_body(box);
+
+    for (int i = 0; i < 600; ++i) world->step(1.0f / 60.0f);
+
+    auto bt = world->get_transform(ball_id);
+    auto xt = world->get_transform(box_id);
+    std::printf("After 10s:\n  ball y = %.3f (expected ~0.5)\n  box  y = %.3f\n",
+                bt.position.y, xt.position.y);
+
+    world->shutdown();
 }
 
-int main(int argc, char** argv) {
-    RendererConfig cfg{};
-    ATDocument doc;
-    Editor editor;
-    std::string backend = "auto";
-    bool headless = false;
-    PublishConfig pc{};
-
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--headless") headless = true;
-        else if (a == "--backend" && i+1 < argc) backend = argv[++i];
-        else if (a == "--api" && i+1 < argc)     pc.api_base = argv[++i];
-        else if (a == "--open" && i+1 < argc) {
-            std::string err, path = argv[++i];
-            bool is_atpf = path.size() > 5 && path.substr(path.size()-5) == ".atpf";
-            bool okk = is_atpf ? read_atpf(path, doc, err) : read_atpm(path, doc, err);
-            if (!okk) { std::fprintf(stderr, "open failed: %s\n", err.c_str()); return 1; }
-            std::printf("Opened %s\n", path.c_str());
-        }
-        else if (a == "--new" && i+1 < argc) { doc.name = argv[++i]; }
-        else if (a == "--save" && i+1 < argc) {
-            std::string err, path = argv[++i];
-            bool okk = (path.size() > 5 && path.substr(path.size()-5) == ".atpf")
-                        ? write_atpf(path, doc, err) : write_atpm(path, doc, err);
-            if (!okk) { std::fprintf(stderr, "save failed: %s\n", err.c_str()); return 1; }
-            std::printf("Saved %s\n", path.c_str());
-        }
-        else if (a == "--publish" && i+2 < argc) {
-            pc.game_id = std::atoll(argv[++i]);
-            pc.token   = argv[++i];
-            auto r = publish_game(pc, doc);
-            std::printf("Publish status %d: %s\n", r.http_status, r.body.c_str());
-            if (!r.ok) return 2;
-        }
-        else if (a == "--help" || a == "-h") { usage(); return 0; }
+void run_network_server(uint16_t port) {
+    using namespace altoria;
+    auto server = create_network_server();
+    std::printf("Network backend: %s\n", server->backend_name());
+    if (!server->listen(port)) {
+        std::fprintf(stderr, "listen on %u failed\n", unsigned(port));
+        return;
     }
+    std::printf("Listening on :%u — Ctrl+C to stop\n", unsigned(port));
 
-    if (headless) { std::printf("Headless mode complete.\n"); return 0; }
-
-    std::unique_ptr<Renderer> r;
-    if      (backend == "vulkan") r = create_vulkan_renderer();
-    else if (backend == "opengl") r = create_opengl_renderer();
-    else {
-        r = create_vulkan_renderer();
-        if (!r) r = create_opengl_renderer();
+    for (;;) {
+        std::vector<NetworkEvent> events;
+        server->poll(events);
+        for (const auto& ev : events) {
+            switch (ev.type) {
+                case NetworkEventType::Connected:
+                    std::printf("[+] peer %u connected\n", ev.peer);
+                    break;
+                case NetworkEventType::Disconnected:
+                    std::printf("[-] peer %u disconnected\n", ev.peer);
+                    break;
+                case NetworkEventType::Message:
+                    std::printf("[msg] peer %u: %s\n", ev.peer, ev.data.c_str());
+                    server->broadcast(ev.data, ev.peer);   // echo to others
+                    break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
-    if (!r) { std::fprintf(stderr, "No renderer available.\n"); return 3; }
-
-    std::printf("Using %s backend.\n", r->backend_name());
-    if (!r->init(cfg)) { std::fprintf(stderr, "Renderer init failed.\n"); return 3; }
-
-    editor.add_part(doc, 0, 0, 0);
-    for (int frame = 0; frame < 3; ++frame) {
-        r->begin_frame();
-        r->end_frame();
-    }
-    r->shutdown();
-    return 0;
 }
+
+void run_network_client(const std::string& host, uint16_t port) {
+    using namespace altoria;
+    auto client = create_network_client();
+    std::printf("Network backend: %s\n", client->backend_name());
+    if (!client->connect(host, port)) {
+        std::fprintf(stderr, "connect failed\n");
+        return;
+    }
+    client->send("hello from Altoria Studio");
+    for (int i = 0; i < 60; ++i) {
+        std::vector<NetworkEvent> events;
+        client->poll(events);
+        for (const auto& ev : events) {
+            if (ev.type == NetworkEventType::Message)
+                std::printf("[msg] %s\n", ev.data.c_str());
+            else if (ev.type == NetworkEventType::Disconnected) {
+                std::printf("[-] disconnected\n");
+                client->shutdown();
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    client->shutdown();
+}
+
+} // namespace

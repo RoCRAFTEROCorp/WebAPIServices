@@ -14,8 +14,12 @@ add_executable(altoria-studio
     src/tools/editor.cpp
     src/formats/atpf.cpp
     src/publish/publisher.cpp
+    src/physics/physics.cpp
+    src/network/network.cpp
 )
+target_include_directories(altoria-studio PRIVATE src)
 
+# ---- Rendering ----
 if(ALTORIA_USE_VULKAN)
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)
@@ -38,5 +42,34 @@ if(ALTORIA_USE_OPENGL)
     endif()
 endif()
 
+# ---- Physics: optional Jolt ----
+find_package(Jolt CONFIG QUIET)
+if(Jolt_FOUND)
+    message(STATUS "Altoria: Jolt Physics found, enabling Jolt backend")
+    target_sources(altoria-studio PRIVATE src/physics/jolt_backend.cpp)
+    target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_JOLT=1)
+    target_link_libraries(altoria-studio PRIVATE Jolt::Jolt)
+else()
+    message(STATUS "Altoria: Jolt Physics not found, using built-in physics")
+endif()
+
+# ---- Networking: optional ENet ----
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(ENET QUIET enet)
+endif()
+if(ENET_FOUND)
+    message(STATUS "Altoria: ENet found, enabling ENet backend")
+    target_sources(altoria-studio PRIVATE src/network/enet_backend.cpp)
+    target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_ENET=1)
+    target_include_directories(altoria-studio PRIVATE ${ENET_INCLUDE_DIRS})
+    target_link_libraries(altoria-studio PRIVATE ${ENET_LIBRARIES})
+else()
+    message(STATUS "Altoria: ENet not found, using built-in TCP networking")
+endif()
+
 target_link_libraries(altoria-studio PRIVATE CURL::libcurl Threads::Threads)
-target_include_directories(altoria-studio PRIVATE src)
+
+if(WIN32)
+    target_link_libraries(altoria-studio PRIVATE ws2_32)
+endif()
