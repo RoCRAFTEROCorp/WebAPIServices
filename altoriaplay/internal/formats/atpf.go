@@ -39,7 +39,9 @@ type Asset struct {
 
 func EncodeATPF(doc *ATDocument, binaryTail []byte) ([]byte, error) {
 	j, err := json.Marshal(doc)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
 	buf.WriteString(MagicATPF)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(FormatVer))
@@ -50,25 +52,39 @@ func EncodeATPF(doc *ATDocument, binaryTail []byte) ([]byte, error) {
 }
 
 func DecodeATPF(raw []byte) (*ATDocument, []byte, error) {
-	if len(raw) < 12 || string(raw[:4]) != MagicATPF { return nil, nil, errors.New("not an ATPF file") }
+	if len(raw) < 12 || string(raw[:4]) != MagicATPF {
+		return nil, nil, errors.New("not an ATPF file")
+	}
 	ver := binary.LittleEndian.Uint32(raw[4:8])
-	if ver != FormatVer { return nil, nil, fmt.Errorf("unsupported ATPF version %d", ver) }
+	if ver != FormatVer {
+		return nil, nil, fmt.Errorf("unsupported ATPF version %d", ver)
+	}
 	jlen := binary.LittleEndian.Uint32(raw[8:12])
-	if int(12+jlen) > len(raw) { return nil, nil, errors.New("truncated ATPF header") }
+	if int(12+jlen) > len(raw) {
+		return nil, nil, errors.New("truncated ATPF header")
+	}
 	var doc ATDocument
-	if err := json.Unmarshal(raw[12:12+jlen], &doc); err != nil { return nil, nil, err }
+	if err := json.Unmarshal(raw[12:12+jlen], &doc); err != nil {
+		return nil, nil, err
+	}
 	return &doc, raw[12+jlen:], nil
 }
 
 func ValidateATPF(raw []byte) error {
-	if _, _, err := DecodeATPF(raw); err != nil { return err }
-	if len(raw) > 200<<20 { return errors.New("ATPF exceeds 200 MiB limit") }
+	if _, _, err := DecodeATPF(raw); err != nil {
+		return err
+	}
+	if len(raw) > 200<<20 {
+		return errors.New("ATPF exceeds 200 MiB limit")
+	}
 	return nil
 }
 
 func EncodeATPM(doc *ATDocument) ([]byte, error) {
 	j, err := json.Marshal(doc)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
 	buf.WriteString(MagicATPM)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(FormatVer))
@@ -78,11 +94,17 @@ func EncodeATPM(doc *ATDocument) ([]byte, error) {
 }
 
 func DecodeATPM(raw []byte) (*ATDocument, error) {
-	if len(raw) < 12 || string(raw[:4]) != MagicATPM { return nil, errors.New("not an ATPM file") }
+	if len(raw) < 12 || string(raw[:4]) != MagicATPM {
+		return nil, errors.New("not an ATPM file")
+	}
 	jlen := binary.LittleEndian.Uint32(raw[8:12])
-	if int(12+jlen) > len(raw) { return nil, errors.New("truncated ATPM") }
+	if int(12+jlen) > len(raw) {
+		return nil, errors.New("truncated ATPM")
+	}
 	var doc ATDocument
-	if err := json.Unmarshal(raw[12:12+jlen], &doc); err != nil { return nil, err }
+	if err := json.Unmarshal(raw[12:12+jlen], &doc); err != nil {
+		return nil, err
+	}
 	return &doc, nil
 }
 
@@ -95,35 +117,57 @@ type atxmRoot struct {
 
 func EncodeATXM(doc *ATDocument) ([]byte, error) {
 	j, err := json.Marshal(doc)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	root := atxmRoot{Format: "atxm", Version: FormatVer, JSON: base64.StdEncoding.EncodeToString(j)}
 	out, err := xml.MarshalIndent(root, "", "  ")
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return append([]byte(xml.Header), out...), nil
 }
 
 func DecodeATXM(raw []byte) (*ATDocument, error) {
 	var root atxmRoot
-	if err := xml.Unmarshal(raw, &root); err != nil { return nil, err }
-	if root.Format != "atxm" { return nil, errors.New("not an ATXM file") }
+	if err := xml.Unmarshal(raw, &root); err != nil {
+		return nil, err
+	}
+	if root.Format != "atxm" {
+		return nil, errors.New("not an ATXM file")
+	}
 	j, err := base64.StdEncoding.DecodeString(root.JSON)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	var doc ATDocument
-	if err := json.Unmarshal(j, &doc); err != nil { return nil, err }
+	if err := json.Unmarshal(j, &doc); err != nil {
+		return nil, err
+	}
 	return &doc, nil
 }
 
 func ValidateAsset(kind, b64 string) ([]byte, error) {
-	if b64 == "" { return nil, nil }
+	if b64 == "" {
+		return nil, nil
+	}
 	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil { return nil, errors.New("asset_data_b64 must be base64") }
+	if err != nil {
+		return nil, errors.New("asset_data_b64 must be base64")
+	}
 	switch kind {
 	case "model", "mesh":
-		if _, err := DecodeATPM(raw); err != nil { return nil, err }
+		if _, err := DecodeATPM(raw); err != nil {
+			return nil, err
+		}
 	case "xml":
-		if _, err := DecodeATXM(raw); err != nil { return nil, err }
+		if _, err := DecodeATXM(raw); err != nil {
+			return nil, err
+		}
 	case "game":
-		if err := ValidateATPF(raw); err != nil { return nil, err }
+		if err := ValidateATPF(raw); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("unknown asset_type")
 	}

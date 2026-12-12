@@ -201,8 +201,14 @@ private:
 } // namespace
 
 std::unique_ptr<PhysicsWorld> create_physics_world() {
+#ifdef ALTORIA_HAS_JOLT
     if (auto jolt = create_jolt_physics_world()) return jolt;
+#endif
     return std::make_unique<BuiltinPhysicsWorld>();
 }
+
+#ifndef ALTORIA_HAS_JOLT
+std::unique_ptr<PhysicsWorld> create_jolt_physics_world() { return nullptr; }
+#endif
 
 } // namespace altoria

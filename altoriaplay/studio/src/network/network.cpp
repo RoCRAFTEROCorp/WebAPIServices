@@ -1,4 +1,7 @@
 #include "network/network.hpp"
+#ifdef ALTORIA_HAS_ENET
+#include "network/enet_backend.hpp"
+#endif
 
 #include <cstring>
 #include <unordered_map>
@@ -315,13 +318,22 @@ private:
 } // namespace
 
 std::unique_ptr<NetworkServer> create_network_server() {
+#ifdef ALTORIA_HAS_ENET
     if (auto e = create_enet_server()) return e;
+#endif
     return std::make_unique<TcpServer>();
 }
 
 std::unique_ptr<NetworkClient> create_network_client() {
+#ifdef ALTORIA_HAS_ENET
     if (auto e = create_enet_client()) return e;
+#endif
     return std::make_unique<TcpClient>();
 }
+
+#ifndef ALTORIA_HAS_ENET
+std::unique_ptr<NetworkServer> create_enet_server() { return nullptr; }
+std::unique_ptr<NetworkClient> create_enet_client() { return nullptr; }
+#endif
 
 } // namespace altoria

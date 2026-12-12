@@ -1,58 +1,93 @@
-// AdminSyncConfig mirrors config.AdminConfig without importing the config package.
-type AdminSyncConfig struct {
-	Usernames     []string
-	UserIDs       []int64
-	SyncOnStartup bool
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	_ "modernc.org/sqlite"
+	"strings"
+)
+
+type Store struct{ DB *sql.DB }
+type DatabaseConfig struct {
+	Driver, DSN  string
+	MaxOpenConns int
+}
+type BrandConfig struct {
+	BrandName              string
+	RegistrationOpen       bool
+	MaxGamesPerUser        int
+	CurrencyName           string
+	EconomyEnabled         bool
+	StartingBalance        int64
+	CreatorRevenueSharePct int
 }
 
-// SyncAdmins promotes every user listed in the config to admin.
-// It never demotes — removing a username from config does not revoke admin
-// from the existing account. Use the revoke endpoint (or SQL) for that.
-func (s *Store) SyncAdmins(cfg AdminSyncConfig) error {
-	if !cfg.SyncOnStartup {
-		return nil
+func OpenWithConfig(c DatabaseConfig) (*Store, error) {
+	driver := c.Driver
+	if driver == "" || driver == "sqlite3" {
+		driver = "sqlite"
 	}
-	tx, err := s.DB.Begin()
+	dsn := c.DSN
+	if dsn == "" {
+		dsn = "./altoria.db"
+	}
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer tx.Rollback()
-	for _, uname := range cfg.Usernames {
-		_, _ = tx.Exec(`UPDATE users SET is_admin=1 WHERE LOWER(username)=LOWER(?)`, uname)
+	if c.MaxOpenConns > 0 {
+		db.SetMaxOpenConns(c.MaxOpenConns)
 	}
-	for _, uid := range cfg.UserIDs {
-		_, _ = tx.Exec(`UPDATE users SET is_admin=1 WHERE id=?`, uid)
+	s := &Store{DB: db}
+	if err = s.init(); err != nil {
+		db.Close()
+		return nil, err
 	}
-	return tx.Commit()
+	return s, nil
 }
-
-// CountUsers returns the total number of registered accounts.
-// Used for the "first user becomes admin" bootstrap check.
-func (s *Store) CountUsers() (int, error) {
-	var n int
-	err := s.DB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
-	return n, err
-}
-
-// IsProtectedAdmin reports whether the user is admin by config
-// (and therefore cannot be demoted through the API).
-func (s *Store) IsProtectedAdmin(cfg AdminSyncConfig, userID int64) bool {
-	for _, x := range cfg.UserIDs {
-		if x == userID {
-			return true
+func (s *Store) Close() error { return s.DB.Close() }
+func (s *Store) init() error {
+	schema := []string{
+		`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,display_name TEXT,bio TEXT DEFAULT '',avatar_url TEXT DEFAULT '',presence INTEGER DEFAULT 0,is_admin INTEGER DEFAULT 0,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS wallets(user_id INTEGER PRIMARY KEY,bricks INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS platform_settings(key TEXT PRIMARY KEY,value TEXT)`,
+		`CREATE TABLE IF NOT EXISTS catalog_items(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,price_bricks INTEGER,asset_type TEXT,asset_blob BLOB,creator_id INTEGER,published INTEGER DEFAULT 0,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS user_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,catalog_item_id INTEGER,acquired_at INTEGER,equipped INTEGER DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,name TEXT,description TEXT,published INTEGER DEFAULT 0,atpf_blob BLOB,created_at INTEGER,updated_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS friend_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,from_user_id INTEGER,to_user_id INTEGER,status TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS friends(user_id INTEGER,friend_id INTEGER,created_at INTEGER,PRIMARY KEY(user_id,friend_id))`,
+		`CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT,name TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS chat_members(chat_id INTEGER,user_id INTEGER,PRIMARY KEY(chat_id,user_id))`,
+		`CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,sender_id INTEGER,body TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS transactions(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,amount INTEGER,kind TEXT,description TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS redemption_codes(id INTEGER PRIMARY KEY AUTOINCREMENT,code TEXT UNIQUE,catalog_item_id INTEGER,max_uses INTEGER,uses INTEGER DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS forums(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,settings_json TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS forum_posts(id INTEGER PRIMARY KEY AUTOINCREMENT,forum_id INTEGER,author_id INTEGER,title TEXT,body TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS forum_replies(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER,author_id INTEGER,body TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,owner_id INTEGER,config_json TEXT,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS group_members(group_id INTEGER,user_id INTEGER,role TEXT,PRIMARY KEY(group_id,user_id))`,
+	}
+	for _, q := range schema {
+		if _, err := s.DB.Exec(q); err != nil {
+			return err
 		}
 	}
-	if len(cfg.Usernames) == 0 {
-		return false
-	}
-	var un string
-	if err := s.DB.QueryRow(`SELECT username FROM users WHERE id=?`, userID).Scan(&un); err != nil {
-		return false
-	}
-	for _, u := range cfg.Usernames {
-		if strings.EqualFold(u, un) {
-			return true
+	return nil
+}
+func (s *Store) SeedFromConfig(c BrandConfig) error {
+	vals := map[string]string{"brand_name": c.BrandName, "registration_open": strings.ToLower(strconvBool(c.RegistrationOpen)), "max_games_per_user": strconvI(c.MaxGamesPerUser), "currency_name": c.CurrencyName, "economy_enabled": strconvBool(c.EconomyEnabled), "creator_revenue_share_pct": strconvI(c.CreatorRevenueSharePct)}
+	for k, v := range vals {
+		if _, err := s.DB.Exec(`INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
+			return err
 		}
 	}
-	return false
+	return nil
 }
+func strconvBool(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+func strconvI(v int) string { return fmt.Sprint(v) }

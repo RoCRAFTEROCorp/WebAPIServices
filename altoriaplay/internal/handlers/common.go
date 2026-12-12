@@ -25,7 +25,9 @@ func ok(w http.ResponseWriter, v any) { writeJSON(w, 200, map[string]any{"ok": t
 
 func bearer(r *http.Request) string {
 	h := r.Header.Get("Authorization")
-	if strings.HasPrefix(h, "Bearer ") { return strings.TrimPrefix(h, "Bearer ") }
+	if strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimPrefix(h, "Bearer ")
+	}
 	return ""
 }
 
@@ -40,20 +42,33 @@ func requireAuth(st *store.Store, am *auth.Manager, w http.ResponseWriter, r *ht
 
 func pathInt(r *http.Request, name string) (int64, error) {
 	s := r.PathValue(name)
-	if s == "" { return 0, errors.New("missing path param") }
+	if s == "" {
+		return 0, errors.New("missing path param")
+	}
 	return strconv.ParseInt(s, 10, 64)
 }
 
 func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
 
 func itoa(n int64) string {
-	if n == 0 { return "0" }
+	if n == 0 {
+		return "0"
+	}
 	neg := n < 0
-	if neg { n = -n }
+	if neg {
+		n = -n
+	}
 	b := [20]byte{}
 	i := len(b)
-	for n > 0 { i--; b[i] = byte('0' + n%10); n /= 10 }
-	if neg { i--; b[i] = '-' }
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
 	return string(b[i:])
 }
 

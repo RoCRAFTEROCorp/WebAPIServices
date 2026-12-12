@@ -10,7 +10,9 @@ import (
 func GetWallet(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 { return }
+		if !ok2 {
+			return
+		}
 		var bricks int64
 		err := st.DB.QueryRow(`SELECT bricks FROM wallets WHERE user_id=?`, uid).Scan(&bricks)
 		if err != nil {
@@ -24,7 +26,9 @@ func GetWallet(st *store.Store, am *auth.Manager) http.HandlerFunc {
 func ListTransactions(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 { return }
+		if !ok2 {
+			return
+		}
 		rows, _ := st.DB.Query(
 			`SELECT id,amount,kind,description,created_at FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT 100`, uid)
 		defer rows.Close()

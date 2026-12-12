@@ -26,9 +26,14 @@ func ListGroups(st *store.Store) http.HandlerFunc {
 func CreateGroup(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 { return }
+		if !ok2 {
+			return
+		}
 		var body struct{ Name, Description string }
-		if err := decode(r, &body); err != nil || body.Name == "" { errJSON(w, 400, "name required"); return }
+		if err := decode(r, &body); err != nil || body.Name == "" {
+			errJSON(w, 400, "name required")
+			return
+		}
 		tx, _ := st.DB.Begin()
 		defer tx.Rollback()
 		res, _ := tx.Exec(`INSERT INTO groups(name,description,owner_id,config_json,created_at) VALUES(?,?,?,'{}',?)`,
@@ -47,7 +52,10 @@ func GetGroup(st *store.Store) http.HandlerFunc {
 		var n, d, cfg string
 		err := st.DB.QueryRow(`SELECT id,name,description,owner_id,config_json,created_at FROM groups WHERE id=?`, id).
 			Scan(&gid, &n, &d, &owner, &cfg, &at)
-		if err != nil { errJSON(w, 404, "group not found"); return }
+		if err != nil {
+			errJSON(w, 404, "group not found")
+			return
+		}
 		rows, _ := st.DB.Query(`SELECT user_id,role FROM group_members WHERE group_id=?`, id)
 		defer rows.Close()
 		members := []map[string]any{}
@@ -65,16 +73,27 @@ func GetGroup(st *store.Store) http.HandlerFunc {
 func UpdateGroupConfig(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 { return }
+		if !ok2 {
+			return
+		}
 		id, _ := pathInt(r, "id")
-		var body struct{ ConfigJSON string `json:"config_json"` }
+		var body struct {
+			ConfigJSON string `json:"config_json"`
+		}
 		if err := decode(r, &body); err != nil || body.ConfigJSON == "" {
-			errJSON(w, 400, "config_json required"); return
+			errJSON(w, 400, "config_json required")
+			return
 		}
 		res, err := st.DB.Exec(`UPDATE groups SET config_json=? WHERE id=? AND owner_id=?`, body.ConfigJSON, id, uid)
-		if err != nil { errJSON(w, 500, "failed"); return }
+		if err != nil {
+			errJSON(w, 500, "failed")
+			return
+		}
 		n, _ := res.RowsAffected()
-		if n == 0 { errJSON(w, 404, "not found or not owned"); return }
+		if n == 0 {
+			errJSON(w, 404, "not found or not owned")
+			return
+		}
 		ok(w, map[string]any{"updated": true})
 	}
 }
@@ -82,10 +101,15 @@ func UpdateGroupConfig(st *store.Store, am *auth.Manager) http.HandlerFunc {
 func JoinGroup(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 { return }
+		if !ok2 {
+			return
+		}
 		id, _ := pathInt(r, "id")
 		_, err := st.DB.Exec(`INSERT OR IGNORE INTO group_members(group_id,user_id,role) VALUES(?,?,'member')`, id, uid)
-		if err != nil { errJSON(w, 500, "join failed"); return }
+		if err != nil {
+			errJSON(w, 500, "join failed")
+			return
+		}
 		ok(w, map[string]any{"joined": true})
 	}
 }

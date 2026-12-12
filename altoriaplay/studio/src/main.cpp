@@ -2,6 +2,11 @@
 #include "network/network.hpp"
 #include <chrono>
 #include <thread>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <cstdint>
 
 // ... existing includes ...
 
@@ -109,3 +114,19 @@ void run_network_client(const std::string& host, uint16_t port) {
 }
 
 } // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--server") {
+        const auto port = argc > 2 ? static_cast<uint16_t>(std::strtoul(argv[2], nullptr, 10)) : 27015;
+        run_network_server(port);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--client") {
+        const std::string host = argc > 2 ? argv[2] : "127.0.0.1";
+        const auto port = argc > 3 ? static_cast<uint16_t>(std::strtoul(argv[3], nullptr, 10)) : 27015;
+        run_network_client(host, port);
+        return 0;
+    }
+    run_physics_demo();
+    return 0;
+}
