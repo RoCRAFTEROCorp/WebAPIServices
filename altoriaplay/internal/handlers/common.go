@@ -185,9 +185,9 @@ func scanUser(st *store.Store, uid int64) (store.User, error) {
 		return u, errors.New("store is not initialized")
 	}
 	err := st.DB.QueryRow(
-		`SELECT id,username,email,display_name,bio,avatar_url,presence,is_admin,created_at
+		`SELECT id,username,email,display_name,bio,avatar_url,profile_banner_url,website,presence,is_admin,created_at
 		 FROM users WHERE id=?`, uid,
-	).Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Bio, &u.AvatarURL, &u.Presence, &u.IsAdmin, &u.CreatedAt)
+	).Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Bio, &u.AvatarURL, &u.ProfileBannerURL, &u.Website, &u.Presence, &u.IsAdmin, &u.CreatedAt)
 	return u, err
 }
 
@@ -269,8 +269,8 @@ func requireChatMember(st *store.Store, chatID, uid int64, w http.ResponseWriter
 func publicUser(u store.User) map[string]any {
 	return map[string]any{
 		"id": u.ID, "username": u.Username, "display_name": u.DisplayName,
-		"bio": u.Bio, "avatar_url": u.AvatarURL, "presence": u.Presence,
-		"created_at": u.CreatedAt,
+		"bio": u.Bio, "avatar_url": u.AvatarURL, "profile_banner_url": u.ProfileBannerURL,
+		"website": u.Website, "presence": u.Presence, "created_at": u.CreatedAt,
 	}
 }
 

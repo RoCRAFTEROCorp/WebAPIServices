@@ -207,3 +207,41 @@ func TestAvatarColorsRejectMalformedValues(t *testing.T) {
 		t.Fatal("expected malformed avatar skin color to be rejected")
 	}
 }
+
+func TestGroupAssetDefaultsAndValidation(t *testing.T) {
+	cfg := Defaults()
+	if cfg.AltoriaPlay.Groups.Assets.StorageDir == "" || cfg.AltoriaPlay.Groups.Assets.URLPrefix == "" || cfg.AltoriaPlay.Groups.Assets.MaxImageBytes <= 0 {
+		t.Fatal("group asset defaults must be populated")
+	}
+	cfg.AltoriaPlay.Groups.Assets.URLPrefix = "/../private"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unsafe group asset URL prefix should be rejected")
+	}
+}
+
+func TestGroupAssetUploadLimitCannotExceedConfiguredBounds(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Groups.Assets.MaxImageBytes = 21 << 20
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("group images larger than 20 MiB should be rejected")
+	}
+}
+
+func TestValidateGroupAssetSettings(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Groups.Assets.URLPrefix = "/custom/group-media"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid group asset URL prefix should be accepted: %v", err)
+	}
+	if cfg.AltoriaPlay.Groups.Assets.StorageDir == "" || cfg.AltoriaPlay.Groups.Assets.MaxImageBytes <= 0 {
+		t.Fatal("group asset storage defaults were not populated")
+	}
+
+	for _, prefix := range []string{"//remote.example/media", "/", "/bad//prefix", "/bad/../prefix", "/bad?query=1"} {
+		invalid := Defaults()
+		invalid.AltoriaPlay.Groups.Assets.URLPrefix = prefix
+		if err := invalid.Validate(); err == nil {
+			t.Errorf("unsafe group asset URL prefix %q should be rejected", prefix)
+		}
+	}
+}

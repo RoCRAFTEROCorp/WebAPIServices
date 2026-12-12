@@ -136,13 +136,14 @@ func (s *Store) init() error {
 		}
 	}
 	schema := []string{
-		`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,display_name TEXT,bio TEXT DEFAULT '',avatar_url TEXT DEFAULT '',presence INTEGER DEFAULT 0,is_admin INTEGER DEFAULT 0,created_at INTEGER)`,
+		`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,display_name TEXT,bio TEXT DEFAULT '',avatar_url TEXT DEFAULT '',profile_banner_url TEXT NOT NULL DEFAULT '',website TEXT NOT NULL DEFAULT '',presence INTEGER DEFAULT 0,is_admin INTEGER DEFAULT 0,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS wallets(user_id INTEGER PRIMARY KEY,bricks INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS platform_settings(key TEXT PRIMARY KEY,value TEXT)`,
 		`CREATE TABLE IF NOT EXISTS catalog_items(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,price_bricks INTEGER,asset_type TEXT,asset_blob BLOB,creator_id INTEGER,published INTEGER DEFAULT 0,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS user_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,catalog_item_id INTEGER,acquired_at INTEGER,equipped INTEGER DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS user_avatars(user_id INTEGER PRIMARY KEY,body_colors_json TEXT NOT NULL DEFAULT '{}',updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS user_settings(user_id INTEGER PRIMARY KEY,settings_json TEXT NOT NULL DEFAULT '{}',updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS user_avatar_items(user_id INTEGER NOT NULL,catalog_item_id INTEGER NOT NULL,equipped_at INTEGER NOT NULL,PRIMARY KEY(user_id,catalog_item_id))`,
 		`CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,name TEXT,description TEXT,published INTEGER DEFAULT 0,atpf_blob BLOB,created_at INTEGER,updated_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS friend_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,from_user_id INTEGER,to_user_id INTEGER,status TEXT,created_at INTEGER)`,
@@ -157,6 +158,9 @@ func (s *Store) init() error {
 		`CREATE TABLE IF NOT EXISTS forum_replies(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER,author_id INTEGER,body TEXT,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,owner_id INTEGER,config_json TEXT,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS group_members(group_id INTEGER,user_id INTEGER,role TEXT,PRIMARY KEY(group_id,user_id))`,
+		`CREATE TABLE IF NOT EXISTS group_roles(group_id INTEGER NOT NULL,name TEXT NOT NULL,permissions_json TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY(group_id,name))`,
+		`CREATE TABLE IF NOT EXISTS group_invites(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id INTEGER NOT NULL,invited_user_id INTEGER NOT NULL,invited_by INTEGER NOT NULL,created_at INTEGER NOT NULL,UNIQUE(group_id,invited_user_id))`,
+		`CREATE TABLE IF NOT EXISTS group_bans(group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,banned_by INTEGER NOT NULL,reason TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,PRIMARY KEY(group_id,user_id))`,
 	}
 	for _, q := range schema {
 		if _, err := s.DB.Exec(q); err != nil {
@@ -165,13 +169,15 @@ func (s *Store) init() error {
 	}
 
 	// Additive migrations keep existing SQLite installations compatible.
-	for _, column := range []struct{ name, definition string }{
-		{"icon_url", "TEXT NOT NULL DEFAULT ''"},
-		{"cover_url", "TEXT NOT NULL DEFAULT ''"},
+	for _, tableColumn := range []struct{ table, name, definition string }{
+		{"groups", "icon_url", "TEXT NOT NULL DEFAULT ''"},
+		{"groups", "cover_url", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "profile_banner_url", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "website", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		rows, err := s.DB.Query(`PRAGMA table_info(groups)`)
+		rows, err := s.DB.Query(`PRAGMA table_info(` + tableColumn.table + `)`)
 		if err != nil {
-			return fmt.Errorf("inspect groups schema: %w", err)
+			return fmt.Errorf("inspect %s schema: %w", tableColumn.table, err)
 		}
 		found := false
 		for rows.Next() {
@@ -180,9 +186,9 @@ func (s *Store) init() error {
 			var defaultValue any
 			if err := rows.Scan(&cid, &name, &typ, &notnull, &defaultValue, &pk); err != nil {
 				rows.Close()
-				return fmt.Errorf("read groups schema: %w", err)
+				return fmt.Errorf("read %s schema: %w", tableColumn.table, err)
 			}
-			if name == column.name {
+			if name == tableColumn.name {
 				found = true
 			}
 		}
@@ -192,8 +198,8 @@ func (s *Store) init() error {
 		}
 		rows.Close()
 		if !found {
-			if _, err := s.DB.Exec(`ALTER TABLE groups ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
-				return fmt.Errorf("migrate groups.%s: %w", column.name, err)
+			if _, err := s.DB.Exec(`ALTER TABLE ` + tableColumn.table + ` ADD COLUMN ` + tableColumn.name + ` ` + tableColumn.definition); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", tableColumn.table, tableColumn.name, err)
 			}
 		}
 	}
@@ -218,9 +224,29 @@ func (s *Store) init() error {
 		`CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id,group_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups(owner_id,created_at DESC)`,
 	}
+	indexes = append(indexes,
+		`CREATE INDEX IF NOT EXISTS idx_group_roles_group ON group_roles(group_id,position,name)`,
+		`CREATE INDEX IF NOT EXISTS idx_group_invites_user ON group_invites(invited_user_id,group_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_group_bans_user ON group_bans(user_id,group_id)`,
+	)
 	for _, q := range indexes {
 		if _, err := s.DB.Exec(q); err != nil {
 			return fmt.Errorf("create database index: %w", err)
+		}
+	}
+	// Populate the standard role set for both new and pre-existing groups.
+	defaultRoles := []struct {
+		name, permissions string
+		position          int
+	}{
+		{"owner", `{"manage_group":true,"manage_roles":true,"manage_members":true,"kick_members":true,"ban_members":true,"invite_members":true,"manage_messages":true}`, 0},
+		{"admin", `{"manage_group":true,"manage_roles":false,"manage_members":true,"kick_members":true,"ban_members":true,"invite_members":true,"manage_messages":true}`, 1},
+		{"moderator", `{"manage_group":false,"manage_roles":false,"manage_members":false,"kick_members":true,"ban_members":false,"invite_members":true,"manage_messages":true}`, 2},
+		{"member", `{"manage_group":false,"manage_roles":false,"manage_members":false,"kick_members":false,"ban_members":false,"invite_members":false,"manage_messages":false}`, 3},
+	}
+	for _, role := range defaultRoles {
+		if _, err := s.DB.Exec(`INSERT OR IGNORE INTO group_roles(group_id,name,permissions_json,position,created_at) SELECT id,?,?,?,strftime('%s','now') FROM groups`, role.name, role.permissions, role.position); err != nil {
+			return fmt.Errorf("seed group role %s: %w", role.name, err)
 		}
 	}
 	return nil

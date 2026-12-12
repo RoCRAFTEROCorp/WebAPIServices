@@ -795,10 +795,37 @@ silently ignored. The ATPF, ATPM, and ATXM format handlers currently support ver
 - `max_groups_per_user`: maximum groups one account may own (default 20; `0` disables the limit).
 - `max_members_limit`: upper bound accepted by group settings updates (default 10,000).
 
-Groups support optional `icon_url` and `cover_url` fields at creation and in owner settings.
-They are URL references (HTTP or HTTPS, maximum 2,048 characters); image hosting and
-upload storage remain the responsibility of the client/platform deployment. Existing
-SQLite databases receive additive `icon_url` and `cover_url` columns automatically.
+Groups support local icon and cover uploads as well as external HTTP(S) image URLs.
+Local uploads are stored under `groups.assets.storage_dir` and served by this backend at
+`groups.assets.url_prefix`. PNG, JPEG, GIF, and WebP files are accepted after signature
+validation (SVG is intentionally rejected); each image is limited by
+`groups.assets.max_image_bytes`. Generated filenames are random and immutable, and
+replacing or clearing an image removes the previous local file after the database update.
+
+The shipped configuration uses this object:
+
+```json
+"assets": {
+  "storage_dir": "./data/group-assets",
+  "url_prefix": "/altoriaplay-service/media/groups",
+  "max_image_bytes": 5242880
+}
+```
+
+`groups.assets.storage_dir` is relative to the process working directory unless an
+absolute path is supplied; the operating-system account running the server must have
+write access to it. `groups.assets.url_prefix` must be a clean URL path beginning with
+`/`. `groups.assets.max_image_bytes` defaults to 5 MiB (maximum 20 MiB). The server
+request-body ceiling must allow up to two images plus multipart overhead; the
+endpoint-specific limit is computed from this setting and is still capped by
+`server.max_body_bytes`. Back up this folder together with the SQLite database. Existing
+SQLite databases receive additive
+migrations for the group image, role, invitation, ban, profile, and user-settings data.
+
+Group creation accepts either JSON image URLs or multipart files named `icon_file` and
+`cover_file`. Group settings accept the same upload fields. Local file URLs returned by
+the API are ordinary public URLs served directly by the AltoriaPlay server; they are not
+signed or private media links.
 
 `altoriaplay.presence_codes` controls the accepted numeric values for the `online`,
 `in_studio`, and `in_game` states. Codes must be unique positive integers; the API
@@ -1167,8 +1194,15 @@ All API error messages begin with an uppercase letter. All API responses are in 
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | /altoriaplay-service/users/{id} | Public profile |
-| PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar |
+| GET | /altoriaplay-service/users/{id} | Public user summary (subject to profile visibility) |
+| GET | /altoriaplay-service/users/{id}/profile | Extended profile, visible statistics, and privacy-filtered presence |
+| GET | /altoriaplay-service/users/me/profile | Current user's extended profile |
+| PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar, banner, and website |
+| PATCH | /altoriaplay-service/users/me/profile | Alias for the current user's profile update |
+| GET | /altoriaplay-service/users/me/settings | Read saved account and privacy settings |
+| PATCH | /altoriaplay-service/users/me/settings | Partially update privacy, notifications, theme, language, and group-invite settings |
+| PATCH | /altoriaplay-service/users/me/account | Change username and/or email; current password is required |
+| PUT | /altoriaplay-service/users/me/password | Change password and revoke all active sessions |
 | GET | /altoriaplay-service/users/{id}/inventory | Item inventory, grouped with category metadata; optional `?category=Accessories` filter |
 | GET | /altoriaplay-service/inventory/categories | Full configured inventory category tree |
 | GET | /altoriaplay-service/avatar/categories | Full configured avatar category tree |
@@ -1221,15 +1255,61 @@ All API error messages begin with an uppercase letter. All API responses are in 
 | POST | /altoriaplay-service/posts/{id}/replies | Reply to a post |
 | PATCH | /altoriaplay-service/forums/{id}/settings | Update forum settings (admin) |
 | GET | /altoriaplay-service/groups | List groups |
-| POST | /altoriaplay-service/groups | Create a group; optional `icon_url` and `cover_url` can be supplied in the creation body |
-| GET | /altoriaplay-service/groups/{id} | Group details + members |
-| PATCH | /altoriaplay-service/groups/{id}/config | Update join policy/member cap (owner) |
-| PATCH | /altoriaplay-service/groups/{id}/settings | Update name, description, icon URL, and cover URL (owner) |
-| POST | /altoriaplay-service/groups/{id}/leave | Leave a group (owners cannot leave) |
-| POST | /altoriaplay-service/groups/{id}/join | Join a group |
-| POST | /altoriaplay-service/groups/{id}/leave | Leave a group (non-owners) |
+| POST | /altoriaplay-service/groups | Create a group (JSON URLs or multipart local icon/cover uploads) |
+| GET | /altoriaplay-service/groups/{id} | Group details and members |
+| PATCH | /altoriaplay-service/groups/{id}/config | Update join policy/member cap (`manage_group`) |
+| PATCH | /altoriaplay-service/groups/{id}/settings | Update group name, description, icon, and cover (`manage_group`) |
+| DELETE | /altoriaplay-service/groups/{id} | Delete a group (owner only) |
+| POST | /altoriaplay-service/groups/{id}/transfer-ownership | Transfer ownership to an existing member (owner only) |
+| GET | /altoriaplay-service/groups/{id}/roles | List roles and permissions |
+| POST | /altoriaplay-service/groups/{id}/roles | Create a role (`manage_roles`) |
+| PATCH | /altoriaplay-service/groups/{id}/roles/{role} | Rename a role and/or update permissions (`manage_roles`) |
+| DELETE | /altoriaplay-service/groups/{id}/roles/{role} | Delete a role and reassign its members (`manage_roles`) |
+| PUT | /altoriaplay-service/groups/{id}/members/{user_id}/role | Change a member's role (`manage_roles`) |
+| DELETE | /altoriaplay-service/groups/{id}/members/{user_id} | Remove a member (`kick_members` or `manage_members`) |
+| POST | /altoriaplay-service/groups/{id}/members/{user_id}/ban | Ban and remove a member (`ban_members` or `manage_members`) |
+| DELETE | /altoriaplay-service/groups/{id}/members/{user_id}/ban | Unban a member (`ban_members` or `manage_members`) |
+| POST | /altoriaplay-service/groups/{id}/invites | Invite a user (`invite_members` or `manage_members`) |
+| GET | /altoriaplay-service/groups/me/invites | List invitations for the current user |
+| POST | /altoriaplay-service/groups/{id}/invites/accept | Accept an invitation |
+| POST | /altoriaplay-service/groups/{id}/join | Join an open group |
+| POST | /altoriaplay-service/groups/{id}/leave | Leave a group (owners must transfer ownership first) |
+| GET | /altoriaplay-service/chats | Chats the user is in |
+| POST | /altoriaplay-service/chats/dm | Open a direct message subject to recipient privacy |
+| POST | /altoriaplay-service/chats/group | Create a group chat |
+| POST | /altoriaplay-service/chats/{id}/invite | Invite a friend to a group chat |
+| GET | /altoriaplay-service/chats/{id}/messages | Message history |
+| POST | /altoriaplay-service/chats/{id}/messages | Send a message (current DM privacy is rechecked) |
 
-Group creation accepts `name`, `description`, `icon_url`, and `cover_url`. Example:
+#### Local group image uploads
+
+Create a group with local images using `multipart/form-data` (the server stores the files
+and returns their server-hosted URLs):
+
+```bash
+curl -X POST http://localhost:8080/altoriaplay-service/groups \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "name=Builders" \
+  -F "description=A place for creators." \
+  -F "icon_file=@./builders-icon.png" \
+  -F "cover_file=@./builders-cover.webp"
+```
+
+The multipart field names are `icon_file` and `cover_file` (the shorter aliases `icon`
+and `cover` are also accepted). You can combine either file with ordinary text fields
+`name` and `description`. The response contains e.g. `icon_url` and `cover_url` under
+`/altoriaplay-service/media/groups/{group-id}/...`.
+
+Update a group's icon or cover from group settings by sending a multipart `PATCH`:
+
+```bash
+curl -X PATCH http://localhost:8080/altoriaplay-service/groups/42/settings \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "icon_file=@./new-icon.jpg" \
+  -F "cover_file=@./new-cover.png"
+```
+
+JSON remains supported for externally hosted images:
 
 ```json
 {
@@ -1240,18 +1320,102 @@ Group creation accepts `name`, `description`, `icon_url`, and `cover_url`. Examp
 }
 ```
 
-The group list and detail responses include `icon_url` and `cover_url`. Owners update
-the group identity with `PATCH .../groups/{id}/settings` using the same four fields.
-The `PATCH .../groups/{id}/config` endpoint continues to accept a `config_json` object
-with `join_policy` and `max_members`. Image URLs must be absolute HTTP(S) URLs with a
-host; empty URLs clear the corresponding image. A group owner cannot leave their own
-group; ownership transfer is not implemented yet.
-| GET | /altoriaplay-service/chats | Chats the user is in |
-| POST | /altoriaplay-service/chats/dm | Open a 1:1 chat (friends only) |
-| POST | /altoriaplay-service/chats/group | Create a group chat |
-| POST | /altoriaplay-service/chats/{id}/invite | Invite a friend to a group chat |
-| GET | /altoriaplay-service/chats/{id}/messages | Message history |
-| POST | /altoriaplay-service/chats/{id}/messages | Send a message |
+Send an empty `icon_url` or `cover_url` value to clear that image. A file upload takes
+precedence over the matching URL field. Only absolute HTTP(S) URLs with a host are
+accepted as external images. Local uploads are limited to PNG, JPEG, GIF, and WebP and
+are checked by file signature, not just by the filename or browser-provided MIME type.
+
+#### Group roles and permissions
+
+New groups and existing databases receive four standard roles: `owner`, `admin`,
+`moderator`, and `member`. The owner is represented by `groups.owner_id`; that owner has
+all permissions independently of the role record. The built-in role records provide
+baseline permission sets. The supported permission keys are:
+
+- `manage_group` — update group identity and join configuration.
+- `manage_roles` — create, rename, delete, and assign non-owner roles.
+- `manage_members` — broad member-management permission; it also satisfies the
+  kick, ban, and invite permission checks. The specific permissions can be granted
+  separately for narrower moderation roles.
+- `kick_members` — remove a member.
+- `ban_members` — ban or unban a member.
+- `invite_members` — send group invitations.
+- `manage_messages` — permission flag for group-message moderation integrations.
+
+Role create/update requests accept a `permissions` object, for example:
+
+```json
+{
+  "name": "helper",
+  "permissions": {
+    "invite_members": true,
+    "manage_messages": true
+  }
+}
+```
+
+Role names are normalized to lowercase and may contain letters, numbers, underscores,
+and hyphens. The `owner` role is protected, and the built-in `member` role cannot be
+renamed or deleted. Deleting a custom role reassigns its members to `member` by default;
+pass `{"reassign_to":"moderator"}` to choose another existing role. Role managers
+cannot edit, delete, or assign a role with permissions above their own. Permission
+objects supplied to role creation or update are complete permission sets: omitted
+permission keys are stored as `false`. Ownership transfer is a separate owner-only
+operation; the new owner must already be a group member, and the previous owner becomes
+an `admin`.
+
+`join_policy` accepts `open`, `invite_only`, or `closed`. Open groups allow direct joins;
+invite-only groups require an invitation; closed groups reject joining and invitations.
+Bans are checked during both direct joining and invitation acceptance. Membership
+moderation is permission-hierarchical: moderators cannot kick, ban, or demote a member
+whose role carries permissions above the moderator's own.
+
+#### User settings and profile APIs
+
+`PATCH /altoriaplay-service/users/me/settings` accepts a partial JSON object. Supported
+settings and values are:
+
+- `profile_visibility`: `public`, `friends`, or `private`.
+- `friend_request_privacy`, `message_privacy`, `presence_visibility`, and
+  `activity_visibility`: `everyone`, `friends`, or `nobody`.
+- `show_online_status`, `allow_group_invites`, `email_notifications`, and
+  `push_notifications`: booleans.
+- `theme`: `system`, `light`, or `dark`; `language`: a simple language tag such as `en`
+  or `en-US`.
+
+For example:
+
+```http
+PATCH /altoriaplay-service/users/me/settings
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+```json
+{
+  "profile_visibility": "friends",
+  "presence_visibility": "friends",
+  "show_online_status": true,
+  "allow_group_invites": false,
+  "theme": "dark"
+}
+```
+
+Settings are persisted in SQLite and defaults are merged for accounts without saved
+settings. Profile visibility is enforced by user/profile APIs; presence visibility is
+applied to presence responses; friend-request and direct-message privacy are checked
+when requests are created/sent; and group-invite preferences are checked before an
+invitation is issued. Changing DM privacy also affects subsequent sends in an existing
+DM. Email and push notification settings are stored preferences only: this backend does
+not include an email or push delivery provider.
+
+`PATCH /users/me/profile` (also available as `PATCH /users/me`) supports `display_name`,
+`bio`, `avatar_url`, `profile_banner_url`, and `website`. Image URLs may be HTTP(S) URLs
+or same-origin absolute paths. `PATCH /users/me/account` requires `current_password`
+and accepts `username` and/or `email` (email verification is not integrated in this
+backend). `PUT /users/me/password` requires
+`current_password` and `new_password`; it revokes all current sessions after changing
+the password, so the client must sign in again.
 
 ### AltoriaPlay — platform admin
 

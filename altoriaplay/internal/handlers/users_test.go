@@ -94,3 +94,29 @@ func TestAvatarCategoriesEndpointPreservesCategoryPayload(t *testing.T) {
 		t.Fatal("top-level Faces category should preserve filter:null")
 	}
 }
+
+func TestDefaultUserSettingsAndEnums(t *testing.T) {
+	settings := defaultUserSettings()
+	if settings["profile_visibility"] != "public" || settings["message_privacy"] != "friends" || settings["theme"] != "system" {
+		t.Fatalf("unexpected default user settings: %#v", settings)
+	}
+	if !oneOf("friends", "everyone", "friends", "nobody") || oneOf("all", "everyone", "friends", "nobody") {
+		t.Fatal("settings enum validation is incorrect")
+	}
+}
+
+func TestProfileImageAndWebsiteURLValidation(t *testing.T) {
+	for _, value := range []string{"", "https://cdn.example.com/avatar.png", "/media/users/42/avatar.png"} {
+		if !validProfileImageURL(value) {
+			t.Errorf("expected profile image URL %q to be accepted", value)
+		}
+	}
+	for _, value := range []string{"javascript:alert(1)", "//evil.example/image.png", "https://"} {
+		if validProfileImageURL(value) {
+			t.Errorf("expected profile image URL %q to be rejected", value)
+		}
+	}
+	if !validHTTPURL("https://example.com/") || validHTTPURL("/relative") || validHTTPURL("javascript:alert(1)") {
+		t.Fatal("website URL validation is incorrect")
+	}
+}

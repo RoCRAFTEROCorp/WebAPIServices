@@ -125,9 +125,16 @@ type ForumsConfig struct {
 }
 
 type GroupsConfig struct {
-	DefaultConfig    map[string]any `json:"default_config"`
-	MaxGroupsPerUser int            `json:"max_groups_per_user"`
-	MaxMembersLimit  int            `json:"max_members_limit"`
+	DefaultConfig    map[string]any    `json:"default_config"`
+	MaxGroupsPerUser int               `json:"max_groups_per_user"`
+	MaxMembersLimit  int               `json:"max_members_limit"`
+	Assets           GroupAssetsConfig `json:"assets"`
+}
+
+type GroupAssetsConfig struct {
+	StorageDir    string `json:"storage_dir"`
+	URLPrefix     string `json:"url_prefix"`
+	MaxImageBytes int64  `json:"max_image_bytes"`
 }
 
 type FormatsConfig struct {
@@ -172,7 +179,7 @@ func Defaults() Config {
 			Catalog:       CatalogConfig{AllowedAssetTypes: DefaultCatalogAssetTypes(), MaxAssetBytes: 50 << 20},
 			Avatar:        AvatarConfig{Enabled: true, MaxWearItems: 25, DefaultBodyColors: DefaultBodyColors(), Categories: DefaultAvatarCategories()},
 			Forums:        ForumsConfig{DefaultSettings: map[string]any{"locked": false, "allow_replies": true}},
-			Groups:        GroupsConfig{DefaultConfig: map[string]any{"join_policy": "open", "max_members": 500}, MaxGroupsPerUser: 20, MaxMembersLimit: 10000},
+			Groups:        GroupsConfig{DefaultConfig: map[string]any{"join_policy": "open", "max_members": 500}, MaxGroupsPerUser: 20, MaxMembersLimit: 10000, Assets: GroupAssetsConfig{StorageDir: "./data/group-assets", URLPrefix: "/altoriaplay-service/media/groups", MaxImageBytes: 5 << 20}},
 			Formats:       FormatsConfig{ATPFVersion: 1, ATPMVersion: 1, ATXMVersion: 1},
 		},
 		AIAssistant: AIAssistantConfig{
@@ -345,6 +352,27 @@ func (c *Config) Validate() error {
 	}
 	if c.AltoriaPlay.Groups.MaxMembersLimit > 10000 {
 		return fmt.Errorf("altoriaplay.groups.max_members_limit cannot exceed 10000")
+	}
+	if strings.TrimSpace(c.AltoriaPlay.Groups.Assets.StorageDir) == "" {
+		c.AltoriaPlay.Groups.Assets.StorageDir = "./data/group-assets"
+	}
+	c.AltoriaPlay.Groups.Assets.StorageDir = strings.TrimSpace(c.AltoriaPlay.Groups.Assets.StorageDir)
+	if c.AltoriaPlay.Groups.Assets.MaxImageBytes <= 0 {
+		c.AltoriaPlay.Groups.Assets.MaxImageBytes = 5 << 20
+	}
+	if c.AltoriaPlay.Groups.Assets.MaxImageBytes > 20<<20 {
+		return fmt.Errorf("altoriaplay.groups.assets.max_image_bytes cannot exceed 20 MiB")
+	}
+	if c.AltoriaPlay.Groups.Assets.URLPrefix == "" {
+		c.AltoriaPlay.Groups.Assets.URLPrefix = "/altoriaplay-service/media/groups"
+	}
+	prefix := strings.TrimSpace(c.AltoriaPlay.Groups.Assets.URLPrefix)
+	if !strings.HasPrefix(prefix, "/") || strings.HasPrefix(prefix, "//") || prefix == "/" || strings.Contains(prefix, "//") || strings.Contains(prefix, "..") || strings.ContainsAny(prefix, "?#\\{} 	\r\n") {
+		return fmt.Errorf("altoriaplay.groups.assets.url_prefix must be a clean absolute URL path")
+	}
+	c.AltoriaPlay.Groups.Assets.URLPrefix = strings.TrimRight(prefix, "/")
+	if c.Server.MaxBodyBytes < 2*c.AltoriaPlay.Groups.Assets.MaxImageBytes+(1<<20) {
+		return fmt.Errorf("server.max_body_bytes must allow two group images plus multipart overhead")
 	}
 	if c.AltoriaPlay.Groups.DefaultConfig == nil {
 		c.AltoriaPlay.Groups.DefaultConfig = map[string]any{"join_policy": "open", "max_members": 500}

@@ -15,7 +15,7 @@ func ListFriends(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if !authenticated {
 			return
 		}
-		rows, err := st.DB.Query(`SELECT u.id,u.username,u.display_name,u.presence FROM friends f JOIN users u ON u.id=f.friend_id WHERE f.user_id=? ORDER BY u.username LIMIT 1000`, uid)
+		rows, err := st.DB.Query(`SELECT u.id,u.username,u.display_name,u.presence,COALESCE(s.settings_json,'{}') FROM friends f JOIN users u ON u.id=f.friend_id LEFT JOIN user_settings s ON s.user_id=u.id WHERE f.user_id=? ORDER BY u.username LIMIT 1000`, uid)
 		if err != nil {
 			errJSON(w, 500, "friends lookup failed")
 			return
@@ -26,11 +26,21 @@ func ListFriends(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			var id int64
 			var username, displayName string
 			var presence int
-			if err := rows.Scan(&id, &username, &displayName, &presence); err != nil {
+			var settingsJSON string
+			if err := rows.Scan(&id, &username, &displayName, &presence, &settingsJSON); err != nil {
 				errJSON(w, 500, "friend data could not be read")
 				return
 			}
-			out = append(out, map[string]any{"id": id, "username": username, "display_name": displayName, "presence": presence})
+			settings, err := mergeUserSettingsJSON(settingsJSON)
+			if err != nil {
+				errJSON(w, 500, "Friend privacy settings could not be read")
+				return
+			}
+			entry := map[string]any{"id": id, "username": username, "display_name": displayName}
+			if settings["show_online_status"] != false && settings["presence_visibility"] != "nobody" {
+				entry["presence"] = presence
+			}
+			out = append(out, entry)
 		}
 		if err := rows.Err(); err != nil {
 			errJSON(w, 500, "friend data could not be read")
@@ -52,6 +62,26 @@ func SendFriendRequest(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if err := decode(r, &body); err != nil || body.ToUserID <= 0 || body.ToUserID == uid {
 			decodeFailure(w, err, "valid to_user_id other than yourself is required")
 			return
+		}
+		targetSettings, settingsErr := readUserSettings(st, body.ToUserID)
+		if settingsErr != nil {
+			errJSON(w, 500, "Could not read target user's friendship settings")
+			return
+		}
+		privacy, _ := targetSettings["friend_request_privacy"].(string)
+		if privacy == "nobody" {
+			errJSON(w, 403, "This user does not accept friend requests")
+			return
+		}
+		if privacy == "friends" {
+			var mutual int
+			if err := st.DB.QueryRow(`SELECT 1 FROM friends a JOIN friends b ON a.friend_id=b.friend_id WHERE a.user_id=? AND b.user_id=? LIMIT 1`, uid, body.ToUserID).Scan(&mutual); err == sql.ErrNoRows {
+				errJSON(w, 403, "This user only accepts friend requests from mutual friends")
+				return
+			} else if err != nil {
+				errJSON(w, 500, "Could not verify mutual friendship")
+				return
+			}
 		}
 		tx, err := st.DB.Begin()
 		if err != nil {

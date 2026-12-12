@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -70,6 +72,10 @@ func run() error {
 
 	authMgr := auth.New(time.Duration(cfg.Auth.TokenTTLHours) * time.Hour)
 	f, ai := cfg.AltoriaPlay.Features, cfg.AIAssistant
+	groupAssets := cfg.AltoriaPlay.Groups.Assets
+	if err := os.MkdirAll(groupAssets.StorageDir, 0750); err != nil {
+		return fmt.Errorf("create group asset storage: %w", err)
+	}
 	mux := http.NewServeMux()
 
 	// RoCRAFTERO AI Assistant (separate service namespace).
@@ -90,7 +96,14 @@ func run() error {
 
 	// Profiles and inventory.
 	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/{id}/profile", gate(f.Users, "users", handlers.GetUserProfile(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.GetMyProfile(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.GetUserSettings(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.UpdateUserSettings(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/users/me/password", gate(f.Users, "users", handlers.ChangePassword(st, authMgr, cfg.Auth.BcryptCost)))
+	mux.Handle("PATCH /altoriaplay-service/users/me/account", gate(f.Users, "users", handlers.UpdateAccount(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventoryWithCategories(st, authMgr, cfg.AltoriaPlay.Avatar.Categories)))
 	mux.Handle("GET /altoriaplay-service/inventory/categories", gate(f.Inventory, "inventory", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
 
@@ -139,12 +152,59 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/posts/{id}/replies", gate(f.Forums, "forums", handlers.CreateReply(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/forums/{id}/settings", gate(f.Forums, "forums", handlers.UpdateForumSettings(st, authMgr)))
 
+	// Group assets are stored on local disk and served by this process.
+	assetPrefix := strings.TrimRight(groupAssets.URLPrefix, "/")
+	assetHandler := http.StripPrefix(assetPrefix+"/", http.FileServer(http.Dir(groupAssets.StorageDir)))
+	mux.Handle("GET "+assetPrefix+"/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only the generated <group-id>/<filename> paths are public. Do not
+		// expose directory listings or arbitrary files from the storage root.
+		relative := strings.TrimPrefix(r.URL.Path, assetPrefix+"/")
+		parts := strings.Split(strings.Trim(relative, "/"), "/")
+		if len(parts) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		validGroupID := parts[0] != ""
+		for _, ch := range parts[0] {
+			if ch < '0' || ch > '9' {
+				validGroupID = false
+				break
+			}
+		}
+		validFilename := strings.HasPrefix(parts[1], "icon-") || strings.HasPrefix(parts[1], "cover-")
+		if !validGroupID || !validFilename || strings.Contains(parts[1], "..") || filepath.Base(parts[1]) != parts[1] {
+			http.NotFound(w, r)
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(parts[1]))
+		if ext != ".png" && ext != ".jpg" && ext != ".gif" && ext != ".webp" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		assetHandler.ServeHTTP(w, r)
+	}))
+
 	// Groups and group chat.
 	mux.Handle("GET /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.ListGroups(st)))
-	mux.Handle("POST /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.CreateGroup(st, authMgr, cfg.AltoriaPlay.Groups.DefaultConfig, cfg.AltoriaPlay.Groups.MaxGroupsPerUser)))
+	mux.Handle("POST /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.CreateGroupWithStorage(st, authMgr, cfg.AltoriaPlay.Groups.DefaultConfig, cfg.AltoriaPlay.Groups.MaxGroupsPerUser, groupAssets)))
+	mux.Handle("GET /altoriaplay-service/groups/me/invites", gate(f.Groups, "groups", handlers.ListMyGroupInvites(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.GetGroup(st)))
 	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config", gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr, cfg.AltoriaPlay.Groups.MaxMembersLimit)))
-	mux.Handle("PATCH /altoriaplay-service/groups/{id}/settings", gate(f.Groups, "groups", handlers.UpdateGroupSettings(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/groups/{id}/settings", gate(f.Groups, "groups", handlers.UpdateGroupSettingsWithStorage(st, authMgr, groupAssets)))
+	mux.Handle("DELETE /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.DeleteGroup(st, authMgr, groupAssets)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/transfer-ownership", gate(f.Groups, "groups", handlers.TransferGroupOwnership(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/groups/{id}/roles", gate(f.Groups, "groups", handlers.ListGroupRoles(st)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/roles", gate(f.Groups, "groups", handlers.CreateGroupRole(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/groups/{id}/roles/{role}", gate(f.Groups, "groups", handlers.UpdateGroupRole(st, authMgr)))
+	mux.Handle("DELETE /altoriaplay-service/groups/{id}/roles/{role}", gate(f.Groups, "groups", handlers.DeleteGroupRole(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/groups/{id}/members/{user_id}/role", gate(f.Groups, "groups", handlers.SetGroupMemberRole(st, authMgr)))
+	mux.Handle("DELETE /altoriaplay-service/groups/{id}/members/{user_id}", gate(f.Groups, "groups", handlers.RemoveGroupMember(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/members/{user_id}/ban", gate(f.Groups, "groups", handlers.BanGroupMember(st, authMgr)))
+	mux.Handle("DELETE /altoriaplay-service/groups/{id}/members/{user_id}/ban", gate(f.Groups, "groups", handlers.UnbanGroupMember(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/invites", gate(f.Groups, "groups", handlers.InviteGroupMember(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/invites/accept", gate(f.Groups, "groups", handlers.AcceptGroupInvite(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/groups/{id}/leave", gate(f.Groups, "groups", handlers.LeaveGroup(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/groups/{id}/join", gate(f.Groups, "groups", handlers.JoinGroup(st, authMgr)))
 
@@ -154,7 +214,7 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/chats/group", gate(f.Chat, "chat", handlers.CreateGroupChat(st, authMgr, cfg.AltoriaPlay.Chat.GroupInviteRequiresFriends)))
 	mux.Handle("POST /altoriaplay-service/chats/{id}/invite", gate(f.Chat, "chat", handlers.InviteToGroupChat(st, authMgr, cfg.AltoriaPlay.Chat.GroupInviteRequiresFriends)))
 	mux.Handle("GET /altoriaplay-service/chats/{id}/messages", gate(f.Chat, "chat", handlers.ListMessages(st, authMgr, cfg.AltoriaPlay.Chat.MaxMessagesPerFetch)))
-	mux.Handle("POST /altoriaplay-service/chats/{id}/messages", gate(f.Chat, "chat", handlers.SendMessage(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/chats/{id}/messages", gate(f.Chat, "chat", handlers.SendMessage(st, authMgr, cfg.AltoriaPlay.Chat.DMRequiresFriendship)))
 
 	// Wallet and transactions.
 	mux.Handle("GET /altoriaplay-service/economy/wallet", gate(f.Economy, "economy", handlers.GetWallet(st, authMgr, cfg.AltoriaPlay.Economy.CurrencyName)))
@@ -172,7 +232,8 @@ func run() error {
 	// configured base64/raw payload. The global limit remains the hard ceiling.
 	catalogRequestLimit := cfg.AltoriaPlay.Catalog.MaxAssetBytes*4/3 + (64 << 10)
 	atpfRequestLimit := cfg.AltoriaPlay.MaxATPFUploadBytes*4/3 + (64 << 10)
-	endpointLimits := withAPIBodyLimits(cfg.Server.MaxBodyBytes, 1<<20, 64<<10, catalogRequestLimit, atpfRequestLimit, withLogging(mux))
+	groupAssetRequestLimit := 2*groupAssets.MaxImageBytes + (1 << 20)
+	endpointLimits := withAPIBodyLimits(cfg.Server.MaxBodyBytes, 1<<20, 64<<10, catalogRequestLimit, atpfRequestLimit, groupAssetRequestLimit, withLogging(mux))
 	requestSlots := make(chan struct{}, 256)
 	handler := recoverPanics(withConcurrencyLimit(requestSlots, withBodyLimit(cfg.Server.MaxBodyBytes, endpointLimits)))
 	srv := &http.Server{

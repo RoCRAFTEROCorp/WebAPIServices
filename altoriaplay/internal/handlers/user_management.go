@@ -1,0 +1,439 @@
+package handlers
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"altoriaplay/internal/auth"
+	"altoriaplay/internal/store"
+)
+
+var languageTagPattern = regexp.MustCompile(`^[a-z]{2}(-[A-Z]{2})?$`)
+
+func defaultUserSettings() map[string]any {
+	return map[string]any{
+		"profile_visibility":     "public",
+		"friend_request_privacy": "everyone",
+		"message_privacy":        "friends",
+		"presence_visibility":    "friends",
+		"activity_visibility":    "friends",
+		"show_online_status":     true,
+		"allow_group_invites":    true,
+		"email_notifications":    true,
+		"push_notifications":     true,
+		"theme":                  "system",
+		"language":               "en",
+	}
+}
+
+func readUserSettings(st *store.Store, userID int64) (map[string]any, error) {
+	var encoded string
+	err := st.DB.QueryRow(`SELECT settings_json FROM user_settings WHERE user_id=?`, userID).Scan(&encoded)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return defaultUserSettings(), nil
+	}
+	return mergeUserSettingsJSON(encoded)
+}
+
+func mergeUserSettingsJSON(encoded string) (map[string]any, error) {
+	settings := defaultUserSettings()
+	if strings.TrimSpace(encoded) == "" {
+		return settings, nil
+	}
+	var saved map[string]any
+	if json.Unmarshal([]byte(encoded), &saved) != nil {
+		return nil, errors.New("stored user settings are invalid")
+	}
+	for key, value := range saved {
+		if _, supported := settings[key]; supported {
+			settings[key] = value
+		}
+	}
+	return settings, nil
+}
+
+func GetUserSettings(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		settings, err := readUserSettings(st, uid)
+		if err != nil {
+			errJSON(w, 500, "User settings lookup failed")
+			return
+		}
+		ok(w, map[string]any{"settings": settings})
+	}
+}
+
+func UpdateUserSettings(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		var patch map[string]json.RawMessage
+		if err := decode(r, &patch); err != nil || len(patch) == 0 {
+			decodeFailure(w, err, "A non-empty JSON settings object is required")
+			return
+		}
+		settings, err := readUserSettings(st, uid)
+		if err != nil {
+			errJSON(w, 500, "User settings lookup failed")
+			return
+		}
+		for key, raw := range patch {
+			switch key {
+			case "profile_visibility":
+				value, err := decodeSettingString(raw)
+				if err != nil || !oneOf(value, "public", "friends", "private") {
+					errJSON(w, 400, "profile_visibility must be public, friends, or private")
+					return
+				}
+				settings[key] = value
+			case "friend_request_privacy", "message_privacy", "presence_visibility", "activity_visibility":
+				value, err := decodeSettingString(raw)
+				if err != nil || !oneOf(value, "everyone", "friends", "nobody") {
+					errJSON(w, 400, key+" must be everyone, friends, or nobody")
+					return
+				}
+				settings[key] = value
+			case "theme":
+				value, err := decodeSettingString(raw)
+				if err != nil || !oneOf(value, "system", "light", "dark") {
+					errJSON(w, 400, "theme must be system, light, or dark")
+					return
+				}
+				settings[key] = value
+			case "language":
+				value, err := decodeSettingString(raw)
+				if err != nil || len(value) > 10 || !languageTagPattern.MatchString(value) {
+					errJSON(w, 400, "language must be a language tag such as en or en-US")
+					return
+				}
+				settings[key] = value
+			case "show_online_status", "allow_group_invites", "email_notifications", "push_notifications":
+				var value bool
+				if err := json.Unmarshal(raw, &value); err != nil {
+					errJSON(w, 400, key+" must be a boolean")
+					return
+				}
+				settings[key] = value
+			default:
+				errJSON(w, 400, "Unsupported user setting: "+key)
+				return
+			}
+		}
+		encoded, err := json.Marshal(settings)
+		if err != nil {
+			errJSON(w, 500, "Could not encode user settings")
+			return
+		}
+		if _, err := st.DB.Exec(`INSERT INTO user_settings(user_id,settings_json,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at`, uid, string(encoded), time.Now().Unix()); err != nil {
+			errJSON(w, 500, "User settings update failed")
+			return
+		}
+		ok(w, map[string]any{"updated": true, "settings": settings})
+	}
+}
+
+func decodeSettingString(raw json.RawMessage) (string, error) {
+	var value string
+	err := json.Unmarshal(raw, &value)
+	return strings.TrimSpace(value), err
+}
+
+func oneOf(value string, choices ...string) bool {
+	for _, choice := range choices {
+		if value == choice {
+			return true
+		}
+	}
+	return false
+}
+
+func optionalRequestUserID(st *store.Store, am *auth.Manager, r *http.Request) int64 {
+	if am == nil || bearer(r) == "" {
+		return 0
+	}
+	uid, err := am.Resolve(st, bearer(r))
+	if err != nil {
+		return 0
+	}
+	return uid
+}
+
+func userIsFriend(st *store.Store, viewerID, profileID int64) (bool, error) {
+	if viewerID <= 0 || profileID <= 0 || viewerID == profileID {
+		return false, nil
+	}
+	var one int
+	err := st.DB.QueryRow(`SELECT 1 FROM friends WHERE (user_id=? AND friend_id=?) OR (user_id=? AND friend_id=?) LIMIT 1`, viewerID, profileID, profileID, viewerID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func profileVisibilityAllows(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
+	settings, err := readUserSettings(st, profileID)
+	if err != nil {
+		return false, err
+	}
+	visibility, _ := settings["profile_visibility"].(string)
+	if visibility == "" {
+		visibility = "public"
+	}
+	viewerID := optionalRequestUserID(st, am, r)
+	if viewerID == profileID || visibility == "public" {
+		return true, nil
+	}
+	if visibility == "private" || viewerID == 0 {
+		return false, nil
+	}
+	return userIsFriend(st, viewerID, profileID)
+}
+
+// profilePresenceVisible applies presence privacy consistently across the
+// compact user endpoint and the expanded profile endpoint. Users can always
+// see their own presence; other viewers must satisfy the configured policy.
+func profilePresenceVisible(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
+	viewerID := optionalRequestUserID(st, am, r)
+	if viewerID == profileID {
+		return true, nil
+	}
+	settings, err := readUserSettings(st, profileID)
+	if err != nil {
+		return false, err
+	}
+	if settings["show_online_status"] != true || settings["presence_visibility"] == "nobody" {
+		return false, nil
+	}
+	if settings["presence_visibility"] == "friends" {
+		return userIsFriend(st, viewerID, profileID)
+	}
+	return true, nil
+}
+
+func GetUserProfile(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "Invalid user ID")
+			return
+		}
+		writeUserProfile(st, am, r, w, id)
+	}
+}
+
+func GetMyProfile(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		writeUserProfile(st, am, r, w, uid)
+	}
+}
+
+func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http.ResponseWriter, id int64) {
+	allowed, err := profileVisibilityAllows(st, am, r, id)
+	if err != nil {
+		errJSON(w, 500, "Profile privacy settings could not be read")
+		return
+	}
+	if !allowed {
+		errJSON(w, 404, "User not found")
+		return
+	}
+	u, err := scanUser(st, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		errJSON(w, 404, "User not found")
+		return
+	}
+	if err != nil {
+		errJSON(w, 500, "User profile lookup failed")
+		return
+	}
+	settings, err := readUserSettings(st, id)
+	if err != nil {
+		errJSON(w, 500, "Profile privacy settings could not be read")
+		return
+	}
+	profile := publicUser(u)
+	showPresence, presenceErr := profilePresenceVisible(st, am, r, id)
+	if presenceErr != nil {
+		errJSON(w, 500, "Profile presence privacy check failed")
+		return
+	}
+	if !showPresence {
+		delete(profile, "presence")
+	}
+	var friendCount, groupCount, gameCount int64
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM friends WHERE user_id=?`, id).Scan(&friendCount); err != nil {
+		errJSON(w, 500, "Profile statistics lookup failed")
+		return
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM group_members WHERE user_id=?`, id).Scan(&groupCount); err != nil {
+		errJSON(w, 500, "Profile statistics lookup failed")
+		return
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM games WHERE owner_id=? AND published=1`, id).Scan(&gameCount); err != nil {
+		errJSON(w, 500, "Profile statistics lookup failed")
+		return
+	}
+	activityVisibility, _ := settings["activity_visibility"].(string)
+	showActivity := activityVisibility != "nobody"
+	if activityVisibility == "friends" && optionalRequestUserID(st, am, r) != id {
+		friend, friendErr := userIsFriend(st, optionalRequestUserID(st, am, r), id)
+		if friendErr != nil {
+			errJSON(w, 500, "Profile activity privacy check failed")
+			return
+		}
+		showActivity = friend
+	}
+	if showActivity {
+		profile["statistics"] = map[string]any{"friends": friendCount, "groups": groupCount, "published_games": gameCount}
+	}
+	ok(w, profile)
+}
+
+func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		var body struct {
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
+		}
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "Current and new passwords are required")
+			return
+		}
+		if len(body.CurrentPassword) == 0 || len(body.CurrentPassword) > 72 || len(body.NewPassword) < 8 || len(body.NewPassword) > 72 {
+			errJSON(w, 400, "Current password is required and new password must be 8-72 bytes")
+			return
+		}
+		var hash string
+		if err := st.DB.QueryRow(`SELECT password_hash FROM users WHERE id=?`, uid).Scan(&hash); err != nil {
+			errJSON(w, 500, "Could not verify account password")
+			return
+		}
+		if bcrypt.CompareHashAndPassword([]byte(hash), []byte(body.CurrentPassword)) != nil {
+			errJSON(w, 401, "Current password is incorrect")
+			return
+		}
+		if bcryptCost < bcrypt.MinCost || bcryptCost > bcrypt.MaxCost {
+			bcryptCost = bcrypt.DefaultCost
+		}
+		newHash, err := bcrypt.GenerateFromPassword([]byte(body.NewPassword), bcryptCost)
+		if err != nil {
+			errJSON(w, 500, "Could not secure new password")
+			return
+		}
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "Password service temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`UPDATE users SET password_hash=? WHERE id=?`, string(newHash), uid); err != nil {
+			errJSON(w, 500, "Password update failed")
+			return
+		}
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id=?`, uid); err != nil {
+			errJSON(w, 500, "Could not revoke existing sessions")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "Could not complete password update")
+			return
+		}
+		ok(w, map[string]any{"password_changed": true, "sessions_revoked": true, "reauthentication_required": true})
+	}
+}
+
+func UpdateAccount(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		var body struct {
+			CurrentPassword string  `json:"current_password"`
+			Username        *string `json:"username"`
+			Email           *string `json:"email"`
+		}
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "Current password and at least one account field are required")
+			return
+		}
+		if body.Username == nil && body.Email == nil {
+			errJSON(w, 400, "Username or email must be provided")
+			return
+		}
+		if len(body.CurrentPassword) == 0 || len(body.CurrentPassword) > 72 {
+			errJSON(w, 400, "Current password is required")
+			return
+		}
+		var currentHash string
+		if err := st.DB.QueryRow(`SELECT password_hash FROM users WHERE id=?`, uid).Scan(&currentHash); err != nil {
+			errJSON(w, 500, "Could not verify account password")
+			return
+		}
+		if bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(body.CurrentPassword)) != nil {
+			errJSON(w, 401, "Current password is incorrect")
+			return
+		}
+		var username, email string
+		if body.Username != nil {
+			username = strings.TrimSpace(*body.Username)
+			if !validUsername(username) {
+				errJSON(w, 400, "Username must be 3-32 letters, numbers, or underscores")
+				return
+			}
+		}
+		if body.Email != nil {
+			email = strings.ToLower(strings.TrimSpace(*body.Email))
+			if !validEmail(email) {
+				errJSON(w, 400, "A valid email address is required")
+				return
+			}
+		}
+		var err error
+		if body.Username != nil && body.Email != nil {
+			_, err = st.DB.Exec(`UPDATE users SET username=?,email=? WHERE id=?`, username, email, uid)
+		} else if body.Username != nil {
+			_, err = st.DB.Exec(`UPDATE users SET username=? WHERE id=?`, username, uid)
+		} else {
+			_, err = st.DB.Exec(`UPDATE users SET email=? WHERE id=?`, email, uid)
+		}
+		if err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "unique") {
+				errJSON(w, 409, "Username or email is already in use")
+			} else {
+				errJSON(w, 500, "Account update failed")
+			}
+			return
+		}
+		user, err := scanUser(st, uid)
+		if err != nil {
+			errJSON(w, 500, "Account was updated but could not be reloaded")
+			return
+		}
+		ok(w, map[string]any{"updated": true, "username": user.Username, "email": user.Email})
+	}
+}

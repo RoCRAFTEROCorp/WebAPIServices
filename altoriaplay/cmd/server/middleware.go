@@ -135,7 +135,7 @@ func withConcurrencyLimit(slots chan struct{}, next http.Handler) http.Handler {
 	})
 }
 
-func withAPIBodyLimits(globalLimit, defaultLimit, assistantLimit, catalogLimit, atpfLimit int64, next http.Handler) http.Handler {
+func withAPIBodyLimits(globalLimit, defaultLimit, assistantLimit, catalogLimit, atpfLimit, groupAssetLimit int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limit := defaultLimit
 		path := r.URL.Path
@@ -146,6 +146,8 @@ func withAPIBodyLimits(globalLimit, defaultLimit, assistantLimit, catalogLimit, 
 			limit = catalogLimit
 		case strings.HasPrefix(path, "/altoriaplay-service/games/") && strings.HasSuffix(path, "/publish") && r.Method == http.MethodPost:
 			limit = atpfLimit
+		case (path == "/altoriaplay-service/groups" && r.Method == http.MethodPost) || (strings.HasPrefix(path, "/altoriaplay-service/groups/") && strings.HasSuffix(path, "/settings") && r.Method == http.MethodPatch):
+			limit = groupAssetLimit
 		}
 		if globalLimit > 0 && (limit <= 0 || globalLimit < limit) {
 			limit = globalLimit

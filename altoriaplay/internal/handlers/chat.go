@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,6 +56,19 @@ func OpenDM(st *store.Store, am *auth.Manager, requireFriendship bool) http.Hand
 			return
 		}
 		if !requireUserExists(st, body.UserID, w, "user not found") {
+			return
+		}
+		targetSettings, settingsErr := readUserSettings(st, body.UserID)
+		if settingsErr != nil {
+			errJSON(w, 500, "Could not read target user's messaging settings")
+			return
+		}
+		messagePrivacy, _ := targetSettings["message_privacy"].(string)
+		if messagePrivacy == "nobody" {
+			errJSON(w, 403, "This user does not accept direct messages")
+			return
+		}
+		if messagePrivacy == "friends" && !requireFriends(st, uid, body.UserID, w, "this user only accepts direct messages from friends") {
 			return
 		}
 		if requireFriendship && !requireFriends(st, uid, body.UserID, w, "you can only DM friends") {
@@ -286,7 +300,7 @@ func ListMessages(st *store.Store, am *auth.Manager, maxFetch int) http.HandlerF
 	}
 }
 
-func SendMessage(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func SendMessage(st *store.Store, am *auth.Manager, requireFriendship bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
@@ -311,6 +325,35 @@ func SendMessage(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if body.Body == "" || len(body.Body) > 4000 {
 			errJSON(w, 400, "message body must contain 1-4000 characters")
 			return
+		}
+		var kind string
+		if err := st.DB.QueryRow(`SELECT kind FROM chats WHERE id=?`, chatID).Scan(&kind); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				errJSON(w, 404, "Chat not found")
+			} else {
+				errJSON(w, 500, "Could not verify chat type")
+			}
+			return
+		}
+		if kind == "dm" {
+			var recipientID int64
+			if err := st.DB.QueryRow(`SELECT user_id FROM chat_members WHERE chat_id=? AND user_id<>? LIMIT 1`, chatID, uid).Scan(&recipientID); err != nil {
+				errJSON(w, 500, "Could not verify direct message recipient")
+				return
+			}
+			settings, settingsErr := readUserSettings(st, recipientID)
+			if settingsErr != nil {
+				errJSON(w, 500, "Could not read recipient messaging settings")
+				return
+			}
+			privacy, _ := settings["message_privacy"].(string)
+			if privacy == "nobody" {
+				errJSON(w, 403, "This user does not accept direct messages")
+				return
+			}
+			if (privacy == "friends" || requireFriendship) && !requireFriends(st, uid, recipientID, w, "This direct message requires an active friendship") {
+				return
+			}
 		}
 		res, err := st.DB.Exec(`INSERT INTO messages(chat_id,sender_id,body,created_at) VALUES(?,?,?,?)`, chatID, uid, body.Body, time.Now().Unix())
 		if err != nil {

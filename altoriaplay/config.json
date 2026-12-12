@@ -123,7 +123,12 @@
         "max_members": 500
       },
       "max_groups_per_user": 20,
-      "max_members_limit": 10000
+      "max_members_limit": 10000,
+      "assets": {
+        "storage_dir": "./data/group-assets",
+        "url_prefix": "/altoriaplay-service/media/groups",
+        "max_image_bytes": 5242880
+      }
     },
     "formats": {
       "atpf_version": 1,

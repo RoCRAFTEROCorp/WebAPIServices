@@ -1,15 +1,17 @@
 package store
 
 type User struct {
-	ID          int64  `json:"id"`
-	Username    string `json:"username"`
-	Email       string `json:"email,omitempty"`
-	DisplayName string `json:"display_name"`
-	Bio         string `json:"bio"`
-	AvatarURL   string `json:"avatar_url"`
-	Presence    int    `json:"presence"`
-	IsAdmin     bool   `json:"is_admin"`
-	CreatedAt   int64  `json:"created_at"`
+	ID               int64  `json:"id"`
+	Username         string `json:"username"`
+	Email            string `json:"email,omitempty"`
+	DisplayName      string `json:"display_name"`
+	Bio              string `json:"bio"`
+	AvatarURL        string `json:"avatar_url"`
+	ProfileBannerURL string `json:"profile_banner_url"`
+	Website          string `json:"website"`
+	Presence         int    `json:"presence"`
+	IsAdmin          bool   `json:"is_admin"`
+	CreatedAt        int64  `json:"created_at"`
 }
 
 type CatalogItem struct {
