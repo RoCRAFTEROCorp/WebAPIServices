@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
 	"time"
 
 	"altoriaplay/internal/auth"
@@ -13,200 +19,181 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Printf("server stopped: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfgPath := envOr("CONFIG_PATH", "./config.json")
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		return err
 	}
 
 	st, err := store.OpenWithConfig(store.DatabaseConfig{
-		Driver:       cfg.Database.Driver,
-		DSN:          cfg.Database.DSN,
-		MaxOpenConns: cfg.Database.MaxOpenConns,
+		Driver: cfg.Database.Driver, DSN: cfg.Database.DSN, MaxOpenConns: cfg.Database.MaxOpenConns,
 	})
 	if err != nil {
-		log.Fatalf("open store: %v", err)
+		return err
 	}
-	defer st.Close()
+	defer func() {
+		if err := st.Close(); err != nil {
+			log.Printf("close database: %v", err)
+		}
+	}()
 
-	_ = st.SeedFromConfig(store.BrandConfig{
+	if err := st.SeedFromConfig(store.BrandConfig{
 		BrandName:              cfg.AltoriaPlay.BrandName,
 		RegistrationOpen:       cfg.AltoriaPlay.RegistrationOpen,
 		MaxGamesPerUser:        cfg.AltoriaPlay.MaxGamesPerUser,
 		CurrencyName:           cfg.AltoriaPlay.Economy.CurrencyName,
 		EconomyEnabled:         cfg.AltoriaPlay.Economy.Enabled,
 		StartingBalance:        cfg.AltoriaPlay.Economy.StartingBalance,
+		MinPurchasePrice:       cfg.AltoriaPlay.Economy.MinPurchasePrice,
 		CreatorRevenueSharePct: cfg.AltoriaPlay.Economy.CreatorRevenueSharePct,
-	})
+	}); err != nil {
+		return err
+	}
 
-	// Sync config-listed admins on every boot (never demotes).
 	if err := st.SyncAdmins(store.AdminSyncConfig{
 		Usernames:     cfg.AltoriaPlay.Admin.Usernames,
 		UserIDs:       cfg.AltoriaPlay.Admin.UserIDs,
 		SyncOnStartup: cfg.AltoriaPlay.Admin.SyncOnStartup,
 	}); err != nil {
-		log.Fatalf("sync admins: %v", err)
+		return err
 	}
-	if len(cfg.AltoriaPlay.Admin.Usernames) > 0 {
-		log.Printf("config admins: usernames=%v user_ids=%v",
-			cfg.AltoriaPlay.Admin.Usernames, cfg.AltoriaPlay.Admin.UserIDs)
+	if len(cfg.AltoriaPlay.Admin.Usernames) > 0 || len(cfg.AltoriaPlay.Admin.UserIDs) > 0 {
+		log.Printf("configured administrator entries: usernames=%d user_ids=%d", len(cfg.AltoriaPlay.Admin.Usernames), len(cfg.AltoriaPlay.Admin.UserIDs))
 	}
 
 	authMgr := auth.New(time.Duration(cfg.Auth.TokenTTLHours) * time.Hour)
-
-	f := cfg.AltoriaPlay.Features
-	ai := cfg.AIAssistant
-
+	f, ai := cfg.AltoriaPlay.Features, cfg.AIAssistant
 	mux := http.NewServeMux()
 
-	// ---- RoCRAFTERO AI Assistant (isolated from AltoriaPlay config) ----
-	mux.Handle("POST /ai-assistant-service/chat",
-		gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(st, ai)))
-	mux.Handle("GET /ai-assistant-service/info",
-		gate(ai.Enabled, "ai_assistant", handlers.AssistantInfo(ai)))
-
-	// ---- AltoriaPlay: public feature status ----
+	// RoCRAFTERO AI Assistant (separate service namespace).
+	mux.Handle("POST /ai-assistant-service/chat", gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(st, ai)))
+	mux.Handle("GET /ai-assistant-service/info", gate(ai.Enabled, "ai_assistant", handlers.AssistantInfo(ai)))
 	mux.Handle("GET /altoriaplay-service/features", handlers.FeatureStatus(f))
 
-	// ---- AltoriaPlay: auth ----
-	mux.Handle("POST /altoriaplay-service/auth/register",
-		gate(f.Registration, "registration",
-			handlers.Register(st, authMgr,
-				int64(cfg.Auth.BcryptCost),
-				cfg.AltoriaPlay.Economy.StartingBalance,
-				cfg.AltoriaPlay.Admin)))
-	mux.Handle("POST /altoriaplay-service/auth/login",
-		gate(f.Auth, "auth", handlers.Login(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/auth/logout",
-		gate(f.Auth, "auth", handlers.Logout(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/auth/me",
-		gate(f.Auth, "auth", handlers.Me(st, authMgr)))
+	// Authentication endpoints are rate-limited per direct client IP. Do not
+	// trust X-Forwarded-For here: only enable proxy-aware IPs at a trusted edge.
+	registerLimiter := newIPRateLimiter(5, time.Minute)
+	loginLimiter := newIPRateLimiter(10, time.Minute)
+	mux.Handle("POST /altoriaplay-service/auth/register", withIPRateLimit(registerLimiter, gate(f.Auth && f.Registration, "registration", handlers.Register(st, authMgr, int64(cfg.Auth.BcryptCost), cfg.AltoriaPlay.Economy.StartingBalance, cfg.AltoriaPlay.Admin))))
+	mux.Handle("POST /altoriaplay-service/auth/login", withIPRateLimit(loginLimiter, gate(f.Auth, "auth", handlers.Login(st, authMgr))))
+	mux.Handle("POST /altoriaplay-service/auth/logout", gate(f.Auth, "auth", handlers.Logout(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr)))
 
-	// ---- Users / profiles ----
-	mux.Handle("GET /altoriaplay-service/users/{id}",
-		gate(f.Users, "users", handlers.GetUser(st, authMgr)))
-	mux.Handle("PATCH /altoriaplay-service/users/me",
-		gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/users/{id}/inventory",
-		gate(f.Inventory, "inventory", handlers.GetUserInventory(st, authMgr)))
+	// Profiles and inventory.
+	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/users/me", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventory(st, authMgr)))
 
-	// ---- Presence / friends ----
-	mux.Handle("PUT /altoriaplay-service/presence",
-		gate(f.Presence, "presence", handlers.SetPresence(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/presence",
-		gate(f.Presence, "presence", handlers.GetPresence(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/friends",
-		gate(f.Friends, "friends", handlers.ListFriends(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/friend-requests",
-		gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/friend-requests",
-		gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/accept",
-		gate(f.Friends, "friends", handlers.AcceptFriendRequest(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/decline",
-		gate(f.Friends, "friends", handlers.DeclineFriendRequest(st, authMgr)))
+	// Presence and friendship.
+	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("GET /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.GetPresence(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/accept", gate(f.Friends, "friends", handlers.AcceptFriendRequest(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/decline", gate(f.Friends, "friends", handlers.DeclineFriendRequest(st, authMgr)))
 
-	// ---- Catalog + codes + economy ----
-	mux.Handle("GET /altoriaplay-service/catalog",
-		gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
-	mux.Handle("GET /altoriaplay-service/catalog/{id}",
-		gate(f.Catalog, "catalog", handlers.GetCatalogItem(st)))
-	mux.Handle("POST /altoriaplay-service/catalog",
-		gate(f.Catalog, "catalog", handlers.CreateCatalogItem(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/catalog/{id}/publish",
-		gate(f.Catalog, "catalog", handlers.PublishCatalogItem(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/catalog/{id}/purchase",
-		gate(f.Catalog, "catalog",
-			gate(f.Economy, "economy", handlers.PurchaseCatalogItem(st, authMgr))))
-	mux.Handle("POST /altoriaplay-service/codes/redeem",
-		gate(f.CodesRedemption, "codes_redemption",
-			gate(f.Inventory, "inventory", handlers.RedeemCode(st, authMgr))))
+	// Catalog, codes, and economy.
+	mux.Handle("GET /altoriaplay-service/catalog", gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
+	mux.Handle("GET /altoriaplay-service/catalog/{id}", gate(f.Catalog, "catalog", handlers.GetCatalogItem(st, authMgr)))
+	uploadSlots := make(chan struct{}, 1)
+	downloadSlots := make(chan struct{}, 1)
+	mux.Handle("POST /altoriaplay-service/catalog", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CreateCatalogItem(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes, cfg.AltoriaPlay.Catalog.AllowedAssetTypes))))
+	mux.Handle("POST /altoriaplay-service/catalog/{id}/publish", gate(f.Catalog, "catalog", handlers.PublishCatalogItem(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/catalog/{id}/purchase", gate(f.Catalog, "catalog", gate(f.Economy, "economy", handlers.PurchaseCatalogItem(st, authMgr))))
+	mux.Handle("POST /altoriaplay-service/codes/redeem", gate(f.CodesRedemption, "codes_redemption", gate(f.Inventory, "inventory", handlers.RedeemCode(st, authMgr))))
 
-	// ---- Games (.ATPF) ----
-	mux.Handle("GET /altoriaplay-service/games",
-		gate(f.Games, "games", handlers.ListGames(st)))
-	mux.Handle("POST /altoriaplay-service/games",
-		gate(f.Games, "games", handlers.CreateGame(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/games/{id}",
-		gate(f.Games, "games", handlers.GetGame(st, authMgr)))
-	mux.Handle("PUT /altoriaplay-service/games/{id}",
-		gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/games/{id}/publish",
-		gate(f.Games, "games",
-			handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes)))
-	mux.Handle("GET /altoriaplay-service/games/{id}/download",
-		gate(f.Games, "games", handlers.DownloadGame(st)))
+	// Games and ATPF.
+	mux.Handle("GET /altoriaplay-service/games", gate(f.Games, "games", handlers.ListGames(st)))
+	mux.Handle("POST /altoriaplay-service/games", gate(f.Games, "games", handlers.CreateGame(st, authMgr, cfg.AltoriaPlay.MaxGamesPerUser)))
+	mux.Handle("GET /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.GetGame(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/games/{id}/publish", withSemaphore(uploadSlots, gate(f.Games, "games", handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))))
+	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st))))
 
-	// ---- Forums ----
-	mux.Handle("GET /altoriaplay-service/forums",
-		gate(f.Forums, "forums", handlers.ListForums(st)))
-	mux.Handle("POST /altoriaplay-service/forums",
-		gate(f.Forums, "forums", handlers.CreateForum(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/forums/{id}/posts",
-		gate(f.Forums, "forums", handlers.ListPosts(st)))
-	mux.Handle("POST /altoriaplay-service/forums/{id}/posts",
-		gate(f.Forums, "forums", handlers.CreatePost(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/posts/{id}/replies",
-		gate(f.Forums, "forums", handlers.CreateReply(st, authMgr)))
-	mux.Handle("PATCH /altoriaplay-service/forums/{id}/settings",
-		gate(f.Forums, "forums", handlers.UpdateForumSettings(st, authMgr)))
+	// Forums.
+	mux.Handle("GET /altoriaplay-service/forums", gate(f.Forums, "forums", handlers.ListForums(st)))
+	mux.Handle("POST /altoriaplay-service/forums", gate(f.Forums, "forums", handlers.CreateForum(st, authMgr, cfg.AltoriaPlay.Forums.DefaultSettings)))
+	mux.Handle("GET /altoriaplay-service/forums/{id}/posts", gate(f.Forums, "forums", handlers.ListPosts(st)))
+	mux.Handle("POST /altoriaplay-service/forums/{id}/posts", gate(f.Forums, "forums", handlers.CreatePost(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/posts/{id}/replies", gate(f.Forums, "forums", handlers.CreateReply(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/forums/{id}/settings", gate(f.Forums, "forums", handlers.UpdateForumSettings(st, authMgr)))
 
-	// ---- Groups ----
-	mux.Handle("GET /altoriaplay-service/groups",
-		gate(f.Groups, "groups", handlers.ListGroups(st)))
-	mux.Handle("POST /altoriaplay-service/groups",
-		gate(f.Groups, "groups", handlers.CreateGroup(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/groups/{id}",
-		gate(f.Groups, "groups", handlers.GetGroup(st)))
-	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config",
-		gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/groups/{id}/join",
-		gate(f.Groups, "groups", handlers.JoinGroup(st, authMgr)))
+	// Groups and group chat.
+	mux.Handle("GET /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.ListGroups(st)))
+	mux.Handle("POST /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.CreateGroup(st, authMgr, cfg.AltoriaPlay.Groups.DefaultConfig)))
+	mux.Handle("GET /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.GetGroup(st)))
+	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config", gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/join", gate(f.Groups, "groups", handlers.JoinGroup(st, authMgr)))
 
-	// ---- Chat ----
-	mux.Handle("GET /altoriaplay-service/chats",
-		gate(f.Chat, "chat", handlers.ListChats(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/chats/dm",
-		gate(f.Chat, "chat", handlers.OpenDM(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/chats/group",
-		gate(f.Chat, "chat", handlers.CreateGroupChat(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/chats/{id}/invite",
-		gate(f.Chat, "chat", handlers.InviteToGroupChat(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/chats/{id}/messages",
-		gate(f.Chat, "chat", handlers.ListMessages(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/chats/{id}/messages",
-		gate(f.Chat, "chat", handlers.SendMessage(st, authMgr)))
+	// Chat.
+	mux.Handle("GET /altoriaplay-service/chats", gate(f.Chat, "chat", handlers.ListChats(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/chats/dm", gate(f.Chat, "chat", handlers.OpenDM(st, authMgr, cfg.AltoriaPlay.Chat.DMRequiresFriendship)))
+	mux.Handle("POST /altoriaplay-service/chats/group", gate(f.Chat, "chat", handlers.CreateGroupChat(st, authMgr, cfg.AltoriaPlay.Chat.GroupInviteRequiresFriends)))
+	mux.Handle("POST /altoriaplay-service/chats/{id}/invite", gate(f.Chat, "chat", handlers.InviteToGroupChat(st, authMgr, cfg.AltoriaPlay.Chat.GroupInviteRequiresFriends)))
+	mux.Handle("GET /altoriaplay-service/chats/{id}/messages", gate(f.Chat, "chat", handlers.ListMessages(st, authMgr, cfg.AltoriaPlay.Chat.MaxMessagesPerFetch)))
+	mux.Handle("POST /altoriaplay-service/chats/{id}/messages", gate(f.Chat, "chat", handlers.SendMessage(st, authMgr)))
 
-	// ---- Economy ----
-	mux.Handle("GET /altoriaplay-service/economy/wallet",
-		gate(f.Economy, "economy", handlers.GetWallet(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/economy/transactions",
-		gate(f.Economy, "economy", handlers.ListTransactions(st, authMgr)))
+	// Wallet and transactions.
+	mux.Handle("GET /altoriaplay-service/economy/wallet", gate(f.Economy, "economy", handlers.GetWallet(st, authMgr, cfg.AltoriaPlay.Economy.CurrencyName)))
+	mux.Handle("GET /altoriaplay-service/economy/transactions", gate(f.Economy, "economy", handlers.ListTransactions(st, authMgr)))
 
-	// ---- Admin: platform settings ----
-	mux.Handle("GET /altoriaplay-service/admin/settings",
-		gate(f.Admin, "admin", handlers.GetPlatformSettings(st, authMgr)))
-	mux.Handle("PUT /altoriaplay-service/admin/settings",
-		gate(f.Admin, "admin", handlers.SetPlatformSettings(st, authMgr)))
+	// Admin.
+	mux.Handle("GET /altoriaplay-service/admin/settings", gate(f.Admin, "admin", handlers.GetPlatformSettings(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/admin/settings", gate(f.Admin, "admin", handlers.SetPlatformSettings(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/admin/admins", gate(f.Admin, "admin", handlers.ListAdmins(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/grant", gate(f.Admin, "admin", handlers.GrantAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
+	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/revoke", gate(f.Admin, "admin", handlers.RevokeAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
 
-	// ---- Admin: admin roster (config-driven) ----
-	mux.Handle("GET /altoriaplay-service/admin/admins",
-		gate(f.Admin, "admin", handlers.ListAdmins(st, authMgr)))
-	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/grant",
-		gate(f.Admin, "admin",
-			handlers.GrantAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
-	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/revoke",
-		gate(f.Admin, "admin",
-			handlers.RevokeAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
-
+	// Ordinary JSON endpoints are capped at 1 MiB; the assistant has a smaller
+	// input budget. Asset upload routes receive only the space needed for their
+	// configured base64/raw payload. The global limit remains the hard ceiling.
+	catalogRequestLimit := cfg.AltoriaPlay.Catalog.MaxAssetBytes*4/3 + (64 << 10)
+	atpfRequestLimit := cfg.AltoriaPlay.MaxATPFUploadBytes*4/3 + (64 << 10)
+	endpointLimits := withAPIBodyLimits(cfg.Server.MaxBodyBytes, 1<<20, 64<<10, catalogRequestLimit, atpfRequestLimit, withLogging(mux))
+	requestSlots := make(chan struct{}, 256)
+	handler := recoverPanics(withConcurrencyLimit(requestSlots, withBodyLimit(cfg.Server.MaxBodyBytes, endpointLimits)))
 	srv := &http.Server{
-		Addr:         cfg.Server.Listen,
-		Handler:      withLogging(mux),
-		ReadTimeout:  time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
-		WriteTimeout: time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
+		Addr: cfg.Server.Listen, Handler: handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
+		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    32 << 10,
 	}
-	log.Printf("listening on %s (driver=%s)", cfg.Server.Listen, cfg.Database.Driver)
-	log.Fatal(srv.ListenAndServe())
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("AltoriaPlay API listening on %s (database=%s)", cfg.Server.Listen, cfg.Database.Driver)
+		err := srv.ListenAndServe()
+		if !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+			return
+		}
+		serveErr <- nil
+	}()
+
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case err := <-serveErr:
+		return err
+	case <-signalCtx.Done():
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+			return fmt.Errorf("graceful server shutdown: %w", err)
+		}
+		return <-serveErr
+	}
 }
 
 func envOr(k, def string) string {
@@ -216,18 +203,66 @@ func envOr(k, def string) string {
 	return def
 }
 
-func withLogging(h http.Handler) http.Handler {
+func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s", r.Method, r.URL.Path)
-		h.ServeHTTP(w, r)
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 	})
 }
 
-// gate keeps independently configurable services from exposing disabled routes.
+func withBodyLimit(maxBytes int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if maxBytes > 0 {
+			if r.ContentLength > maxBytes {
+				writeErrorJSON(w, http.StatusRequestEntityTooLarge, "request body exceeds the configured size limit")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type responseStateWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *responseStateWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *responseStateWriter) Write(data []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func recoverPanics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tracked := &responseStateWriter{ResponseWriter: w}
+		defer func() {
+			if v := recover(); v != nil {
+				log.Printf("panic handling %s %s: %v\n%s", r.Method, r.URL.Path, v, debug.Stack())
+				if !tracked.wroteHeader {
+					writeErrorJSON(tracked, http.StatusInternalServerError, "internal server error")
+				}
+			}
+		}()
+		next.ServeHTTP(tracked, r)
+	})
+}
+
 func gate(enabled bool, feature string, next http.Handler) http.Handler {
 	if !enabled {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, feature+" service is disabled", http.StatusServiceUnavailable)
+			writeErrorJSON(w, http.StatusServiceUnavailable, feature+" service is disabled")
 		})
 	}
 	return next

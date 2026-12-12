@@ -3,15 +3,13 @@ package store
 import (
 	"database/sql"
 	"fmt"
-	_ "modernc.org/sqlite"
 	"strings"
+
+	_ "modernc.org/sqlite"
 )
 
 type Store struct{ DB *sql.DB }
 
-// AdminSyncConfig describes administrator accounts that should be promoted
-// from the application configuration during server startup.
-// SyncAdmins only promotes accounts; it never removes administrator access.
 type AdminSyncConfig struct {
 	Usernames     []string
 	UserIDs       []int64
@@ -22,6 +20,7 @@ type DatabaseConfig struct {
 	Driver, DSN  string
 	MaxOpenConns int
 }
+
 type BrandConfig struct {
 	BrandName              string
 	RegistrationOpen       bool
@@ -29,40 +28,59 @@ type BrandConfig struct {
 	CurrencyName           string
 	EconomyEnabled         bool
 	StartingBalance        int64
+	MinPurchasePrice       int64
 	CreatorRevenueSharePct int
 }
 
 func OpenWithConfig(c DatabaseConfig) (*Store, error) {
-	driver := c.Driver
+	driver := strings.TrimSpace(c.Driver)
 	if driver == "" || driver == "sqlite3" {
 		driver = "sqlite"
 	}
-	dsn := c.DSN
+	if driver != "sqlite" {
+		return nil, fmt.Errorf("unsupported database driver %q; this build supports sqlite", driver)
+	}
+	dsn := strings.TrimSpace(c.DSN)
 	if dsn == "" {
 		dsn = "./altoria.db"
 	}
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open database: %w", err)
 	}
-	if c.MaxOpenConns > 0 {
-		db.SetMaxOpenConns(c.MaxOpenConns)
+	if c.MaxOpenConns > 1 {
+		_ = db.Close()
+		return nil, fmt.Errorf("max_open_conns must be 1 for the current SQLite deployment")
 	}
+	// The platform currently targets one local SQLite database. A single
+	// connection avoids writer races and prevents nested DB calls inside a
+	// transaction from deadlocking the connection pool.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
 	s := &Store{DB: db}
-	if err = s.init(); err != nil {
-		db.Close()
-		return nil, err
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("connect database: %w", err)
+	}
+	if err := s.init(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize database: %w", err)
 	}
 	return s, nil
 }
-func (s *Store) Close() error { return s.DB.Close() }
 
-// CountUsers returns the total number of registered users.
+func (s *Store) Close() error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	return s.DB.Close()
+}
+
 func (s *Store) CountUsers() (int64, error) {
 	if s == nil || s.DB == nil {
 		return 0, fmt.Errorf("store database is not initialized")
 	}
-
 	var count int64
 	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count users: %w", err)
@@ -70,8 +88,6 @@ func (s *Store) CountUsers() (int64, error) {
 	return count, nil
 }
 
-// SyncAdmins promotes configured users when startup synchronization is
-// enabled. It deliberately does not demote users omitted from the config.
 func (s *Store) SyncAdmins(c AdminSyncConfig) error {
 	if !c.SyncOnStartup {
 		return nil
@@ -79,13 +95,11 @@ func (s *Store) SyncAdmins(c AdminSyncConfig) error {
 	if s == nil || s.DB == nil {
 		return fmt.Errorf("store database is not initialized")
 	}
-
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return fmt.Errorf("begin admin synchronization: %w", err)
 	}
 	defer tx.Rollback()
-
 	for _, id := range c.UserIDs {
 		if id <= 0 {
 			continue
@@ -94,7 +108,6 @@ func (s *Store) SyncAdmins(c AdminSyncConfig) error {
 			return fmt.Errorf("promote configured admin user id %d: %w", id, err)
 		}
 	}
-
 	for _, username := range c.Usernames {
 		username = strings.TrimSpace(username)
 		if username == "" {
@@ -104,7 +117,6 @@ func (s *Store) SyncAdmins(c AdminSyncConfig) error {
 			return fmt.Errorf("promote configured admin username %q: %w", username, err)
 		}
 	}
-
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit admin synchronization: %w", err)
 	}
@@ -112,6 +124,17 @@ func (s *Store) SyncAdmins(c AdminSyncConfig) error {
 }
 
 func (s *Store) init() error {
+	// PRAGMAs must be applied on the connection used for the schema work.
+	for _, q := range []string{
+		`PRAGMA busy_timeout=5000`,
+		`PRAGMA foreign_keys=ON`,
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA synchronous=NORMAL`,
+	} {
+		if _, err := s.DB.Exec(q); err != nil {
+			return fmt.Errorf("apply sqlite setting %q: %w", q, err)
+		}
+	}
 	schema := []string{
 		`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,display_name TEXT,bio TEXT DEFAULT '',avatar_url TEXT DEFAULT '',presence INTEGER DEFAULT 0,is_admin INTEGER DEFAULT 0,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at INTEGER NOT NULL)`,
@@ -138,21 +161,68 @@ func (s *Store) init() error {
 			return err
 		}
 	}
-	return nil
-}
-func (s *Store) SeedFromConfig(c BrandConfig) error {
-	vals := map[string]string{"brand_name": c.BrandName, "registration_open": strings.ToLower(strconvBool(c.RegistrationOpen)), "max_games_per_user": strconvI(c.MaxGamesPerUser), "currency_name": c.CurrencyName, "economy_enabled": strconvBool(c.EconomyEnabled), "creator_revenue_share_pct": strconvI(c.CreatorRevenueSharePct)}
-	for k, v := range vals {
-		if _, err := s.DB.Exec(`INSERT INTO platform_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
-			return err
+	indexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_inventory_user ON user_inventory(user_id, acquired_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_games_published ON games(published, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_friend_requests_to_status ON friend_requests(to_user_id,status)`,
+		`CREATE INDEX IF NOT EXISTS idx_friend_requests_pair ON friend_requests(from_user_id,to_user_id,status)`,
+		`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id,chat_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id,id)`,
+		`CREATE INDEX IF NOT EXISTS idx_transactions_user ON transactions(user_id,id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_catalog_published ON catalog_items(published,id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_catalog_creator ON catalog_items(creator_id,published,id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_games_owner ON games(owner_id,updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_friends_reverse ON friends(friend_id,user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_forum_posts_forum ON forum_posts(forum_id,created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_forum_replies_post ON forum_replies(post_id,created_at,id)`,
+		`CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id,group_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups(owner_id,created_at DESC)`,
+	}
+	for _, q := range indexes {
+		if _, err := s.DB.Exec(q); err != nil {
+			return fmt.Errorf("create database index: %w", err)
 		}
 	}
 	return nil
 }
+
+func (s *Store) SeedFromConfig(c BrandConfig) error {
+	if s == nil || s.DB == nil {
+		return fmt.Errorf("store database is not initialized")
+	}
+	if c.StartingBalance < 0 {
+		return fmt.Errorf("starting_balance cannot be negative")
+	}
+	vals := map[string]string{
+		"brand_name":                c.BrandName,
+		"registration_open":         strconvBool(c.RegistrationOpen),
+		"max_games_per_user":        strconvI(c.MaxGamesPerUser),
+		"currency_name":             c.CurrencyName,
+		"economy_enabled":           strconvBool(c.EconomyEnabled),
+		"starting_balance":          strconvI64(c.StartingBalance),
+		"min_purchase_price":        strconvI64(c.MinPurchasePrice),
+		"creator_revenue_share_pct": strconvI(c.CreatorRevenueSharePct),
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for k, v := range vals {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO platform_settings(key,value) VALUES(?,?)`, k, v); err != nil {
+			return fmt.Errorf("seed platform setting %s: %w", k, err)
+		}
+	}
+	return tx.Commit()
+}
+
 func strconvBool(v bool) string {
 	if v {
 		return "true"
 	}
 	return "false"
 }
-func strconvI(v int) string { return fmt.Sprint(v) }
+func strconvI(v int) string     { return fmt.Sprint(v) }
+func strconvI64(v int64) string { return fmt.Sprint(v) }

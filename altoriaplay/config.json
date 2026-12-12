@@ -1,5 +1,5 @@
 {
-  "server": { "listen": ":8080", "read_timeout_seconds": 30, "write_timeout_seconds": 30, "max_body_bytes": 104857600 },
+  "server": { "listen": ":8080", "read_timeout_seconds": 180, "write_timeout_seconds": 180, "max_body_bytes": 157286400 },
   "database": { "driver": "sqlite", "dsn": "./altoria.db", "max_open_conns": 1 },
   "auth": { "token_ttl_hours": 24, "bcrypt_cost": 12, "mode": "opaque_db" },
 
@@ -11,11 +11,11 @@
       "forums": true, "groups": true, "admin": true
     },
     "admin": {
-      "usernames": ["root", "admin"],
+      "usernames": [],
       "user_ids": [],
-      "bootstrap_first_user_as_admin": true,
+      "bootstrap_first_user_as_admin": false,
       "sync_on_startup": true,
-      "allow_runtime_grants": true
+      "allow_runtime_grants": false
     },
     "brand_name": "AltoriaPlay",
     "registration_open": true,

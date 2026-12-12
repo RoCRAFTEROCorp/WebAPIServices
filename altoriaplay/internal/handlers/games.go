@@ -3,8 +3,11 @@ package handlers
 import (
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"altoriaplay/internal/auth"
@@ -14,9 +17,7 @@ import (
 
 func ListGames(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rows, err := st.DB.Query(
-			`SELECT id,owner_id,name,description,published,created_at,updated_at
-			 FROM games WHERE published=1 ORDER BY updated_at DESC LIMIT 200`)
+		rows, err := st.DB.Query(`SELECT id,owner_id,name,description,published,created_at,updated_at FROM games WHERE published=1 ORDER BY updated_at DESC LIMIT 200`)
 		if err != nil {
 			errJSON(w, 500, "games lookup failed")
 			return
@@ -24,41 +25,101 @@ func ListGames(st *store.Store) http.HandlerFunc {
 		defer rows.Close()
 		out := []store.Game{}
 		for rows.Next() {
-			var g store.Game
-			_ = rows.Scan(&g.ID, &g.OwnerID, &g.Name, &g.Description, &g.Published, &g.CreatedAt, &g.UpdatedAt)
-			out = append(out, g)
+			var game store.Game
+			if err := rows.Scan(&game.ID, &game.OwnerID, &game.Name, &game.Description, &game.Published, &game.CreatedAt, &game.UpdatedAt); err != nil {
+				errJSON(w, 500, "game data could not be read")
+				return
+			}
+			out = append(out, game)
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "game data could not be read")
+			return
 		}
 		ok(w, out)
 	}
 }
 
-func CreateGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func CreateGame(st *store.Store, am *auth.Manager, maxGames int) http.HandlerFunc {
+	configuredMaxGames := maxGames
+	if configuredMaxGames <= 0 {
+		configuredMaxGames = 50
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		var body struct{ Name, Description string }
-		if err := decode(r, &body); err != nil || body.Name == "" {
-			errJSON(w, 400, "name required")
+		var body struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "invalid JSON body")
+			return
+		}
+		body.Name = strings.TrimSpace(body.Name)
+		if body.Name == "" || len(body.Name) > 100 || len(body.Description) > 4000 {
+			errJSON(w, 400, "name (1-100 chars) and description (max 4000 chars) required")
+			return
+		}
+		gameLimit := configuredMaxGames
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "game creation temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		var count int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM games WHERE owner_id=?`, uid).Scan(&count); err != nil {
+			errJSON(w, 500, "could not check game limit")
+			return
+		}
+		var configuredLimit string
+		if err := tx.QueryRow(`SELECT value FROM platform_settings WHERE key='max_games_per_user'`).Scan(&configuredLimit); err == nil {
+			parsed, parseErr := strconv.Atoi(configuredLimit)
+			if parseErr != nil || parsed <= 0 {
+				errJSON(w, 500, "max games setting is invalid")
+				return
+			}
+			gameLimit = parsed
+		} else if err != sql.ErrNoRows {
+			errJSON(w, 500, "could not load game creation settings")
+			return
+		}
+		if count >= gameLimit {
+			errJSON(w, 409, "you have reached your game creation limit")
 			return
 		}
 		now := time.Now().Unix()
-		res, _ := st.DB.Exec(
-			`INSERT INTO games(owner_id,name,description,published,created_at,updated_at) VALUES(?,?,?,0,?,?)`,
-			uid, body.Name, body.Description, now, now)
-		id, _ := res.LastInsertId()
+		res, err := tx.Exec(`INSERT INTO games(owner_id,name,description,published,created_at,updated_at) VALUES(?,?,?,0,?,?)`, uid, body.Name, body.Description, now, now)
+		if err != nil {
+			errJSON(w, 500, "could not create game")
+			return
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			errJSON(w, 500, "could not read created game id")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "could not complete game creation")
+			return
+		}
 		ok(w, map[string]any{"id": id})
 	}
 }
 
 func GetGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		id, _ := pathInt(r, "id")
-		var g store.Game
-		err := st.DB.QueryRow(
-			`SELECT id,owner_id,name,description,published,created_at,updated_at FROM games WHERE id=?`, id).
-			Scan(&g.ID, &g.OwnerID, &g.Name, &g.Description, &g.Published, &g.CreatedAt, &g.UpdatedAt)
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
+		var game store.Game
+		err = st.DB.QueryRow(`SELECT id,owner_id,name,description,published,created_at,updated_at FROM games WHERE id=?`, id).
+			Scan(&game.ID, &game.OwnerID, &game.Name, &game.Description, &game.Published, &game.CreatedAt, &game.UpdatedAt)
 		if err == sql.ErrNoRows {
 			errJSON(w, 404, "game not found")
 			return
@@ -67,32 +128,61 @@ func GetGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, 500, "lookup failed")
 			return
 		}
-		ok(w, g)
+		if !game.Published {
+			uid, authenticated := requireAuth(st, am, w, r)
+			if !authenticated {
+				return
+			}
+			if uid != game.OwnerID {
+				admin, adminErr := isAdmin(st, uid)
+				if adminErr != nil {
+					errJSON(w, 500, "permission check failed")
+					return
+				}
+				if !admin {
+					errJSON(w, 404, "game not found")
+					return
+				}
+			}
+		}
+		ok(w, game)
 	}
 }
 
 func UpdateGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		id, _ := pathInt(r, "id")
-		var body struct{ Name, Description string }
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
+		var body struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
 		if err := decode(r, &body); err != nil {
-			errJSON(w, 400, "invalid JSON body")
+			decodeFailure(w, err, "invalid JSON body")
 			return
 		}
-		res, err := st.DB.Exec(
-			`UPDATE games SET name=COALESCE(NULLIF(?,''),name),
-			                  description=COALESCE(NULLIF(?,''),description),
-			                  updated_at=? WHERE id=? AND owner_id=?`,
-			body.Name, body.Description, time.Now().Unix(), id, uid)
+		body.Name = strings.TrimSpace(body.Name)
+		if len(body.Name) > 100 || len(body.Description) > 4000 {
+			errJSON(w, 400, "name or description is too long")
+			return
+		}
+		res, err := st.DB.Exec(`UPDATE games SET name=COALESCE(NULLIF(?,''),name), description=COALESCE(NULLIF(?,''),description), updated_at=? WHERE id=? AND owner_id=?`, body.Name, body.Description, time.Now().Unix(), id, uid)
 		if err != nil {
 			errJSON(w, 500, "update failed")
 			return
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			errJSON(w, 500, "could not verify update")
+			return
+		}
 		if n == 0 {
 			errJSON(w, 404, "not found or not owned")
 			return
@@ -102,43 +192,92 @@ func UpdateGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 }
 
 func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.HandlerFunc {
+	uploadLimit := maxBytes
+	if uploadLimit <= 0 {
+		uploadLimit = 100 << 20
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		id, _ := pathInt(r, "id")
-
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
+		// Check existence and ownership before accepting and parsing a potentially
+		// large upload. Keep the final ownership predicate on UPDATE as well.
+		var ownerID int64
+		if err := st.DB.QueryRow(`SELECT owner_id FROM games WHERE id=?`, id).Scan(&ownerID); err == sql.ErrNoRows {
+			errJSON(w, http.StatusNotFound, "game not found or not owned by you")
+			return
+		} else if err != nil {
+			errJSON(w, http.StatusInternalServerError, "game lookup failed")
+			return
+		}
+		if ownerID != uid {
+			errJSON(w, http.StatusNotFound, "game not found or not owned by you")
+			return
+		}
+		contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
 		var raw []byte
-		ct := r.Header.Get("Content-Type")
-		if ct == "application/octet-stream" || ct == "application/atpf" {
-			raw, _ = io.ReadAll(io.LimitReader(r.Body, maxBytes))
-		} else {
-			var body struct {
-				AtpfB64 string `json:"atpf_b64"`
-			}
-			if err := decode(r, &body); err != nil || body.AtpfB64 == "" {
-				errJSON(w, 400, `provide raw .ATPF body or {"atpf_b64":"..."}`)
+		switch contentType {
+		case "application/octet-stream", "application/atpf":
+			limited := io.LimitReader(r.Body, uploadLimit+1)
+			raw, err = io.ReadAll(limited)
+			if err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					errJSON(w, http.StatusRequestEntityTooLarge, "request body exceeds the configured size limit")
+				} else {
+					errJSON(w, 400, "could not read ATPF upload")
+				}
 				return
 			}
-			raw, _ = base64.StdEncoding.DecodeString(body.AtpfB64)
-			if int64(len(raw)) > maxBytes {
+			if int64(len(raw)) > uploadLimit {
 				errJSON(w, 413, "ATPF exceeds allowed size")
 				return
 			}
+		case "application/json", "":
+			var body struct {
+				ATPFB64 string `json:"atpf_b64"`
+			}
+			if err := decode(r, &body); err != nil || body.ATPFB64 == "" {
+				decodeFailure(w, err, `provide raw .ATPF body or {"atpf_b64":"..."}`)
+				return
+			}
+			if int64(base64.StdEncoding.DecodedLen(len(body.ATPFB64))) > uploadLimit {
+				errJSON(w, 413, "ATPF exceeds allowed size")
+				return
+			}
+			raw, err = base64.StdEncoding.DecodeString(body.ATPFB64)
+			if err != nil {
+				errJSON(w, 400, "atpf_b64 must contain valid standard base64")
+				return
+			}
+		default:
+			errJSON(w, 415, "content type must be application/atpf, application/octet-stream, or application/json")
+			return
+		}
+		if int64(len(raw)) > uploadLimit {
+			errJSON(w, 413, "ATPF exceeds allowed size")
+			return
 		}
 		if err := formats.ValidateATPF(raw); err != nil {
 			errJSON(w, 400, "invalid .ATPF: "+err.Error())
 			return
 		}
-		res, err := st.DB.Exec(
-			`UPDATE games SET atpf_blob=?, published=1, updated_at=? WHERE id=? AND owner_id=?`,
-			raw, time.Now().Unix(), id, uid)
+		res, err := st.DB.Exec(`UPDATE games SET atpf_blob=?,published=1,updated_at=? WHERE id=? AND owner_id=?`, raw, time.Now().Unix(), id, uid)
 		if err != nil {
 			errJSON(w, 500, "publish failed")
 			return
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			errJSON(w, 500, "could not verify publication")
+			return
+		}
 		if n == 0 {
 			errJSON(w, 404, "not found or not owned")
 			return
@@ -149,16 +288,29 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 
 func DownloadGame(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		id, _ := pathInt(r, "id")
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
 		var blob []byte
 		var published bool
-		err := st.DB.QueryRow(`SELECT atpf_blob,published FROM games WHERE id=?`, id).Scan(&blob, &published)
-		if err != nil || !published || blob == nil {
+		err = st.DB.QueryRow(`SELECT atpf_blob,published FROM games WHERE id=?`, id).Scan(&blob, &published)
+		if err == sql.ErrNoRows {
+			errJSON(w, 404, "game not published")
+			return
+		}
+		if err != nil {
+			errJSON(w, 500, "game download failed")
+			return
+		}
+		if !published || len(blob) == 0 {
 			errJSON(w, 404, "game not published")
 			return
 		}
 		w.Header().Set("Content-Type", "application/atpf")
-		w.Header().Set("Content-Disposition", "attachment; filename=place.atpf")
+		w.Header().Set("Content-Disposition", `attachment; filename="place.atpf"`)
+		w.Header().Set("Content-Length", itoa(int64(len(blob))))
 		_, _ = w.Write(blob)
 	}
 }

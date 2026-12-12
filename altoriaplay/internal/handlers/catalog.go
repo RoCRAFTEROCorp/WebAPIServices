@@ -2,7 +2,10 @@ package handlers
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"altoriaplay/internal/auth"
@@ -12,9 +15,7 @@ import (
 
 func ListCatalog(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rows, err := st.DB.Query(
-			`SELECT id,name,description,price_bricks,asset_type,creator_id,created_at
-			 FROM catalog_items WHERE published=1 ORDER BY id DESC LIMIT 200`)
+		rows, err := st.DB.Query(`SELECT id,name,description,price_bricks,asset_type,creator_id,created_at FROM catalog_items WHERE published=1 ORDER BY id DESC LIMIT 200`)
 		if err != nil {
 			errJSON(w, 500, "catalog lookup failed")
 			return
@@ -22,23 +23,32 @@ func ListCatalog(st *store.Store) http.HandlerFunc {
 		defer rows.Close()
 		out := []store.CatalogItem{}
 		for rows.Next() {
-			var c store.CatalogItem
-			_ = rows.Scan(&c.ID, &c.Name, &c.Description, &c.PriceBricks, &c.AssetType, &c.CreatorID, &c.CreatedAt)
-			c.Published = true
-			out = append(out, c)
+			var item store.CatalogItem
+			if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.PriceBricks, &item.AssetType, &item.CreatorID, &item.CreatedAt); err != nil {
+				errJSON(w, 500, "catalog data could not be read")
+				return
+			}
+			item.Published = true
+			out = append(out, item)
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "catalog data could not be read")
+			return
 		}
 		ok(w, out)
 	}
 }
 
-func GetCatalogItem(st *store.Store) http.HandlerFunc {
+func GetCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		id, _ := pathInt(r, "id")
-		var c store.CatalogItem
-		err := st.DB.QueryRow(
-			`SELECT id,name,description,price_bricks,asset_type,creator_id,published,created_at
-			 FROM catalog_items WHERE id=?`, id).
-			Scan(&c.ID, &c.Name, &c.Description, &c.PriceBricks, &c.AssetType, &c.CreatorID, &c.Published, &c.CreatedAt)
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid catalog item id")
+			return
+		}
+		var item store.CatalogItem
+		err = st.DB.QueryRow(`SELECT id,name,description,price_bricks,asset_type,creator_id,published,created_at FROM catalog_items WHERE id=?`, id).
+			Scan(&item.ID, &item.Name, &item.Description, &item.PriceBricks, &item.AssetType, &item.CreatorID, &item.Published, &item.CreatedAt)
 		if err == sql.ErrNoRows {
 			errJSON(w, 404, "catalog item not found")
 			return
@@ -47,14 +57,42 @@ func GetCatalogItem(st *store.Store) http.HandlerFunc {
 			errJSON(w, 500, "lookup failed")
 			return
 		}
-		ok(w, c)
+		if !item.Published {
+			uid, authenticated := requireAuth(st, am, w, r)
+			if !authenticated {
+				return
+			}
+			if uid != item.CreatorID {
+				admin, adminErr := isAdmin(st, uid)
+				if adminErr != nil {
+					errJSON(w, 500, "permission check failed")
+					return
+				}
+				if !admin {
+					errJSON(w, 404, "catalog item not found")
+					return
+				}
+			}
+		}
+		ok(w, item)
 	}
 }
 
-func CreateCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowedTypes []string) http.HandlerFunc {
+	assetLimit := maxBytes
+	if assetLimit <= 0 {
+		assetLimit = 50 << 20
+	}
+	allowed := make(map[string]bool, len(allowedTypes))
+	if len(allowedTypes) == 0 {
+		allowedTypes = []string{"model", "mesh", "xml", "game"}
+	}
+	for _, kind := range allowedTypes {
+		allowed[kind] = true
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
 		var body struct {
@@ -64,47 +102,68 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			AssetType   string `json:"asset_type"`
 			AssetData   string `json:"asset_data_b64"`
 		}
-		if err := decode(r, &body); err != nil || body.Name == "" {
-			errJSON(w, 400, "name required")
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "invalid JSON body")
 			return
 		}
-		switch body.AssetType {
-		case "model", "mesh", "xml", "game":
-		default:
-			errJSON(w, 400, "asset_type must be model|mesh|xml|game")
+		body.Name = strings.TrimSpace(body.Name)
+		if body.Name == "" || len(body.Name) > 100 || len(body.Description) > 4000 || body.PriceBricks < 0 {
+			errJSON(w, 400, "name (1-100 chars), description (max 4000 chars), and non-negative price are required")
+			return
+		}
+		if !allowed[body.AssetType] {
+			errJSON(w, 400, "asset_type is not allowed by the catalog configuration")
+			return
+		}
+		if int64(base64.StdEncoding.DecodedLen(len(body.AssetData))) > assetLimit {
+			errJSON(w, http.StatusRequestEntityTooLarge, "asset exceeds allowed size")
 			return
 		}
 		blob, err := formats.ValidateAsset(body.AssetType, body.AssetData)
-		if err != nil {
-			errJSON(w, 400, "invalid asset: "+err.Error())
+		if err != nil || len(blob) == 0 {
+			errJSON(w, 400, "invalid or missing asset data")
 			return
 		}
-		res, err := st.DB.Exec(
-			`INSERT INTO catalog_items(name,description,price_bricks,asset_type,asset_blob,creator_id,published,created_at)
-			 VALUES(?,?,?,?,?,?,0,?)`,
+		if int64(len(blob)) > assetLimit {
+			errJSON(w, 413, "asset exceeds allowed size")
+			return
+		}
+		res, err := st.DB.Exec(`INSERT INTO catalog_items(name,description,price_bricks,asset_type,asset_blob,creator_id,published,created_at) VALUES(?,?,?,?,?,?,0,?)`,
 			body.Name, body.Description, body.PriceBricks, body.AssetType, blob, uid, time.Now().Unix())
 		if err != nil {
 			errJSON(w, 500, "could not create item")
 			return
 		}
-		id, _ := res.LastInsertId()
+		id, err := res.LastInsertId()
+		if err != nil {
+			errJSON(w, 500, "item created but its identifier could not be read")
+			return
+		}
 		ok(w, map[string]any{"id": id})
 	}
 }
 
 func PublishCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		id, _ := pathInt(r, "id")
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid catalog item id")
+			return
+		}
 		res, err := st.DB.Exec(`UPDATE catalog_items SET published=1 WHERE id=? AND creator_id=?`, id, uid)
 		if err != nil {
-			errJSON(w, 500, "failed")
+			errJSON(w, 500, "failed to publish catalog item")
 			return
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			errJSON(w, 500, "could not verify publication")
+			return
+		}
 		if n == 0 {
 			errJSON(w, 404, "not found or not owned by you")
 			return
@@ -115,39 +174,139 @@ func PublishCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		id, _ := pathInt(r, "id")
-		var price int64
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid catalog item id")
+			return
+		}
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "purchase temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		var economySetting string
+		if err := tx.QueryRow(`SELECT value FROM platform_settings WHERE key='economy_enabled'`).Scan(&economySetting); err != nil && err != sql.ErrNoRows {
+			errJSON(w, 500, "economy settings lookup failed")
+			return
+		}
+		if economySetting == "false" {
+			errJSON(w, 503, "economy service is disabled")
+			return
+		}
+		if economySetting != "" && economySetting != "true" {
+			errJSON(w, 500, "economy setting is invalid")
+			return
+		}
+		var price, creatorID int64
 		var published bool
-		err := st.DB.QueryRow(`SELECT price_bricks,published FROM catalog_items WHERE id=?`, id).Scan(&price, &published)
-		if err != nil || !published {
+		err = tx.QueryRow(`SELECT price_bricks,creator_id,published FROM catalog_items WHERE id=?`, id).Scan(&price, &creatorID, &published)
+		if err == sql.ErrNoRows {
 			errJSON(w, 404, "item not available")
 			return
 		}
-
-		tx, _ := st.DB.Begin()
-		defer tx.Rollback()
-		var bal int64
-		if err := tx.QueryRow(`SELECT bricks FROM wallets WHERE user_id=?`, uid).Scan(&bal); err != nil {
-			_, _ = tx.Exec(`INSERT INTO wallets(user_id,bricks) VALUES(?,0)`, uid)
-			bal = 0
+		if err != nil {
+			errJSON(w, 500, "could not load item")
+			return
 		}
-		if bal < price {
+		if !published {
+			errJSON(w, 404, "item not available")
+			return
+		}
+		if price < 0 {
+			errJSON(w, 500, "catalog item has an invalid price")
+			return
+		}
+		var minPriceValue, shareValue string
+		if err := tx.QueryRow(`SELECT value FROM platform_settings WHERE key='min_purchase_price'`).Scan(&minPriceValue); err != nil && err != sql.ErrNoRows {
+			errJSON(w, 500, "could not load economy settings")
+			return
+		}
+		if err := tx.QueryRow(`SELECT value FROM platform_settings WHERE key='creator_revenue_share_pct'`).Scan(&shareValue); err != nil && err != sql.ErrNoRows {
+			errJSON(w, 500, "could not load economy settings")
+			return
+		}
+		minPrice := int64(0)
+		if minPriceValue != "" {
+			parsed, parseErr := strconv.ParseInt(minPriceValue, 10, 64)
+			if parseErr != nil || parsed < 0 {
+				errJSON(w, 500, "minimum purchase price setting is invalid")
+				return
+			}
+			minPrice = parsed
+		}
+		sharePct := int64(70)
+		if shareValue != "" {
+			parsed, parseErr := strconv.ParseInt(shareValue, 10, 64)
+			if parseErr != nil || parsed < 0 || parsed > 100 {
+				errJSON(w, 500, "creator revenue share setting is invalid")
+				return
+			}
+			sharePct = parsed
+		}
+		if price < minPrice {
+			errJSON(w, 400, "item price is below the platform minimum purchase price")
+			return
+		}
+		if creatorID == uid {
+			errJSON(w, 400, "you cannot purchase your own item")
+			return
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO wallets(user_id,bricks) VALUES(?,0)`, uid); err != nil {
+			errJSON(w, 500, "wallet initialization failed")
+			return
+		}
+		res, err := tx.Exec(`UPDATE wallets SET bricks=bricks-? WHERE user_id=? AND bricks>=?`, price, uid, price)
+		if err != nil {
+			errJSON(w, 500, "wallet update failed")
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n != 1 {
 			errJSON(w, 400, "insufficient Bricks")
 			return
 		}
 		now := time.Now().Unix()
-		_, _ = tx.Exec(`UPDATE wallets SET bricks = bricks - ? WHERE user_id=?`, price, uid)
-		_, _ = tx.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`, uid, id, now)
-		_, _ = tx.Exec(`INSERT INTO transactions(user_id,amount,kind,description,created_at) VALUES(?,?,?,?,?)`,
-			uid, -price, "purchase", "Catalog purchase #"+itoa(id), now)
+		if _, err := tx.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`, uid, id, now); err != nil {
+			errJSON(w, 500, "could not add item to inventory")
+			return
+		}
+		if _, err := tx.Exec(`INSERT INTO transactions(user_id,amount,kind,description,created_at) VALUES(?,?,?,?,?)`, uid, -price, "purchase", "Catalog purchase #"+itoa(id), now); err != nil {
+			errJSON(w, 500, "could not record purchase")
+			return
+		}
+		// Pay the creator the configured share, within the same transaction so
+		// a failed wallet update cannot leave a partially completed purchase.
+		payout := (price/100)*sharePct + ((price%100)*sharePct)/100
+		if payout > 0 {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO wallets(user_id,bricks) VALUES(?,0)`, creatorID); err != nil {
+				errJSON(w, 500, "creator wallet initialization failed")
+				return
+			}
+			maxInt64 := int64(^uint64(0) >> 1)
+			credit, err := tx.Exec(`UPDATE wallets SET bricks=bricks+? WHERE user_id=? AND bricks<=?`, payout, creatorID, maxInt64-payout)
+			if err != nil {
+				errJSON(w, 500, "creator wallet credit failed")
+				return
+			}
+			credited, err := credit.RowsAffected()
+			if err != nil || credited != 1 {
+				errJSON(w, 409, "creator wallet balance would overflow")
+				return
+			}
+			if _, err := tx.Exec(`INSERT INTO transactions(user_id,amount,kind,description,created_at) VALUES(?,?,?,?,?)`, creatorID, payout, "sale", "Sale of catalog item #"+itoa(id), now); err != nil {
+				errJSON(w, 500, "could not record creator revenue")
+				return
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			errJSON(w, 500, "purchase failed")
 			return
 		}
-		ok(w, map[string]any{"purchased": id, "charged": price})
+		ok(w, map[string]any{"purchased": id, "charged": price, "creator_earned": (price/100)*sharePct + ((price%100)*sharePct)/100})
 	}
 }

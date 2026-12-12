@@ -1,0 +1,173 @@
+package config
+
+import "testing"
+
+func TestDefaultsValidate(t *testing.T) {
+	cfg := Defaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default config should validate: %v", err)
+	}
+	if cfg.Database.MaxOpenConns != 1 {
+		t.Fatalf("expected one SQLite connection, got %d", cfg.Database.MaxOpenConns)
+	}
+	if cfg.Server.MaxBodyBytes < cfg.AltoriaPlay.MaxATPFUploadBytes {
+		t.Fatal("request body limit should accommodate raw ATPF uploads")
+	}
+	if cfg.Server.MaxBodyBytes < 150<<20 {
+		t.Fatalf("expected default request body limit of at least 150 MiB, got %d", cfg.Server.MaxBodyBytes)
+	}
+}
+
+func TestValidateRejectsUnsafeEconomyConfig(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Economy.CreatorRevenueSharePct = 101
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected revenue share validation error")
+	}
+}
+
+func TestValidateRejectsMultipleSQLiteConnections(t *testing.T) {
+	cfg := Defaults()
+	cfg.Database.MaxOpenConns = 2
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected SQLite connection pool validation error")
+	}
+}
+
+func TestValidateClampsUploadLimitsToFormatAndRequestEnvelope(t *testing.T) {
+	cfg := Defaults()
+	cfg.Server.MaxBodyBytes = 32 << 20
+	cfg.AltoriaPlay.MaxATPFUploadBytes = 200 << 20
+	cfg.AltoriaPlay.Catalog.MaxAssetBytes = 50 << 20
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected bounded upload configuration to validate: %v", err)
+	}
+	if cfg.AltoriaPlay.MaxATPFUploadBytes > cfg.Server.MaxBodyBytes*3/4 {
+		t.Fatalf("ATPF limit exceeds base64 request envelope: %d", cfg.AltoriaPlay.MaxATPFUploadBytes)
+	}
+	if cfg.AltoriaPlay.Catalog.MaxAssetBytes > cfg.Server.MaxBodyBytes*3/4 {
+		t.Fatalf("catalog limit exceeds base64 request envelope: %d", cfg.AltoriaPlay.Catalog.MaxAssetBytes)
+	}
+}
+
+func TestValidateRejectsExcessiveRequestBodyLimit(t *testing.T) {
+	cfg := Defaults()
+	cfg.Server.MaxBodyBytes = 301 << 20
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected oversized request body configuration to be rejected")
+	}
+}
+
+func TestValidateRejectsUnsupportedCatalogAssetType(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Catalog.AllowedAssetTypes = []string{"model", "exe"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported catalog asset type to be rejected")
+	}
+}
+
+func TestValidateRejectsDuplicateCatalogAssetType(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Catalog.AllowedAssetTypes = []string{"model", "model"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected duplicate catalog asset type to be rejected")
+	}
+}
+
+func TestValidateRejectsExcessiveServerTimeout(t *testing.T) {
+	cfg := Defaults()
+	cfg.Server.ReadTimeoutSeconds = 1 << 30
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected excessive server timeout to be rejected")
+	}
+}
+
+func TestDefaultsUseExplicitAdminBootstrap(t *testing.T) {
+	cfg := Defaults()
+	if cfg.AltoriaPlay.Admin.BootstrapFirstUserAsAdmin {
+		t.Fatal("first-user administrator bootstrap must be disabled by default")
+	}
+	if cfg.AltoriaPlay.Admin.AllowRuntimeGrants {
+		t.Fatal("runtime administrator grants must be disabled by default")
+	}
+	if len(cfg.AltoriaPlay.Admin.Usernames) != 0 || len(cfg.AltoriaPlay.Admin.UserIDs) != 0 {
+		t.Fatal("default configuration must not reserve generic administrator identities")
+	}
+}
+
+func TestValidateRejectsUnsupportedAuthenticationMode(t *testing.T) {
+	cfg := Defaults()
+	cfg.Auth.Mode = "jwt"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported authentication mode to be rejected")
+	}
+}
+
+func TestValidateRejectsDuplicatePresenceCodes(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.PresenceCodes = map[string]int{"online": 1, "in_studio": 1}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected duplicate presence codes to be rejected")
+	}
+}
+
+func TestValidateRejectsUnsupportedPresenceState(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.PresenceCodes = map[string]int{"offline": 0}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported presence state to be rejected")
+	}
+}
+
+func TestValidateRejectsUnsupportedFormatVersion(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Formats.ATPFVersion = 2
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported format version to be rejected")
+	}
+}
+
+func TestValidateRejectsDuplicateAdminUsernames(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Admin.Usernames = []string{"PlatformOwner", "platformowner"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected case-insensitive duplicate administrator usernames to be rejected")
+	}
+}
+
+func TestValidateRejectsInvalidAdminUserIDs(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Admin.UserIDs = []int64{0, 7, 7}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected invalid or duplicate administrator IDs to be rejected")
+	}
+}
+
+func TestValidateRejectsMalformedForumDefaults(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Forums.DefaultSettings = map[string]any{"locked": "false"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected a non-boolean forum setting to be rejected")
+	}
+}
+
+func TestValidateRejectsMalformedGroupDefaults(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Groups.DefaultConfig = map[string]any{"join_policy": "surprise", "max_members": 500}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected an unsupported group join policy to be rejected")
+	}
+}
+
+func TestLoadShippedProjectConfig(t *testing.T) {
+	cfg, err := Load("../../config.json")
+	if err != nil {
+		t.Fatalf("shipped config.json should load: %v", err)
+	}
+	if cfg.Auth.Mode != "opaque_db" {
+		t.Fatalf("unexpected authentication mode %q", cfg.Auth.Mode)
+	}
+	if cfg.AltoriaPlay.Admin.BootstrapFirstUserAsAdmin || cfg.AltoriaPlay.Admin.AllowRuntimeGrants {
+		t.Fatal("shipped config should use safe administrator defaults")
+	}
+}

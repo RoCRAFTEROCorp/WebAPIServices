@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"database/sql"
 	"net/http"
 	"time"
 
@@ -10,13 +11,11 @@ import (
 
 func ListFriends(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		rows, err := st.DB.Query(
-			`SELECT u.id,u.username,u.display_name,u.presence FROM friends f
-			 JOIN users u ON u.id = f.friend_id WHERE f.user_id=?`, uid)
+		rows, err := st.DB.Query(`SELECT u.id,u.username,u.display_name,u.presence FROM friends f JOIN users u ON u.id=f.friend_id WHERE f.user_id=? ORDER BY u.username LIMIT 1000`, uid)
 		if err != nil {
 			errJSON(w, 500, "friends lookup failed")
 			return
@@ -25,10 +24,17 @@ func ListFriends(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		out := []map[string]any{}
 		for rows.Next() {
 			var id int64
-			var un, dn string
-			var pr int
-			_ = rows.Scan(&id, &un, &dn, &pr)
-			out = append(out, map[string]any{"id": id, "username": un, "display_name": dn, "presence": pr})
+			var username, displayName string
+			var presence int
+			if err := rows.Scan(&id, &username, &displayName, &presence); err != nil {
+				errJSON(w, 500, "friend data could not be read")
+				return
+			}
+			out = append(out, map[string]any{"id": id, "username": username, "display_name": displayName, "presence": presence})
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "friend data could not be read")
+			return
 		}
 		ok(w, out)
 	}
@@ -36,52 +42,88 @@ func ListFriends(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func SendFriendRequest(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
 		var body struct {
 			ToUserID int64 `json:"to_user_id"`
 		}
-		if err := decode(r, &body); err != nil || body.ToUserID == 0 || body.ToUserID == uid {
-			errJSON(w, 400, "valid to_user_id required")
+		if err := decode(r, &body); err != nil || body.ToUserID <= 0 || body.ToUserID == uid {
+			decodeFailure(w, err, "valid to_user_id other than yourself is required")
 			return
 		}
-		if !userExists(st, body.ToUserID) {
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "friend service temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		var exists int
+		if err := tx.QueryRow(`SELECT 1 FROM users WHERE id=?`, body.ToUserID).Scan(&exists); err == sql.ErrNoRows {
 			errJSON(w, 404, "target user not found")
 			return
+		} else if err != nil {
+			errJSON(w, 500, "could not verify target user")
+			return
 		}
-		res, err := st.DB.Exec(
-			`INSERT INTO friend_requests(from_user_id,to_user_id,status,created_at) VALUES(?,?,'pending',?)`,
-			uid, body.ToUserID, time.Now().Unix())
+		if err := tx.QueryRow(`SELECT 1 FROM friends WHERE user_id=? AND friend_id=?`, uid, body.ToUserID).Scan(&exists); err == nil {
+			errJSON(w, 409, "you are already friends")
+			return
+		} else if err != sql.ErrNoRows {
+			errJSON(w, 500, "could not verify friendship")
+			return
+		}
+		if err := tx.QueryRow(`SELECT 1 FROM friend_requests WHERE status='pending' AND ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) LIMIT 1`, uid, body.ToUserID, body.ToUserID, uid).Scan(&exists); err == nil {
+			errJSON(w, 409, "a pending friend request already exists")
+			return
+		} else if err != sql.ErrNoRows {
+			errJSON(w, 500, "could not verify pending requests")
+			return
+		}
+		res, err := tx.Exec(`INSERT INTO friend_requests(from_user_id,to_user_id,status,created_at) VALUES(?,?,'pending',?)`, uid, body.ToUserID, time.Now().Unix())
 		if err != nil {
 			errJSON(w, 500, "could not create request")
 			return
 		}
-		id, _ := res.LastInsertId()
+		id, err := res.LastInsertId()
+		if err != nil {
+			errJSON(w, 500, "could not read request id")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "could not complete friend request")
+			return
+		}
 		ok(w, map[string]any{"request_id": id})
 	}
 }
 
 func ListFriendRequests(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		rows, _ := st.DB.Query(
-			`SELECT fr.id, fr.from_user_id, u.username, fr.status, fr.created_at
-			 FROM friend_requests fr JOIN users u ON u.id=fr.from_user_id
-			 WHERE fr.to_user_id=? AND fr.status='pending'`, uid)
+		rows, err := st.DB.Query(`SELECT fr.id,fr.from_user_id,u.username,fr.status,fr.created_at FROM friend_requests fr JOIN users u ON u.id=fr.from_user_id WHERE fr.to_user_id=? AND fr.status='pending' ORDER BY fr.id DESC LIMIT 500`, uid)
+		if err != nil {
+			errJSON(w, 500, "friend requests lookup failed")
+			return
+		}
 		defer rows.Close()
 		out := []map[string]any{}
 		for rows.Next() {
-			var id, from, at int64
-			var un, status string
-			_ = rows.Scan(&id, &from, &un, &status, &at)
-			out = append(out, map[string]any{
-				"id": id, "from_user_id": from, "from_username": un, "status": status, "created_at": at,
-			})
+			var id, fromID, createdAt int64
+			var username, status string
+			if err := rows.Scan(&id, &fromID, &username, &status, &createdAt); err != nil {
+				errJSON(w, 500, "friend request data could not be read")
+				return
+			}
+			out = append(out, map[string]any{"id": id, "from_user_id": fromID, "from_username": username, "status": status, "created_at": createdAt})
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "friend request data could not be read")
+			return
 		}
 		ok(w, out)
 	}
@@ -89,52 +131,81 @@ func ListFriendRequests(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func AcceptFriendRequest(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		rid, err := pathInt(r, "id")
+		requestID, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid request id")
 			return
 		}
-		var fromID, toID int64
-		var status string
-		err = st.DB.QueryRow(`SELECT from_user_id,to_user_id,status FROM friend_requests WHERE id=?`, rid).
-			Scan(&fromID, &toID, &status)
-		if err != nil || toID != uid || status != "pending" {
-			errJSON(w, 400, "request not pending or not addressed to you")
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "friend service temporarily unavailable")
 			return
 		}
-		tx, _ := st.DB.Begin()
+		defer tx.Rollback()
+		var fromID int64
+		err = tx.QueryRow(`SELECT from_user_id FROM friend_requests WHERE id=? AND to_user_id=? AND status='pending'`, requestID, uid).Scan(&fromID)
+		if err == sql.ErrNoRows {
+			errJSON(w, 404, "pending request not found")
+			return
+		}
+		if err != nil {
+			errJSON(w, 500, "friend request lookup failed")
+			return
+		}
+		res, err := tx.Exec(`UPDATE friend_requests SET status='accepted' WHERE id=? AND to_user_id=? AND status='pending'`, requestID, uid)
+		if err != nil {
+			errJSON(w, 500, "could not accept request")
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n != 1 {
+			errJSON(w, 409, "friend request is no longer pending")
+			return
+		}
 		now := time.Now().Unix()
-		_, _ = tx.Exec(`UPDATE friend_requests SET status='accepted' WHERE id=?`, rid)
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO friends(user_id,friend_id,created_at) VALUES(?,?,?)`, fromID, toID, now)
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO friends(user_id,friend_id,created_at) VALUES(?,?,?)`, toID, fromID, now)
-		if err := tx.Commit(); err != nil {
-			errJSON(w, 500, "transaction failed")
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO friends(user_id,friend_id,created_at) VALUES(?,?,?)`, fromID, uid, now); err != nil {
+			errJSON(w, 500, "could not create friendship")
 			return
 		}
-		ok(w, map[string]any{"accepted": true})
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO friends(user_id,friend_id,created_at) VALUES(?,?,?)`, uid, fromID, now); err != nil {
+			errJSON(w, 500, "could not create friendship")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "friend request transaction failed")
+			return
+		}
+		ok(w, map[string]any{"accepted": true, "friend_user_id": fromID})
 	}
 }
 
 func DeclineFriendRequest(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok2 := requireAuth(st, am, w, r)
-		if !ok2 {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
 			return
 		}
-		rid, _ := pathInt(r, "id")
-		res, err := st.DB.Exec(
-			`UPDATE friend_requests SET status='declined' WHERE id=? AND to_user_id=? AND status='pending'`, rid, uid)
+		requestID, err := pathInt(r, "id")
 		if err != nil {
-			errJSON(w, 500, "failed")
+			errJSON(w, 400, "invalid request id")
 			return
 		}
-		n, _ := res.RowsAffected()
+		res, err := st.DB.Exec(`UPDATE friend_requests SET status='declined' WHERE id=? AND to_user_id=? AND status='pending'`, requestID, uid)
+		if err != nil {
+			errJSON(w, 500, "could not decline request")
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			errJSON(w, 500, "could not verify request state")
+			return
+		}
 		if n == 0 {
-			errJSON(w, 400, "request not pending or not yours")
+			errJSON(w, 404, "pending request not found")
 			return
 		}
 		ok(w, map[string]any{"declined": true})

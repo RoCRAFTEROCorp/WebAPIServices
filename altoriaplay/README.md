@@ -24,7 +24,7 @@ Two independent products, one HTTP API server, one native Studio engine.
 8. [Configuration](#8--configuration)
 9. [Feature flags](#9--feature-flags)
 10. [Admin access](#10--admin-access-altoriaplay-only)
-11. [Storage backends](#11--storage-backends)
+11. [Storage backend support](#11--storage-backend-support)
 12. [File formats](#12--file-formats)
 13. [API surface](#13--api-surface)
 14. [Publishing from the Studio](#14--publishing-from-the-studio)
@@ -785,7 +785,36 @@ Hard-coded defaults in internal/config/config.go
 
 Future secrets such as `AI_API_KEY` should be supplied through the process environment
 or a secret manager, never committed to `config.json`. The current opaque-session
-authentication does not require a global `TOKEN_SECRET`.
+authentication does not require a global `TOKEN_SECRET`. This build supports only
+`auth.mode: "opaque_db"`; other authentication modes are rejected instead of being
+silently ignored. The ATPF, ATPM, and ATXM format handlers currently support version 1.
+
+`altoriaplay.presence_codes` controls the accepted numeric values for the `online`,
+`in_studio`, and `in_game` states. Codes must be unique positive integers; the API
+rejects values that are not configured. Omitting the map restores the defaults 1, 2,
+and 3.
+
+### Runtime safety limits and deployment notes
+
+The server applies bounded request sizes before handlers read request bodies:
+ordinary JSON endpoints are limited to 1 MiB, the assistant chat endpoint to
+64 KiB, and catalog/game uploads to the configured asset/file limits (with a
+small JSON-envelope allowance). `server.max_body_bytes` is the global hard cap
+and cannot exceed 300 MiB. The server also limits simultaneous large uploads to
+one and large game downloads to one, registration to 5 requests per minute per
+direct client IP, and login to 10 requests per minute per direct client IP.
+
+The rate limiter uses the TCP peer address and intentionally does not trust
+`X-Forwarded-For`. When deploying behind a reverse proxy, configure rate limiting
+at that trusted proxy as well; do not make arbitrary client-supplied forwarding
+headers authoritative. Put the API behind HTTPS in production, restrict write
+access to `config.json` and the SQLite database, and back up the database before
+upgrades. Keep the database on a local filesystem that supports SQLite locking
+and WAL semantics; do not place a live WAL database on an arbitrary network share.
+
+The assistant endpoint currently runs in **stub mode**. Setting
+`ai_assistant.enabled` exposes the endpoint, but it does not connect to a model
+provider in this build.
 
 ## 9 · Feature flags
 
@@ -829,10 +858,10 @@ economy_enabled are runtime admin toggles. Both must be true to allow the featur
 Composite endpoints: POST /catalog/{id}/purchase needs catalog and
 economy. POST /codes/redeem needs codes_redemption and inventory.
 
-auth is structural. Disabling it blocks login and token issuance.
-
-registration is independent of auth. You can stop new signups while keeping
-existing users logged in.
+auth is structural. Disabling it blocks login, registration, and token issuance.
+The registration endpoint requires both `auth` and `registration` to be enabled.
+You can stop new signups by disabling only `registration` while keeping existing
+users logged in.
 
 ### Querying the current state
 
@@ -868,32 +897,70 @@ curl -s http://localhost:8080/altoriaplay-service/features | jq
 Administrator rights are declared in config.json under altoriaplay.admin.
 Nothing here touches the RoCRAFTERO AI Assistant.
 
+The shipped defaults are deliberately **fail-closed**: no usernames or user IDs
+are pre-authorized, first-user automatic promotion is disabled, and runtime
+admin grants are disabled. Do not expose a fresh server to the Internet while
+relying on a generic `root` or `admin` username as your bootstrap mechanism.
+
 ```jsonc
 "admin": {
-  "usernames": ["root", "admin"],
+  "usernames": [],
   "user_ids": [],
-  "bootstrap_first_user_as_admin": true,
+  "bootstrap_first_user_as_admin": false,
   "sync_on_startup": true,
-  "allow_runtime_grants": true
+  "allow_runtime_grants": false
 }
 ```
 
+### Secure first-admin setup
+
+1. Keep the listener loopback-only during initial setup: set `server.listen` to
+   `127.0.0.1:8080` in config.json and start the server.
+2. Register the intended owner account locally. Use a unique username rather
+   than a generic name that an outside user could guess.
+
+   ```bash
+   curl -s http://127.0.0.1:8080/altoriaplay-service/auth/register \
+     -H 'Content-Type: application/json' \
+     -d '{"username":"platform-owner","email":"owner@example.com","password":"replace-with-a-strong-password"}'
+   ```
+
+3. Record the returned `user_id`, stop the server, and add that ID to
+   `altoriaplay.admin.user_ids`. For example, replace `1` below with the ID
+   returned by registration:
+
+   ```jsonc
+   "admin": {
+     "usernames": [],
+     "user_ids": [1],
+     "bootstrap_first_user_as_admin": false,
+     "sync_on_startup": true,
+     "allow_runtime_grants": false
+   }
+   ```
+
+4. After confirming the ID, change `server.listen` to the intended interface
+   (for example `:8080` behind a firewall / HTTPS reverse proxy) and restart.
+   Startup synchronizes the configured administrator ID. The owner can then
+   sign in and use the admin API.
+
 ### Field reference
 
-usernames	Case-insensitive. Promoted at registration and on boot. Cannot be demoted via API.
-user_ids	Same, but matched by ID.
-bootstrap_first_user_as_admin	If the DB has zero users, the first registration becomes admin.
-sync_on_startup	Promotes every listed user on every boot. Never demotes.
-allow_runtime_grants	If false, grant / revoke return 403.
+- `usernames`: case-insensitive accounts promoted at registration and on boot.
+  Only configure names that are intentionally reserved and protected from
+  third-party registration; user IDs are safer for production deployments.
+- `user_ids`: account IDs promoted on boot. Recommended for production.
+- `bootstrap_first_user_as_admin`: if enabled, the first account becomes admin.
+  Enable only while the listener is loopback-only and registration is controlled.
+- `sync_on_startup`: promotes every listed user on each boot. Never demotes.
+- `allow_runtime_grants`: if false, the grant/revoke endpoints return HTTP 403.
+
 ### How a user becomes admin
 
-Config username match
-
-Config user-id match
-
-First-user bootstrap (if enabled)
-
-Runtime grant via API (if enabled)
+- Config username match (only when explicitly configured).
+- Config user-ID match.
+- First-user bootstrap (only when explicitly enabled).
+- Runtime grant via API (only when explicitly enabled).
 
 ### Sync-on-startup rule
 
@@ -923,16 +990,12 @@ allow_runtime_grants must be true.
 
 revoke refuses on config-protected users or on the caller themselves.
 
-### Example: fresh deployment
+### Initial administrator bootstrap
 
-```bash
-rm -f altoria.db
-go run ./cmd/server &
-
-curl -sX POST http://localhost:8080/altoriaplay-service/auth/register \
-  -d '{"username":"alice","email":"alice@example.com","password":"hunter22"}'
-# → {"ok":true,"data":{"user_id":1,"token":"…","is_admin":true}}
-```
+Follow the **Secure first-admin setup** above before exposing the listener. The
+shipped configuration never grants admin rights to the first public registrant.
+Keep the service loopback-only until the intended owner's returned `user_id` is
+listed in `altoriaplay.admin.user_ids` and has been synchronized on restart.
 
 ### Example: runtime grant
 
@@ -961,32 +1024,27 @@ curl -sX POST "http://localhost:8080/altoriaplay-service/admin/admins/1/revoke" 
 "allow_runtime_grants": false
 ```
 
-Every grant / revoke returns 403. Edit admin.usernames and restart to promote
-the intended accounts.
+Every grant / revoke returns 403. For production, edit `admin.user_ids` and
+restart to promote the intended accounts. Use `admin.usernames` only for names
+that are explicitly reserved from public registration.
 
-## 11 · Storage backends
+## 11 · Storage backend support
 
-Default is SQLite. To switch to PostgreSQL or MySQL:
+This version of the backend supports **SQLite only**, using the pure-Go
+`modernc.org/sqlite` driver. The `database.driver` value must be `sqlite` (the
+legacy alias `sqlite3` is accepted internally). Selecting `postgres`, `mysql`, or
+another driver causes startup to fail with an explicit unsupported-driver error.
 
-Edit `config.json`:
+The current store deliberately uses one open database connection. This avoids
+SQLite write-lock contention and prevents handlers from deadlocking by opening a
+second connection while a transaction is active. Keep `database.max_open_conns`
+at `1`; values greater than `1` are rejected during configuration validation.
 
-```jsonc
-{ "database": { "driver": "postgres", "dsn": "postgres://user:pass@host/db" } }
-```
-
-Import the driver in internal/store/store.go:
-
-```go
-import _ "github.com/jackc/pgx/v5/stdlib"   // postgres
-// or
-import _ "github.com/go-sql-driver/mysql"   // mysql
-```
-
-Adjust migrate() DDL: INTEGER PRIMARY KEY AUTOINCREMENT →
-BIGSERIAL PRIMARY KEY (Postgres) or BIGINT AUTO_INCREMENT PRIMARY KEY (MySQL);
-INTEGER → BIGINT.
-
-Everything else is portable across the three drivers.
+PostgreSQL and MySQL are **not implemented by this build**. Supporting them requires
+adding and registering a driver, replacing SQLite-specific DDL and `PRAGMA`
+initialization, and testing transaction and migration behaviour against each
+engine. Merely changing `database.driver` or importing another driver is not
+sufficient.
 
 ## 12 · File formats
 
@@ -1043,7 +1101,7 @@ All API responses are in English. All authenticated routes require
 | GET | /altoriaplay-service/users/{id} | Public profile |
 | PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar |
 | GET | /altoriaplay-service/users/{id}/inventory | Item inventory |
-| PUT | /altoriaplay-service/presence | Set status: 1 = Online, 2 = In Studio, 3 = In Game |
+| PUT | /altoriaplay-service/presence | Set status to a value configured in `altoriaplay.presence_codes` (defaults: 1 = Online, 2 = In Studio, 3 = In Game) |
 | GET | /altoriaplay-service/presence | Presence list for all users |
 | GET | /altoriaplay-service/friends | Friends list |
 | POST | /altoriaplay-service/friend-requests | Send a friend request |
