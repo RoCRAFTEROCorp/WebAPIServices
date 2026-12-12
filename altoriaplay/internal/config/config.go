@@ -40,6 +40,7 @@ type FeatureFlags struct {
 	Registration    bool `json:"registration"`
 	Users           bool `json:"users"`
 	Inventory       bool `json:"inventory"`
+	Avatar          bool `json:"avatar"`
 	Presence        bool `json:"presence"`
 	Friends         bool `json:"friends"`
 	Chat            bool `json:"chat"`
@@ -94,6 +95,7 @@ type AltoriaPlayConfig struct {
 	Chat               ChatConfig     `json:"chat"`
 	Economy            EconomyConfig  `json:"economy"`
 	Catalog            CatalogConfig  `json:"catalog"`
+	Avatar             AvatarConfig   `json:"avatar"`
 	Forums             ForumsConfig   `json:"forums"`
 	Groups             GroupsConfig   `json:"groups"`
 	Formats            FormatsConfig  `json:"formats"`
@@ -150,7 +152,7 @@ func Defaults() Config {
 				Auth: true, Registration: true, Users: true, Inventory: true,
 				Presence: true, Friends: true, Chat: true, Catalog: true,
 				Economy: true, CodesRedemption: true, Games: true,
-				Forums: true, Groups: true, Admin: true,
+				Forums: true, Groups: true, Admin: true, Avatar: true,
 			},
 			Admin: AdminConfig{
 				// Admin identities must be explicitly configured after the initial
@@ -165,7 +167,8 @@ func Defaults() Config {
 			PresenceCodes: map[string]int{"online": 1, "in_studio": 2, "in_game": 3},
 			Chat:          ChatConfig{DMRequiresFriendship: true, GroupInviteRequiresFriends: true, MaxMessagesPerFetch: 500},
 			Economy:       EconomyConfig{CurrencyName: "Bricks", Enabled: true, StartingBalance: 100, CreatorRevenueSharePct: 70},
-			Catalog:       CatalogConfig{AllowedAssetTypes: []string{"model", "mesh", "xml", "game"}, MaxAssetBytes: 50 << 20},
+			Catalog:       CatalogConfig{AllowedAssetTypes: DefaultCatalogAssetTypes(), MaxAssetBytes: 50 << 20},
+			Avatar:        AvatarConfig{Enabled: true, MaxWearItems: 25, DefaultBodyColors: DefaultBodyColors(), Categories: DefaultAvatarCategories()},
 			Forums:        ForumsConfig{DefaultSettings: map[string]any{"locked": false, "allow_replies": true}},
 			Groups:        GroupsConfig{DefaultConfig: map[string]any{"join_policy": "open", "max_members": 500}},
 			Formats:       FormatsConfig{ATPFVersion: 1, ATPMVersion: 1, ATXMVersion: 1},
@@ -415,19 +418,64 @@ func (c *Config) Validate() error {
 		c.AltoriaPlay.Catalog.MaxAssetBytes = base64RawLimit
 	}
 	if len(c.AltoriaPlay.Catalog.AllowedAssetTypes) == 0 {
-		c.AltoriaPlay.Catalog.AllowedAssetTypes = []string{"model", "mesh", "xml", "game"}
+		c.AltoriaPlay.Catalog.AllowedAssetTypes = DefaultCatalogAssetTypes()
 	}
-	validAssetTypes := map[string]bool{"model": true, "mesh": true, "xml": true, "game": true}
 	seenAssetTypes := make(map[string]bool, len(c.AltoriaPlay.Catalog.AllowedAssetTypes))
 	for _, assetType := range c.AltoriaPlay.Catalog.AllowedAssetTypes {
 		assetType = strings.TrimSpace(assetType)
-		if !validAssetTypes[assetType] {
+		if !IsSupportedCatalogAssetType(assetType) {
 			return fmt.Errorf("altoriaplay.catalog.allowed_asset_types contains unsupported type %q", assetType)
 		}
-		if seenAssetTypes[assetType] {
+		normalizedAssetType := strings.ToLower(assetType)
+		if seenAssetTypes[normalizedAssetType] {
 			return fmt.Errorf("altoriaplay.catalog.allowed_asset_types contains duplicate type %q", assetType)
 		}
-		seenAssetTypes[assetType] = true
+		seenAssetTypes[normalizedAssetType] = true
+	}
+	// Avatar defaults are also applied when older config.json files omit the
+	// avatar section, so upgrading an existing deployment remains compatible.
+	if c.AltoriaPlay.Avatar.MaxWearItems <= 0 {
+		c.AltoriaPlay.Avatar.MaxWearItems = 25
+	}
+	if c.AltoriaPlay.Avatar.MaxWearItems > 100 {
+		return fmt.Errorf("altoriaplay.avatar.max_wear_items cannot exceed 100")
+	}
+	if len(c.AltoriaPlay.Avatar.Categories) == 0 {
+		c.AltoriaPlay.Avatar.Categories = DefaultAvatarCategories()
+	}
+	seenAvatarCategories := make(map[string]bool, len(c.AltoriaPlay.Avatar.Categories))
+	for _, category := range c.AltoriaPlay.Avatar.Categories {
+		name := strings.TrimSpace(category.Name)
+		if name == "" || strings.TrimSpace(category.DisplayName) == "" {
+			return fmt.Errorf("altoriaplay.avatar.categories entries require name and displayName")
+		}
+		key := strings.ToLower(name)
+		if seenAvatarCategories[key] {
+			return fmt.Errorf("altoriaplay.avatar.categories contains duplicate category %q", name)
+		}
+		seenAvatarCategories[key] = true
+		if category.ID < 0 {
+			return fmt.Errorf("altoriaplay.avatar.categories category %q has an invalid id", name)
+		}
+		for _, item := range category.Items {
+			if strings.TrimSpace(item.Name) == "" || strings.TrimSpace(item.DisplayName) == "" || item.ID <= 0 || strings.TrimSpace(item.CategoryType) == "" {
+				return fmt.Errorf("altoriaplay.avatar.categories category %q has an invalid item", name)
+			}
+		}
+	}
+	if c.AltoriaPlay.Avatar.DefaultBodyColors == nil {
+		c.AltoriaPlay.Avatar.DefaultBodyColors = DefaultBodyColors()
+	}
+	validBodyParts := map[string]bool{"head": true, "torso": true, "left_arm": true, "right_arm": true, "left_leg": true, "right_leg": true}
+	for part, color := range c.AltoriaPlay.Avatar.DefaultBodyColors {
+		if !validBodyParts[part] || !isHexColor(color) {
+			return fmt.Errorf("altoriaplay.avatar.default_body_colors.%s must be a #RRGGBB color for a supported body part", part)
+		}
+	}
+	for part := range validBodyParts {
+		if _, exists := c.AltoriaPlay.Avatar.DefaultBodyColors[part]; !exists {
+			c.AltoriaPlay.Avatar.DefaultBodyColors[part] = DefaultBodyColors()[part]
+		}
 	}
 	if c.AltoriaPlay.Chat.MaxMessagesPerFetch <= 0 || c.AltoriaPlay.Chat.MaxMessagesPerFetch > 1000 {
 		c.AltoriaPlay.Chat.MaxMessagesPerFetch = 500
@@ -436,4 +484,16 @@ func (c *Config) Validate() error {
 		c.AIAssistant.BrandName = "RoCRAFTERO AI Assistant"
 	}
 	return nil
+}
+
+func isHexColor(value string) bool {
+	if len(value) != 7 || value[0] != '#' {
+		return false
+	}
+	for _, r := range value[1:] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }

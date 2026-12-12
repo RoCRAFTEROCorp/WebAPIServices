@@ -246,7 +246,28 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 			return nil, err
 		}
 	default:
-		return nil, errors.New("unknown asset_type")
+		// Non-engine catalog assets (including avatar assets) are stored as
+		// bounded opaque payloads. The asset_type remains explicit so clients
+		// can choose the appropriate loader; engine formats stay strictly parsed.
+		if !isOpaqueCatalogAssetType(kind) {
+			return nil, errors.New("unknown asset_type")
+		}
 	}
 	return raw, nil
+}
+
+func isOpaqueCatalogAssetType(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "decal", "plugin", "animation", "audio", "meshpart", "dynamichead",
+		"video", "bundle", "accessories", "classicclothing", "tops", "bottoms", "shoes",
+		"place", "badge", "gamepass", "faces", "bodyparts", "hat", "faceaccessory",
+		"neckaccessory", "shoulderaccessory", "frontaccessory", "backaccessory",
+		"waistaccessory", "gear", "tshirt", "shirt", "pants", "hairaccessory",
+		"tshirtaccessory", "shirtaccessory", "sweateraccessory", "jacketaccessory",
+		"pantsaccessory", "shortsaccessory", "skirtsaccessory", "leftshoeaccessory",
+		"rightshoeaccessory", "emoteanimation", "avataranimations":
+		return true
+	default:
+		return false
+	}
 }

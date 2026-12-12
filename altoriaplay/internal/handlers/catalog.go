@@ -88,7 +88,7 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 		allowedTypes = []string{"model", "mesh", "xml", "game"}
 	}
 	for _, kind := range allowedTypes {
-		allowed[kind] = true
+		allowed[strings.ToLower(strings.TrimSpace(kind))] = true
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
@@ -107,11 +107,22 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 			return
 		}
 		body.Name = strings.TrimSpace(body.Name)
+		body.AssetType = strings.TrimSpace(body.AssetType)
+		switch strings.ToLower(body.AssetType) {
+		case "model":
+			body.AssetType = "model"
+		case "mesh":
+			body.AssetType = "mesh"
+		case "xml":
+			body.AssetType = "xml"
+		case "game":
+			body.AssetType = "game"
+		}
 		if body.Name == "" || len(body.Name) > 100 || len(body.Description) > 4000 || body.PriceBricks < 0 {
 			errJSON(w, 400, "name (1-100 chars), description (max 4000 chars), and non-negative price are required")
 			return
 		}
-		if !allowed[body.AssetType] {
+		if !allowed[strings.ToLower(body.AssetType)] {
 			errJSON(w, 400, "asset_type is not allowed by the catalog configuration")
 			return
 		}

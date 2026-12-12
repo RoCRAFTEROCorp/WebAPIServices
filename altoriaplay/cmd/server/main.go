@@ -75,7 +75,9 @@ func run() error {
 	// RoCRAFTERO AI Assistant (separate service namespace).
 	mux.Handle("POST /ai-assistant-service/chat", gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(st, ai)))
 	mux.Handle("GET /ai-assistant-service/info", gate(ai.Enabled, "ai_assistant", handlers.AssistantInfo(ai)))
-	mux.Handle("GET /altoriaplay-service/features", handlers.FeatureStatus(f))
+	features := f
+	features.Avatar = features.Avatar && cfg.AltoriaPlay.Avatar.Enabled
+	mux.Handle("GET /altoriaplay-service/features", handlers.FeatureStatus(features))
 
 	// Authentication endpoints are rate-limited per direct client IP. Do not
 	// trust X-Forwarded-For here: only enable proxy-aware IPs at a trusted edge.
@@ -89,7 +91,18 @@ func run() error {
 	// Profiles and inventory.
 	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventory(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventoryWithCategories(st, authMgr, cfg.AltoriaPlay.Avatar.Categories)))
+	mux.Handle("GET /altoriaplay-service/inventory/categories", gate(f.Inventory, "inventory", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
+
+	// Avatar appearance, skin colors, and owned catalog items.
+	avatarEnabled := f.Avatar && cfg.AltoriaPlay.Avatar.Enabled
+	mux.Handle("GET /altoriaplay-service/avatar/categories", gate(avatarEnabled, "avatar", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
+	mux.Handle("GET /altoriaplay-service/users/me/avatar", gate(avatarEnabled, "avatar", handlers.GetMyAvatar(st, authMgr, cfg.AltoriaPlay.Avatar.DefaultBodyColors)))
+	mux.Handle("GET /altoriaplay-service/users/{id}/avatar", gate(avatarEnabled, "avatar", handlers.GetUserAvatar(st, cfg.AltoriaPlay.Avatar.DefaultBodyColors)))
+	mux.Handle("PATCH /altoriaplay-service/users/me/avatar", gate(avatarEnabled, "avatar", handlers.UpdateAvatar(st, authMgr, cfg.AltoriaPlay.Avatar.DefaultBodyColors, cfg.AltoriaPlay.Avatar.MaxWearItems)))
+	mux.Handle("PUT /altoriaplay-service/users/me/avatar/body-colors", gate(avatarEnabled, "avatar", handlers.UpdateAvatarBodyColors(st, authMgr, cfg.AltoriaPlay.Avatar.DefaultBodyColors)))
+	mux.Handle("POST /altoriaplay-service/users/me/avatar/items/{id}/wear", gate(avatarEnabled, "avatar", handlers.WearAvatarItem(st, authMgr, cfg.AltoriaPlay.Avatar.MaxWearItems)))
+	mux.Handle("DELETE /altoriaplay-service/users/me/avatar/items/{id}", gate(avatarEnabled, "avatar", handlers.RemoveAvatarItem(st, authMgr)))
 
 	// Presence and friendship.
 	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))

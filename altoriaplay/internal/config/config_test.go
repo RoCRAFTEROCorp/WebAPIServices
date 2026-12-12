@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestDefaultsValidate(t *testing.T) {
 	cfg := Defaults()
@@ -169,5 +172,38 @@ func TestLoadShippedProjectConfig(t *testing.T) {
 	}
 	if cfg.AltoriaPlay.Admin.BootstrapFirstUserAsAdmin || cfg.AltoriaPlay.Admin.AllowRuntimeGrants {
 		t.Fatal("shipped config should use safe administrator defaults")
+	}
+	if !cfg.AltoriaPlay.Features.Avatar || !cfg.AltoriaPlay.Avatar.Enabled {
+		t.Fatal("shipped config should enable the avatar feature")
+	}
+	if !reflect.DeepEqual(cfg.AltoriaPlay.Avatar.Categories, DefaultAvatarCategories()) {
+		t.Fatal("shipped avatar category tree differs from the built-in default category tree")
+	}
+	if !reflect.DeepEqual(cfg.AltoriaPlay.Catalog.AllowedAssetTypes, DefaultCatalogAssetTypes()) {
+		t.Fatal("shipped catalog asset types differ from built-in defaults")
+	}
+}
+
+func TestDefaultAvatarConfigAndCategories(t *testing.T) {
+	cfg := Defaults()
+	if !cfg.AltoriaPlay.Features.Avatar || !cfg.AltoriaPlay.Avatar.Enabled {
+		t.Fatal("avatar feature should be enabled by default")
+	}
+	if cfg.AltoriaPlay.Avatar.MaxWearItems != 25 {
+		t.Fatalf("expected default wear limit 25, got %d", cfg.AltoriaPlay.Avatar.MaxWearItems)
+	}
+	if len(cfg.AltoriaPlay.Avatar.Categories) != 21 {
+		t.Fatalf("expected 21 avatar/inventory categories, got %d", len(cfg.AltoriaPlay.Avatar.Categories))
+	}
+	if !IsWearableAssetType("Hat") || IsWearableAssetType("Plugin") {
+		t.Fatal("wearable type classification is incorrect")
+	}
+}
+
+func TestAvatarColorsRejectMalformedValues(t *testing.T) {
+	cfg := Defaults()
+	cfg.AltoriaPlay.Avatar.DefaultBodyColors["head"] = "beige"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected malformed avatar skin color to be rejected")
 	}
 }

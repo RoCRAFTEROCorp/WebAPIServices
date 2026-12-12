@@ -48,9 +48,9 @@ altoriaplay/
 │       └── main.go            # Go HTTP server entry point
 ├── internal/
 │   ├── auth/                  # token and session authentication
-│   ├── config/                # config.json loading and defaults
+│   ├── config/                # config.json loading, avatar categories, and defaults
 │   ├── formats/               # ATPF format support
-│   ├── handlers/              # HTTP handlers for platform services
+│   ├── handlers/              # HTTP handlers, including avatar/inventory APIs
 │   └── store/                 # database setup, schema, and models
 └── studio/
     ├── CMakeLists.txt         # C++ Studio build definition
@@ -794,6 +794,63 @@ silently ignored. The ATPF, ATPM, and ATXM format handlers currently support ver
 rejects values that are not configured. Omitting the map restores the defaults 1, 2,
 and 3.
 
+### Avatar and inventory categories
+
+The avatar system is controlled by both `altoriaplay.features.avatar` and
+`altoriaplay.avatar.enabled`. Both must be true. The shipped `config.json` includes
+the category tree supplied for Decals, Models, Plugins, Animations, Audio, MeshParts,
+Dynamic Heads, Video, Bundles, Accessories, Classic Clothing, Hair, Tops, Bottoms,
+Shoes, Emotes, Faces, Places, Badges, Game Passes, and Avatar Animations.
+
+`altoriaplay.avatar.max_wear_items` limits the number of catalog items on one outfit
+(default 25, maximum 100). `default_body_colors` defines the initial `#RRGGBB` color
+for `head`, `torso`, `left_arm`, `right_arm`, `left_leg`, and `right_leg`. These colors
+and equipped catalog item IDs are persisted in SQLite (`user_avatars` and
+`user_avatar_items`). Existing databases are migrated automatically when the server
+starts because the tables are created with `IF NOT EXISTS`.
+
+Items can only be worn when an entry for the same catalog item exists in the user's
+`user_inventory` and its `asset_type` is avatar-compatible. A catalog entry by itself
+is not sufficient; the user must own or purchase it first. Non-avatar inventory types
+such as plugins, audio, places, and game passes remain visible in inventory categories
+but cannot be equipped on a character. Avatar asset payloads are size-limited opaque
+catalog blobs; this backend does not render or convert their mesh/texture formats.
+
+Example: update selected skin colors without changing the outfit:
+
+```bash
+curl -X PUT http://localhost:8080/altoriaplay-service/users/me/avatar/body-colors \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"colors":{"head":"#E6B58A","torso":"#D49A6A","left_arm":"#D49A6A","right_arm":"#D49A6A"}}'
+```
+
+Example: equip an owned catalog item and remove it later:
+
+```bash
+curl -X POST http://localhost:8080/altoriaplay-service/users/me/avatar/items/42/wear \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X DELETE http://localhost:8080/altoriaplay-service/users/me/avatar/items/42 \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`PATCH /altoriaplay-service/users/me/avatar` also supports a combined partial update:
+
+```json
+{
+  "body_colors": {"head":"#E6B58A"},
+  "catalog_item_ids": [42, 57, 91]
+}
+```
+
+When `catalog_item_ids` is included, it replaces the complete worn-item set; an empty
+array unequips everything. When omitted, the current outfit is preserved. `body_colors`
+merges the supplied parts and preserves the others. `GET /altoriaplay-service/avatar/categories`
+and `/inventory/categories` return the category tree. `GET /users/{id}/inventory` adds
+`category`, `category_type`, `category_id`, and `subcategory` fields to each owned item;
+pass `?category=Accessories` (or a category type such as `Hat`) to filter results. Each
+inventory result also includes `subcategory_id` when the configured tree supplies one.
+
 ### Runtime safety limits and deployment notes
 
 The server applies bounded request sizes before handlers read request bodies:
@@ -830,6 +887,7 @@ so enabled features incur zero per-request overhead.
       "registration":     true,
       "users":            true,
       "inventory":        true,
+      "avatar":           true,
       "presence":         true,
       "friends":          true,
       "chat":             true,
@@ -1100,7 +1158,15 @@ All API responses are in English. All authenticated routes require
 | --- | --- | --- |
 | GET | /altoriaplay-service/users/{id} | Public profile |
 | PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar |
-| GET | /altoriaplay-service/users/{id}/inventory | Item inventory |
+| GET | /altoriaplay-service/users/{id}/inventory | Item inventory, grouped with category metadata; optional `?category=Accessories` filter |
+| GET | /altoriaplay-service/inventory/categories | Full configured inventory category tree |
+| GET | /altoriaplay-service/avatar/categories | Full configured avatar category tree |
+| GET | /altoriaplay-service/users/me/avatar | Current authenticated user's avatar appearance |
+| GET | /altoriaplay-service/users/{id}/avatar | Public avatar appearance for a user |
+| PATCH | /altoriaplay-service/users/me/avatar | Partial body-color and/or complete worn-item update |
+| PUT | /altoriaplay-service/users/me/avatar/body-colors | Update one or more body-part colors |
+| POST | /altoriaplay-service/users/me/avatar/items/{id}/wear | Wear an owned, avatar-compatible catalog item |
+| DELETE | /altoriaplay-service/users/me/avatar/items/{id} | Remove a worn item |
 | PUT | /altoriaplay-service/presence | Set status to a value configured in `altoriaplay.presence_codes` (defaults: 1 = Online, 2 = In Studio, 3 = In Game) |
 | GET | /altoriaplay-service/presence | Presence list for all users |
 | GET | /altoriaplay-service/friends | Friends list |
