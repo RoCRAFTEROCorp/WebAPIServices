@@ -15,17 +15,23 @@ import (
 func main() {
 	cfgPath := envOr("CONFIG_PATH", "./config.json")
 	cfg, err := config.Load(cfgPath)
-	if err != nil { log.Fatalf("config: %v", err) }
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
 
 	secret := os.Getenv("TOKEN_SECRET")
-	if secret == "" { log.Fatal("TOKEN_SECRET env var is required") }
+	if secret == "" {
+		log.Fatal("TOKEN_SECRET env var is required")
+	}
 
 	st, err := store.OpenWithConfig(store.DatabaseConfig{
 		Driver:       cfg.Database.Driver,
 		DSN:          cfg.Database.DSN,
 		MaxOpenConns: cfg.Database.MaxOpenConns,
 	})
-	if err != nil { log.Fatalf("open store: %v", err) }
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
 	defer st.Close()
 
 	_ = st.SeedFromConfig(store.BrandConfig{
@@ -38,82 +44,165 @@ func main() {
 		CreatorRevenueSharePct: cfg.AltoriaPlay.Economy.CreatorRevenueSharePct,
 	})
 
+	// Sync config-listed admins on every boot (never demotes).
+	if err := st.SyncAdmins(store.AdminSyncConfig{
+		Usernames:     cfg.AltoriaPlay.Admin.Usernames,
+		UserIDs:       cfg.AltoriaPlay.Admin.UserIDs,
+		SyncOnStartup: cfg.AltoriaPlay.Admin.SyncOnStartup,
+	}); err != nil {
+		log.Fatalf("sync admins: %v", err)
+	}
+	if len(cfg.AltoriaPlay.Admin.Usernames) > 0 {
+		log.Printf("config admins: usernames=%v user_ids=%v",
+			cfg.AltoriaPlay.Admin.Usernames, cfg.AltoriaPlay.Admin.UserIDs)
+	}
+
 	authMgr := auth.New(secret, time.Duration(cfg.Auth.TokenTTLHours)*time.Hour)
+
+	f := cfg.AltoriaPlay.Features
+	ai := cfg.AIAssistant
 
 	mux := http.NewServeMux()
 
 	// ---- RoCRAFTERO AI Assistant (isolated from AltoriaPlay config) ----
-	mux.HandleFunc("POST /ai-assistant-service/chat", handlers.AssistantChat(st, cfg.AIAssistant))
-	mux.HandleFunc("GET  /ai-assistant-service/info", handlers.AssistantInfo(cfg.AIAssistant))
+	mux.HandleFunc("POST /ai-assistant-service/chat",
+		gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(st, ai)))
+	mux.HandleFunc("GET  /ai-assistant-service/info",
+		gate(ai.Enabled, "ai_assistant", handlers.AssistantInfo(ai)))
+
+	// ---- AltoriaPlay: public feature status ----
+	mux.HandleFunc("GET /altoriaplay-service/features", handlers.FeatureStatus(f))
 
 	// ---- AltoriaPlay: auth ----
-	mux.HandleFunc("POST /altoriaplay-service/auth/register", handlers.Register(st, authMgr, int64(cfg.Auth.BcryptCost), cfg.AltoriaPlay.Economy.StartingBalance))
-	mux.HandleFunc("POST /altoriaplay-service/auth/login", handlers.Login(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/auth/logout", handlers.Logout(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/auth/me", handlers.Me(st, authMgr))
+	mux.HandleFunc("POST /altoriaplay-service/auth/register",
+		gate(f.Registration, "registration",
+			handlers.Register(st, authMgr,
+				int64(cfg.Auth.BcryptCost),
+				cfg.AltoriaPlay.Economy.StartingBalance,
+				cfg.AltoriaPlay.Admin)))
+	mux.HandleFunc("POST /altoriaplay-service/auth/login",
+		gate(f.Auth, "auth", handlers.Login(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/auth/logout",
+		gate(f.Auth, "auth", handlers.Logout(st, authMgr)))
+	mux.HandleFunc("GET  /altoriaplay-service/auth/me",
+		gate(f.Auth, "auth", handlers.Me(st, authMgr)))
 
 	// ---- Users / profiles ----
-	mux.HandleFunc("GET  /altoriaplay-service/users/{id}", handlers.GetUser(st, authMgr))
-	mux.HandleFunc("PATCH /altoriaplay-service/users/me", handlers.UpdateMe(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/users/{id}/inventory", handlers.GetUserInventory(st, authMgr))
+	mux.HandleFunc("GET   /altoriaplay-service/users/{id}",
+		gate(f.Users, "users", handlers.GetUser(st, authMgr)))
+	mux.HandleFunc("PATCH /altoriaplay-service/users/me",
+		gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
+	mux.HandleFunc("GET   /altoriaplay-service/users/{id}/inventory",
+		gate(f.Inventory, "inventory", handlers.GetUserInventory(st, authMgr)))
 
-	// ---- Presence ----
-	mux.HandleFunc("PUT  /altoriaplay-service/presence", handlers.SetPresence(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/presence", handlers.GetPresence(st, authMgr))
+	// ---- Presence / friends ----
+	mux.HandleFunc("PUT /altoriaplay-service/presence",
+		gate(f.Presence, "presence", handlers.SetPresence(st, authMgr)))
+	mux.HandleFunc("GET /altoriaplay-service/presence",
+		gate(f.Presence, "presence", handlers.GetPresence(st, authMgr)))
+	mux.HandleFunc("GET  /altoriaplay-service/friends",
+		gate(f.Friends, "friends", handlers.ListFriends(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/friend-requests",
+		gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
+	mux.HandleFunc("GET  /altoriaplay-service/friend-requests",
+		gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/friend-requests/{id}/accept",
+		gate(f.Friends, "friends", handlers.AcceptFriendRequest(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/friend-requests/{id}/decline",
+		gate(f.Friends, "friends", handlers.DeclineFriendRequest(st, authMgr)))
 
-	// ---- Friends ----
-	mux.HandleFunc("GET  /altoriaplay-service/friends", handlers.ListFriends(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/friend-requests", handlers.SendFriendRequest(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/friend-requests", handlers.ListFriendRequests(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/friend-requests/{id}/accept", handlers.AcceptFriendRequest(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/friend-requests/{id}/decline", handlers.DeclineFriendRequest(st, authMgr))
-
-	// ---- Catalog + inventory + codes ----
-	mux.HandleFunc("GET  /altoriaplay-service/catalog", handlers.ListCatalog(st))
-	mux.HandleFunc("GET  /altoriaplay-service/catalog/{id}", handlers.GetCatalogItem(st))
-	mux.HandleFunc("POST /altoriaplay-service/catalog", handlers.CreateCatalogItem(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/catalog/{id}/publish", handlers.PublishCatalogItem(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/catalog/{id}/purchase", handlers.PurchaseCatalogItem(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/codes/redeem", handlers.RedeemCode(st, authMgr))
+	// ---- Catalog + codes + economy ----
+	mux.HandleFunc("GET  /altoriaplay-service/catalog",
+		gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
+	mux.HandleFunc("GET  /altoriaplay-service/catalog/{id}",
+		gate(f.Catalog, "catalog", handlers.GetCatalogItem(st)))
+	mux.HandleFunc("POST /altoriaplay-service/catalog",
+		gate(f.Catalog, "catalog", handlers.CreateCatalogItem(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/catalog/{id}/publish",
+		gate(f.Catalog, "catalog", handlers.PublishCatalogItem(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/catalog/{id}/purchase",
+		gate(f.Catalog, "catalog",
+			gate(f.Economy, "economy", handlers.PurchaseCatalogItem(st, authMgr))))
+	mux.HandleFunc("POST /altoriaplay-service/codes/redeem",
+		gate(f.CodesRedemption, "codes_redemption",
+			gate(f.Inventory, "inventory", handlers.RedeemCode(st, authMgr))))
 
 	// ---- Games (.ATPF) ----
-	mux.HandleFunc("GET  /altoriaplay-service/games", handlers.ListGames(st))
-	mux.HandleFunc("POST /altoriaplay-service/games", handlers.CreateGame(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/games/{id}", handlers.GetGame(st, authMgr))
-	mux.HandleFunc("PUT  /altoriaplay-service/games/{id}", handlers.UpdateGame(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/games/{id}/publish", handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))
-	mux.HandleFunc("GET  /altoriaplay-service/games/{id}/download", handlers.DownloadGame(st))
+	mux.HandleFunc("GET  /altoriaplay-service/games",
+		gate(f.Games, "games", handlers.ListGames(st)))
+	mux.HandleFunc("POST /altoriaplay-service/games",
+		gate(f.Games, "games", handlers.CreateGame(st, authMgr)))
+	mux.HandleFunc("GET  /altoriaplay-service/games/{id}",
+		gate(f.Games, "games", handlers.GetGame(st, authMgr)))
+	mux.HandleFunc("PUT  /altoriaplay-service/games/{id}",
+		gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/games/{id}/publish",
+		gate(f.Games, "games",
+			handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes)))
+	mux.HandleFunc("GET  /altoriaplay-service/games/{id}/download",
+		gate(f.Games, "games", handlers.DownloadGame(st)))
 
 	// ---- Forums ----
-	mux.HandleFunc("GET  /altoriaplay-service/forums", handlers.ListForums(st))
-	mux.HandleFunc("POST /altoriaplay-service/forums", handlers.CreateForum(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/forums/{id}/posts", handlers.ListPosts(st))
-	mux.HandleFunc("POST /altoriaplay-service/forums/{id}/posts", handlers.CreatePost(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/posts/{id}/replies", handlers.CreateReply(st, authMgr))
-	mux.HandleFunc("PATCH /altoriaplay-service/forums/{id}/settings", handlers.UpdateForumSettings(st, authMgr))
+	mux.HandleFunc("GET   /altoriaplay-service/forums",
+		gate(f.Forums, "forums", handlers.ListForums(st)))
+	mux.HandleFunc("POST  /altoriaplay-service/forums",
+		gate(f.Forums, "forums", handlers.CreateForum(st, authMgr)))
+	mux.HandleFunc("GET   /altoriaplay-service/forums/{id}/posts",
+		gate(f.Forums, "forums", handlers.ListPosts(st)))
+	mux.HandleFunc("POST  /altoriaplay-service/forums/{id}/posts",
+		gate(f.Forums, "forums", handlers.CreatePost(st, authMgr)))
+	mux.HandleFunc("POST  /altoriaplay-service/posts/{id}/replies",
+		gate(f.Forums, "forums", handlers.CreateReply(st, authMgr)))
+	mux.HandleFunc("PATCH /altoriaplay-service/forums/{id}/settings",
+		gate(f.Forums, "forums", handlers.UpdateForumSettings(st, authMgr)))
 
 	// ---- Groups ----
-	mux.HandleFunc("GET  /altoriaplay-service/groups", handlers.ListGroups(st))
-	mux.HandleFunc("POST /altoriaplay-service/groups", handlers.CreateGroup(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/groups/{id}", handlers.GetGroup(st))
-	mux.HandleFunc("PATCH /altoriaplay-service/groups/{id}/config", handlers.UpdateGroupConfig(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/groups/{id}/join", handlers.JoinGroup(st, authMgr))
+	mux.HandleFunc("GET   /altoriaplay-service/groups",
+		gate(f.Groups, "groups", handlers.ListGroups(st)))
+	mux.HandleFunc("POST  /altoriaplay-service/groups",
+		gate(f.Groups, "groups", handlers.CreateGroup(st, authMgr)))
+	mux.HandleFunc("GET   /altoriaplay-service/groups/{id}",
+		gate(f.Groups, "groups", handlers.GetGroup(st)))
+	mux.HandleFunc("PATCH /altoriaplay-service/groups/{id}/config",
+		gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr)))
+	mux.HandleFunc("POST  /altoriaplay-service/groups/{id}/join",
+		gate(f.Groups, "groups", handlers.JoinGroup(st, authMgr)))
 
 	// ---- Chat ----
-	mux.HandleFunc("GET  /altoriaplay-service/chats", handlers.ListChats(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/chats/dm", handlers.OpenDM(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/chats/group", handlers.CreateGroupChat(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/chats/{id}/invite", handlers.InviteToGroupChat(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/chats/{id}/messages", handlers.ListMessages(st, authMgr))
-	mux.HandleFunc("POST /altoriaplay-service/chats/{id}/messages", handlers.SendMessage(st, authMgr))
+	mux.HandleFunc("GET  /altoriaplay-service/chats",
+		gate(f.Chat, "chat", handlers.ListChats(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/chats/dm",
+		gate(f.Chat, "chat", handlers.OpenDM(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/chats/group",
+		gate(f.Chat, "chat", handlers.CreateGroupChat(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/chats/{id}/invite",
+		gate(f.Chat, "chat", handlers.InviteToGroupChat(st, authMgr)))
+	mux.HandleFunc("GET  /altoriaplay-service/chats/{id}/messages",
+		gate(f.Chat, "chat", handlers.ListMessages(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/chats/{id}/messages",
+		gate(f.Chat, "chat", handlers.SendMessage(st, authMgr)))
 
-	// ---- Economy (Bricks) ----
-	mux.HandleFunc("GET  /altoriaplay-service/economy/wallet", handlers.GetWallet(st, authMgr))
-	mux.HandleFunc("GET  /altoriaplay-service/economy/transactions", handlers.ListTransactions(st, authMgr))
+	// ---- Economy ----
+	mux.HandleFunc("GET /altoriaplay-service/economy/wallet",
+		gate(f.Economy, "economy", handlers.GetWallet(st, authMgr)))
+	mux.HandleFunc("GET /altoriaplay-service/economy/transactions",
+		gate(f.Economy, "economy", handlers.ListTransactions(st, authMgr)))
 
-	// ---- Admin ----
-	mux.HandleFunc("GET  /altoriaplay-service/admin/settings", handlers.GetPlatformSettings(st, authMgr))
-	mux.HandleFunc("PUT  /altoriaplay-service/admin/settings", handlers.SetPlatformSettings(st, authMgr))
+	// ---- Admin: platform settings ----
+	mux.HandleFunc("GET /altoriaplay-service/admin/settings",
+		gate(f.Admin, "admin", handlers.GetPlatformSettings(st, authMgr)))
+	mux.HandleFunc("PUT /altoriaplay-service/admin/settings",
+		gate(f.Admin, "admin", handlers.SetPlatformSettings(st, authMgr)))
+
+	// ---- Admin: admin roster (config-driven) ----
+	mux.HandleFunc("GET  /altoriaplay-service/admin/admins",
+		gate(f.Admin, "admin", handlers.ListAdmins(st, authMgr)))
+	mux.HandleFunc("POST /altoriaplay-service/admin/admins/{id}/grant",
+		gate(f.Admin, "admin",
+			handlers.GrantAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
+	mux.HandleFunc("POST /altoriaplay-service/admin/admins/{id}/revoke",
+		gate(f.Admin, "admin",
+			handlers.RevokeAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Listen,
@@ -126,7 +215,9 @@ func main() {
 }
 
 func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" { return v }
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
 	return def
 }
 

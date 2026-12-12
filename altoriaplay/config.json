@@ -2,7 +2,21 @@
   "server": { "listen": ":8080", "read_timeout_seconds": 30, "write_timeout_seconds": 30, "max_body_bytes": 104857600 },
   "database": { "driver": "sqlite", "dsn": "./altoria.db", "max_open_conns": 1 },
   "auth": { "token_ttl_hours": 24, "bcrypt_cost": 12, "mode": "opaque_db" },
+
   "altoriaplay": {
+    "features": {
+      "auth": true, "registration": true, "users": true, "inventory": true,
+      "presence": true, "friends": true, "chat": true, "catalog": true,
+      "economy": true, "codes_redemption": true, "games": true,
+      "forums": true, "groups": true, "admin": true
+    },
+    "admin": {
+      "usernames": ["root", "admin"],
+      "user_ids": [],
+      "bootstrap_first_user_as_admin": true,
+      "sync_on_startup": true,
+      "allow_runtime_grants": true
+    },
     "brand_name": "AltoriaPlay",
     "registration_open": true,
     "max_games_per_user": 50,
@@ -15,7 +29,9 @@
     "groups": { "default_config": { "join_policy": "open", "max_members": 500 } },
     "formats": { "atpf_version": 1, "atpm_version": 1, "atxm_version": 1 }
   },
+
   "ai_assistant": {
+    "enabled": true,
     "brand_name": "RoCRAFTERO AI Assistant",
     "owner": "RoCRAFTERO Corp",
     "provider": "stub",

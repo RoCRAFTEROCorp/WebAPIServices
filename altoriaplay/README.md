@@ -452,3 +452,17 @@ altoriaplay/
 ├── cmd/
 ├── internal/
 └── studio/
+
+## Admin access (AltoriaPlay only)
+
+Administrator rights are declared in `config.json` under `altoriaplay.admin`.
+Nothing here touches the RoCRAFTERO AI Assistant.
+
+```jsonc
+"admin": {
+  "usernames": ["root", "admin"],
+  "user_ids": [],
+  "bootstrap_first_user_as_admin": true,
+  "sync_on_startup": true,
+  "allow_runtime_grants": true
+}

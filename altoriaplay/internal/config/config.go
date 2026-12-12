@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 )
 
 type Config struct {
@@ -33,7 +34,56 @@ type AuthConfig struct {
 	Mode          string `json:"mode"`
 }
 
+type FeatureFlags struct {
+	Auth            bool `json:"auth"`
+	Registration    bool `json:"registration"`
+	Users           bool `json:"users"`
+	Inventory       bool `json:"inventory"`
+	Presence        bool `json:"presence"`
+	Friends         bool `json:"friends"`
+	Chat            bool `json:"chat"`
+	Catalog         bool `json:"catalog"`
+	Economy         bool `json:"economy"`
+	CodesRedemption bool `json:"codes_redemption"`
+	Games           bool `json:"games"`
+	Forums          bool `json:"forums"`
+	Groups          bool `json:"groups"`
+	Admin           bool `json:"admin"`
+}
+
+// AdminConfig controls who has admin access on AltoriaPlay.
+type AdminConfig struct {
+	Usernames                 []string `json:"usernames"`
+	UserIDs                   []int64  `json:"user_ids"`
+	BootstrapFirstUserAsAdmin bool     `json:"bootstrap_first_user_as_admin"`
+	SyncOnStartup             bool     `json:"sync_on_startup"`
+	AllowRuntimeGrants        bool     `json:"allow_runtime_grants"`
+}
+
+// IsUsernameProtected returns true if the username is in the config admin list.
+// Case-insensitive so "Root" and "root" both match.
+func (a AdminConfig) IsUsernameProtected(username string) bool {
+	for _, u := range a.Usernames {
+		if strings.EqualFold(u, username) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsUserIDProtected returns true if the user ID is in the config admin list.
+func (a AdminConfig) IsUserIDProtected(id int64) bool {
+	for _, x := range a.UserIDs {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
 type AltoriaPlayConfig struct {
+	Features           FeatureFlags   `json:"features"`
+	Admin              AdminConfig    `json:"admin"`
 	BrandName          string         `json:"brand_name"`
 	RegistrationOpen   bool           `json:"registration_open"`
 	MaxGamesPerUser    int            `json:"max_games_per_user"`
@@ -81,6 +131,7 @@ type FormatsConfig struct {
 }
 
 type AIAssistantConfig struct {
+	Enabled      bool   `json:"enabled"`
 	BrandName    string `json:"brand_name"`
 	Owner        string `json:"owner"`
 	Provider     string `json:"provider"`
@@ -93,6 +144,19 @@ func Defaults() Config {
 		Database: DatabaseConfig{Driver: "sqlite", DSN: "./altoria.db", MaxOpenConns: 1},
 		Auth:     AuthConfig{TokenTTLHours: 24, BcryptCost: 12, Mode: "opaque_db"},
 		AltoriaPlay: AltoriaPlayConfig{
+			Features: FeatureFlags{
+				Auth: true, Registration: true, Users: true, Inventory: true,
+				Presence: true, Friends: true, Chat: true, Catalog: true,
+				Economy: true, CodesRedemption: true, Games: true,
+				Forums: true, Groups: true, Admin: true,
+			},
+			Admin: AdminConfig{
+				Usernames:                 []string{"root"},
+				UserIDs:                   []int64{},
+				BootstrapFirstUserAsAdmin: true,
+				SyncOnStartup:             true,
+				AllowRuntimeGrants:        true,
+			},
 			BrandName: "AltoriaPlay", RegistrationOpen: true, MaxGamesPerUser: 50, MaxATPFUploadBytes: 100 << 20,
 			PresenceCodes: map[string]int{"online": 1, "in_studio": 2, "in_game": 3},
 			Chat:          ChatConfig{DMRequiresFriendship: true, GroupInviteRequiresFriends: true, MaxMessagesPerFetch: 500},
@@ -103,6 +167,7 @@ func Defaults() Config {
 			Formats:       FormatsConfig{ATPFVersion: 1, ATPMVersion: 1, ATXMVersion: 1},
 		},
 		AIAssistant: AIAssistantConfig{
+			Enabled:   true,
 			BrandName: "RoCRAFTERO AI Assistant", Owner: "RoCRAFTERO Corp", Provider: "stub",
 			SystemPrompt: `You are the RoCRAFTERO AI Assistant, the official assistant for our products and services.
 You are exclusive of our fictional community-run brand and company "Answer".
@@ -124,8 +189,14 @@ func Load(path string) (Config, error) {
 			return cfg, err
 		}
 	}
-	if v := os.Getenv("LISTEN"); v != "" { cfg.Server.Listen = v }
-	if v := os.Getenv("DB_PATH"); v != "" { cfg.Database.DSN = v }
-	if v := os.Getenv("DB_DRIVER"); v != "" { cfg.Database.Driver = v }
+	if v := os.Getenv("LISTEN"); v != "" {
+		cfg.Server.Listen = v
+	}
+	if v := os.Getenv("DB_PATH"); v != "" {
+		cfg.Database.DSN = v
+	}
+	if v := os.Getenv("DB_DRIVER"); v != "" {
+		cfg.Database.Driver = v
+	}
 	return cfg, nil
 }
