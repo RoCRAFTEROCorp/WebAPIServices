@@ -1,6 +1,6 @@
 # Building AltoriaPlay Studio on Windows
 
-The desktop editor is a Qt 6 Widgets + Network application. The GUI target is
+The desktop editor is a Qt 6 Widgets + Network + OpenGLWidgets application. Its viewport requests a desktop OpenGL 3.3 core context. The GUI target is
 `altoria-studio.exe`; the separate `altoria-studio-cli.exe` contains diagnostic
 and automation commands.
 
@@ -9,7 +9,7 @@ and automation commands.
 - Visual Studio 2022 (MSVC 2022 x64 toolchain).
 - CMake 3.24 or newer. `BUILD-WINDOWS.bat` uses the Visual Studio-bundled CMake
   at the exact Community path configured in the project.
-- Qt 6 MSVC 2022 x64 development kit, including **Widgets** and **Network**.
+- Qt 6 MSVC 2022 x64 development kit, including **Widgets**, **Network**, **OpenGL** and **OpenGLWidgets**.
   The MinGW Qt kit is not compatible with MSVC builds.
 - Internet access for the first configuration if CMake must fetch libcurl or
   the pinned official Luau source.

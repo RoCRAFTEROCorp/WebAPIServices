@@ -454,6 +454,16 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 		publishedAt := time.Now().Unix()
 		digest := sha256.Sum256(raw)
 		checksum := hex.EncodeToString(digest[:])
+		var nextVersion int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(version_number),0)+1 FROM game_versions WHERE game_id=?`, id).Scan(&nextVersion); err != nil {
+			errJSON(w, 500, "could not allocate the next game version")
+			return
+		}
+		if _, err := tx.Exec(`INSERT INTO game_versions(game_id,owner_id,version_number,atpf_blob,sha256,created_at) VALUES(?,?,?,?,?,?)`,
+			id, uid, nextVersion, raw, checksum, publishedAt); err != nil {
+			errJSON(w, 500, "could not save game version history")
+			return
+		}
 		if _, err := tx.Exec(`UPDATE games SET atpf_blob=?,published=1,updated_at=? WHERE id=? AND owner_id=?`, raw, publishedAt, id, uid); err != nil {
 			errJSON(w, 500, "publish failed")
 			return
@@ -465,6 +475,7 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 		ok(w, map[string]any{
 			"published":  true,
 			"game_id":    id,
+			"version":    nextVersion,
 			"bytes":      len(raw),
 			"sha256":     checksum,
 			"updated_at": publishedAt,
@@ -567,5 +578,138 @@ func GetGamePublishStatus(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			payload["sha256"] = ""
 		}
 		ok(w, payload)
+	}
+}
+
+// ListGameVersions returns immutable, published ATPF snapshots owned by the caller.
+func ListGameVersions(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
+		var owner int64
+		if err := st.DB.QueryRow(`SELECT owner_id FROM games WHERE id=?`, id).Scan(&owner); err == sql.ErrNoRows {
+			errJSON(w, 404, "game not found or not owned by you")
+			return
+		} else if err != nil {
+			errJSON(w, 500, "game lookup failed")
+			return
+		}
+		if owner != uid {
+			errJSON(w, 404, "game not found or not owned by you")
+			return
+		}
+		rows, err := st.DB.Query(`SELECT id,version_number,LENGTH(atpf_blob),sha256,created_at FROM game_versions WHERE game_id=? AND owner_id=? ORDER BY version_number DESC LIMIT 100`, id, uid)
+		if err != nil {
+			errJSON(w, 500, "game version history lookup failed")
+			return
+		}
+		defer rows.Close()
+		out := make([]map[string]any, 0)
+		for rows.Next() {
+			var versionID, number, size, createdAt int64
+			var digest string
+			if err := rows.Scan(&versionID, &number, &size, &digest, &createdAt); err != nil {
+				errJSON(w, 500, "game version data could not be read")
+				return
+			}
+			out = append(out, map[string]any{"id": versionID, "version": number, "bytes": size, "sha256": digest, "created_at": createdAt})
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "game version history lookup failed")
+			return
+		}
+		ok(w, out)
+	}
+}
+
+// DownloadGameVersion permits only the owning creator to download a historical snapshot.
+func DownloadGameVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		gameID, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
+		versionID, err := pathInt(r, "version_id")
+		if err != nil {
+			errJSON(w, 400, "invalid version id")
+			return
+		}
+		var blob []byte
+		var number int64
+		var expectedDigest string
+		err = st.DB.QueryRow(`SELECT atpf_blob,version_number,sha256 FROM game_versions WHERE id=? AND game_id=? AND owner_id=?`, versionID, gameID, uid).Scan(&blob, &number, &expectedDigest)
+		if err == sql.ErrNoRows {
+			errJSON(w, 404, "game version not found")
+			return
+		}
+		if err != nil {
+			errJSON(w, 500, "game version download failed")
+			return
+		}
+		digest := sha256.Sum256(blob)
+		if hex.EncodeToString(digest[:]) != expectedDigest {
+			errJSON(w, 409, "game version failed its integrity check")
+			return
+		}
+		w.Header().Set("Content-Type", "application/atpf")
+		w.Header().Set("Content-Disposition", `attachment; filename="game-version-`+strconv.FormatInt(number, 10)+`.atpf"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(blob)))
+		_, _ = w.Write(blob)
+	}
+}
+
+// DeleteGame permanently deletes a game owned by the authenticated creator.
+func DeleteGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid game id")
+			return
+		}
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "game deletion temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`DELETE FROM game_assets WHERE game_id=?`, id); err != nil {
+			errJSON(w, 500, "could not delete game dependencies")
+			return
+		}
+		if _, err := tx.Exec(`DELETE FROM game_versions WHERE game_id=? AND owner_id=?`, id, uid); err != nil {
+			errJSON(w, 500, "could not delete game versions")
+			return
+		}
+		result, err := tx.Exec(`DELETE FROM games WHERE id=? AND owner_id=?`, id, uid)
+		if err != nil {
+			errJSON(w, 500, "game deletion failed")
+			return
+		}
+		count, _ := result.RowsAffected()
+		if count == 0 {
+			errJSON(w, 404, "game not found or not owned by you")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "game deletion could not be committed")
+			return
+		}
+		ok(w, map[string]any{"deleted": true, "game_id": id})
 	}
 }

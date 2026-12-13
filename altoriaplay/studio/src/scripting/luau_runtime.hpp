@@ -10,11 +10,13 @@ struct ScriptResult {
     std::string output;
 };
 
-// Executes a Luau chunk in a restricted VM with a read-only DataModel snapshot.
-// This is an editor-time script runner; simulation events and mutable engine
-// bindings are intentionally supplied by later runtime phases.
+// Executes Luau in a restricted, short-lived editor/test VM. The mutable
+// overload exposes controlled DataModel mutation APIs; a const overload keeps
+// source compatibility by executing against a private document copy.
 class LuauRuntime {
 public:
+    ScriptResult execute(const std::string& source, ATDocument& document,
+                         int time_limit_ms = 2000) const;
     ScriptResult execute(const std::string& source, const ATDocument& document,
                          int time_limit_ms = 2000) const;
     static bool available();
