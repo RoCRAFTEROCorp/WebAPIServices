@@ -1,4 +1,5 @@
 #include "publish/publisher.hpp"
+#include "network/auth.hpp"
 
 #include <curl/curl.h>
 #include <filesystem>
@@ -59,6 +60,7 @@ PublishResult publish_game_from_file(const PublishConfig& cfg, const std::string
     if (cfg.token.empty()) { result.body = "missing authentication token"; return result; }
     if (cfg.game_id <= 0) { result.body = "invalid game id"; return result; }
     if (cfg.api_base.empty()) { result.body = "missing API base URL"; return result; }
+    std::string security_error; if (!secure_api_base(cfg.api_base, security_error)) { result.body = security_error; return result; }
     std::string file_error;
     const uint64_t max_bytes = cfg.max_upload_bytes ? cfg.max_upload_bytes : 100ULL * 1024ULL * 1024ULL;
     std::string body = read_file(atpf_path, file_error, max_bytes);

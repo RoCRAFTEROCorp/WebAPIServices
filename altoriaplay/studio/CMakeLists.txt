@@ -23,6 +23,7 @@ add_executable(altoria-studio
     src/physics/physics.cpp
     src/network/network.cpp
     src/network/asset_client.cpp
+    src/network/auth.cpp
 )
 target_include_directories(altoria-studio PRIVATE src)
 
@@ -82,5 +83,7 @@ endif()
 target_link_libraries(altoria-studio PRIVATE Threads::Threads)
 
 if(WIN32)
-    target_link_libraries(altoria-studio PRIVATE ws2_32)
+    target_link_libraries(altoria-studio PRIVATE ws2_32 Advapi32)
+elseif(APPLE)
+    target_link_libraries(altoria-studio PRIVATE "-framework Security")
 endif()

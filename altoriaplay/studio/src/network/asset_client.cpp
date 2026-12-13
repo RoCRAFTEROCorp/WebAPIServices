@@ -1,4 +1,5 @@
 #include "network/asset_client.hpp"
+#include "network/auth.hpp"
 #include <curl/curl.h>
 #include <fstream>
 #include <sstream>
@@ -18,7 +19,7 @@ std::string base_url(std::string b){while(!b.empty()&&b.back()=='/')b.pop_back()
 std::string b64(const std::string& in){static const char*t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";std::string o;for(size_t i=0;i<in.size();i+=3){unsigned a=(unsigned char)in[i],b=i+1<in.size()?(unsigned char)in[i+1]:0,c=i+2<in.size()?(unsigned char)in[i+2]:0;o+=t[a>>2];o+=t[((a&3)<<4)|(b>>4)];o+=i+1<in.size()?t[((b&15)<<2)|(c>>6)]:'=';o+=i+2<in.size()?t[c&63]:'=';}return o;}
 std::string json_escape(const std::string&s){std::string o;for(unsigned char c:s){switch(c){case '"':o+="\\\"";break;case '\\':o+="\\\\";break;case '\n':o+="\\n";break;case '\r':o+="\\r";break;case '\t':o+="\\t";break;default:if(c<32){static const char*h="0123456789abcdef";o+="\\u00";o+=h[c>>4];o+=h[c&15];}else o+=char(c);}}return o;}
 AssetAPIResult request(const std::string& url,const std::string& token,const std::string& method,const std::string& body,const std::string& output=""){
- AssetAPIResult r;if(!init()){r.body="libcurl initialization failed";return r;}CURL*c=curl_easy_init();if(!c){r.body="could not create HTTP request";return r;}curl_slist*h=nullptr;std::string auth="Authorization: Bearer "+token;h=curl_slist_append(h,auth.c_str());h=curl_slist_append(h,"Accept: application/json");if(!body.empty()){h=curl_slist_append(h,"Content-Type: application/json");}
+ AssetAPIResult r;std::string security_error;if(!secure_api_base(url,security_error)){r.body=security_error;return r;}if(!init()){r.body="libcurl initialization failed";return r;}CURL*c=curl_easy_init();if(!c){r.body="could not create HTTP request";return r;}curl_slist*h=nullptr;std::string auth="Authorization: Bearer "+token;h=curl_slist_append(h,auth.c_str());h=curl_slist_append(h,"Accept: application/json");if(!body.empty()){h=curl_slist_append(h,"Content-Type: application/json");}
  Buffer b;std::ofstream file;if(!output.empty()){file.open(output,std::ios::binary|std::ios::trunc);if(!file){r.body="cannot open output file";curl_slist_free_all(h);curl_easy_cleanup(c);return r;}}
  curl_easy_setopt(c,CURLOPT_URL,url.c_str());curl_easy_setopt(c,CURLOPT_HTTPHEADER,h);curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,10L);curl_easy_setopt(c,CURLOPT_TIMEOUT,180L);curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,0L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,2L);curl_easy_setopt(c,CURLOPT_USERAGENT,"AltoriaPlay-Studio/1.0");
  if(method=="POST"){curl_easy_setopt(c,CURLOPT_POST,1L);curl_easy_setopt(c,CURLOPT_POSTFIELDS,body.data());curl_easy_setopt(c,CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)body.size());}

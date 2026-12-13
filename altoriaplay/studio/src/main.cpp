@@ -1,6 +1,7 @@
 #include "physics/physics.hpp"
 #include "network/network.hpp"
 #include "network/asset_client.hpp"
+#include "network/auth.hpp"
 #include "publish/publisher.hpp"
 #include <chrono>
 #include <thread>
@@ -126,11 +127,12 @@ int run_publish(const std::string& api_base, const std::string& game_id_text,
         std::fprintf(stderr, "invalid game id\n");
         return 2;
     }
-    const char* token = std::getenv("ALTORIA_TOKEN");
-    if (!token || !*token) {
+    std::string stored = altoria::load_studio_token(); const char* envtoken = std::getenv("ALTORIA_TOKEN"); std::string tokenValue = (envtoken && *envtoken) ? envtoken : stored; const char* token = tokenValue.c_str();
+    if (!*token) {
         std::fprintf(stderr, "set ALTORIA_TOKEN to a valid AltoriaPlay access token\n");
         return 2;
     }
+    auto session=altoria::studio_me(api_base,token); if(!session.ok){std::string e; altoria::clear_studio_token(e); std::fprintf(stderr,"Studio session is invalid or expired (HTTP %d). Please sign in again\\n",session.http_status); return 2;}
     altoria::PublishConfig cfg;
     cfg.api_base = api_base;
     cfg.game_id = static_cast<int64_t>(game_id);
@@ -148,8 +150,9 @@ int run_publish(const std::string& api_base, const std::string& game_id_text,
 }
 
 int run_asset_command(int argc,char**argv,const std::string& command){
-    const char* token=std::getenv("ALTORIA_TOKEN");
-    if(!token||!*token){std::fprintf(stderr,"set ALTORIA_TOKEN to a valid AltoriaPlay access token\n");return 2;}
+    std::string stored=altoria::load_studio_token(); const char* envtoken=std::getenv("ALTORIA_TOKEN"); std::string tokenValue=(envtoken&&*envtoken)?envtoken:stored; const char* token=tokenValue.c_str();
+    if(!*token){std::fprintf(stderr,"set ALTORIA_TOKEN to a valid AltoriaPlay access token\n");return 2;}
+    auto session=altoria::studio_me(argv[2],token); if(!session.ok){std::string e; altoria::clear_studio_token(e); std::fprintf(stderr,"Studio session is invalid or expired (HTTP %d). Please sign in again.\\n",session.http_status); return 2;}
     altoria::AssetAPIResult result;
     if(command=="--catalog-publish"){
         if(argc!=4){std::fprintf(stderr,"usage: altoria-studio --catalog-publish <api-base> <item-id>\\n");return 2;}
@@ -185,9 +188,33 @@ int run_asset_command(int argc,char**argv,const std::string& command){
     return 0;
 }
 
+
+int run_auth_command(int argc,char**argv,const std::string&cmd){
+ if(cmd=="--login"||cmd=="--signup"){
+  int need=cmd=="--login"?5:6;if(argc!=need){std::fprintf(stderr,cmd=="--login"?"usage: --login <api-base> <username/email> <password>\n":"usage: --signup <api-base> <username> <email> <password>\n");return 2;}
+  std::string error;if(!altoria::secure_api_base(argv[2],error)){std::fprintf(stderr,"%s\n",error.c_str());return 2;}
+  auto r=cmd=="--login"?altoria::studio_login(argv[2],argv[3],argv[4]):altoria::studio_register(argv[2],argv[3],argv[4],argv[5]);
+  if(!r.ok){std::fprintf(stderr,"Authentication failed (HTTP %d): %s\n",r.http_status,r.body.c_str());return 1;}
+  if(r.token.empty()){std::fprintf(stderr,"Server response did not contain a session token; inspect auth API response contract.\n");return 1;}
+  if(!altoria::save_studio_token(r.token,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
+  std::puts("Signed in; session saved in the operating-system credential store.");return 0;
+ }
+ if(cmd=="--whoami"||cmd=="--logout"){
+  if(argc!=3){std::fprintf(stderr,"usage: %s <api-base>\n",cmd.c_str());return 2;}
+  std::string token=altoria::load_studio_token();if(token.empty()){std::puts("No saved Studio session.");return 1;}
+  auto r=cmd=="--whoami"?altoria::studio_me(argv[2],token):altoria::studio_logout(argv[2],token);
+  if(!r.ok){std::fprintf(stderr,"Session request failed (HTTP %d): %s\n",r.http_status,r.body.c_str());}
+  std::string e;altoria::clear_studio_token(e);
+  if(cmd=="--logout"&&r.ok){std::puts("Logged out and local session cleared.");return 0;}
+  if(cmd=="--whoami"&&r.ok){std::puts(r.body.c_str());return 0;}return 1;
+ }
+ return 2;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if(argc>1){std::string c=argv[1];if(c=="--login"||c=="--signup"||c=="--whoami"||c=="--logout")return run_auth_command(argc,argv,c);}
     if (argc > 1 && (std::string(argv[1]) == "--catalog-publish" || std::string(argv[1]) == "--catalog-upload" || std::string(argv[1]) == "--game-assets-set" || std::string(argv[1]) == "--catalog-list" || std::string(argv[1]) == "--catalog-download" || std::string(argv[1]) == "--game-asset-download" || std::string(argv[1]) == "--assets-list" || std::string(argv[1]) == "--asset-download" || std::string(argv[1]) == "--asset-upload")) return run_asset_command(argc, argv, argv[1]);
     if (argc > 1 && std::string(argv[1]) == "--publish") {
         if (argc != 5) {
