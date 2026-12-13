@@ -39,6 +39,37 @@ func ListCatalog(st *store.Store) http.HandlerFunc {
 	}
 }
 
+// ListOwnedCatalogItems exposes the authenticated creator's published and
+// unpublished catalog drafts for the Studio asset manager.
+func ListOwnedCatalogItems(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		rows, err := st.DB.Query(`SELECT id,name,description,price_bricks,asset_type,creator_id,published,created_at FROM catalog_items WHERE creator_id=? ORDER BY created_at DESC LIMIT 500`, uid)
+		if err != nil {
+			errJSON(w, 500, "owned catalog items lookup failed")
+			return
+		}
+		defer rows.Close()
+		out := make([]store.CatalogItem, 0)
+		for rows.Next() {
+			var item store.CatalogItem
+			if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.PriceBricks, &item.AssetType, &item.CreatorID, &item.Published, &item.CreatedAt); err != nil {
+				errJSON(w, 500, "owned catalog item data could not be read")
+				return
+			}
+			out = append(out, item)
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "owned catalog item data could not be read")
+			return
+		}
+		ok(w, out)
+	}
+}
+
 func GetCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
@@ -85,7 +116,7 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 	}
 	allowed := make(map[string]bool, len(allowedTypes))
 	if len(allowedTypes) == 0 {
-		allowedTypes = []string{"model", "mesh", "xml", "game", "atpf", "atpm", "atxm"}
+		allowedTypes = []string{"model", "mesh", "xml", "game", "atpf", "atpm", "atml", "atxm"}
 	}
 	for _, kind := range allowedTypes {
 		allowed[strings.ToLower(strings.TrimSpace(kind))] = true
@@ -113,6 +144,8 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 			body.AssetType = "model"
 		case "atpm":
 			body.AssetType = "atpm"
+		case "atml":
+			body.AssetType = "atml"
 		case "mesh":
 			body.AssetType = "mesh"
 		case "xml":

@@ -250,6 +250,20 @@ int main(int argc, char** argv) {
     argv = normalized_argv.data();
     argc = static_cast<int>(normalized_argv.size());
 
+    if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
+        std::puts("AltoriaPlay Studio CLI\n\n"
+                  "  --physics-demo                         Run the built-in physics diagnostic\n"
+                  "  --server [port]                        Start the network test server\n"
+                  "  --client [host] [port]                 Run the network test client\n"
+                  "  --login [api-base] <user> <password>   Sign in and store a session\n"
+                  "  --signup [api-base] <user> <email> <password>\n"
+                  "  --whoami [api-base]                    Inspect the saved session\n"
+                  "  --logout [api-base]                    Clear the saved session\n"
+                  "  --publish [api-base] <game-id> <file.atpf>\n"
+                  "  --publish-status [api-base] <game-id>\n"
+                  "The graphical editor is the Qt 6 altoria-studio target.");
+        return 0;
+    }
     if(argc>1){std::string c=argv[1];if(c=="--login"||c=="--signup"||c=="--whoami"||c=="--logout")return run_auth_command(argc,argv,c);}
     if (argc > 1 && (std::string(argv[1]) == "--catalog-publish" || std::string(argv[1]) == "--catalog-upload" || std::string(argv[1]) == "--game-assets-set" || std::string(argv[1]) == "--catalog-list" || std::string(argv[1]) == "--catalog-download" || std::string(argv[1]) == "--game-asset-download" || std::string(argv[1]) == "--assets-list" || std::string(argv[1]) == "--asset-download" || std::string(argv[1]) == "--asset-upload")) return run_asset_command(argc, argv, argv[1]);
     if (argc > 1 && std::string(argv[1]) == "--publish") {
@@ -266,6 +280,10 @@ int main(int argc, char** argv) {
         }
         return run_publish(argv[2], argv[3], "", true);
     }
+    if (argc > 1 && std::string(argv[1]) == "--physics-demo") {
+        run_physics_demo();
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--server") {
         const auto port = argc > 2 ? static_cast<uint16_t>(std::strtoul(argv[2], nullptr, 10)) : 27015;
         run_network_server(port);
@@ -277,6 +295,9 @@ int main(int argc, char** argv) {
         run_network_client(host, port);
         return 0;
     }
-    run_physics_demo();
+    std::puts("AltoriaPlay Studio command-line tools\n\n"
+              "Use the Qt 6 desktop executable (altoria-studio.exe) for the editor.\n"
+              "Available diagnostic command: --physics-demo\n"
+              "Use --help for the full automation command list.");
     return 0;
 }

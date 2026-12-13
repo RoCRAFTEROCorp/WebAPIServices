@@ -123,12 +123,61 @@ func TestValidateAssetRecognizesEngineExtensions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	atml, err := EncodeATML(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		kind string
 		raw  []byte
-	}{{"atpf", atpf}, {"atpm", atpm}, {"atxm", atxm}} {
+	}{{"atpf", atpf}, {"atpm", atpm}, {"atml", atml}, {"atxm", atxm}} {
 		if _, err := ValidateAsset(tc.kind, base64.StdEncoding.EncodeToString(tc.raw)); err != nil {
 			t.Errorf("%s rejected: %v", tc.kind, err)
 		}
+	}
+}
+
+func TestATPFPreservesDataModelIdentityAndPlatformMetadata(t *testing.T) {
+	doc := &ATDocument{
+		Name: "Place with hierarchy", Description: "DataModel metadata",
+		PlatformGameID: 98765, EngineVersion: "altoria-1.0",
+		Instances: []Instance{
+			{ID: "workspace-1", Class: "Workspace", Name: "Workspace",
+				Transform: []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}},
+			{ID: "part-1", ParentID: "workspace-1", Class: "Part", Name: "Part",
+				Transform: []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1}},
+		},
+	}
+	raw, err := EncodeATPF(doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(raw); err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, err := DecodeATPF(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Description != doc.Description || decoded.PlatformGameID != doc.PlatformGameID {
+		t.Fatalf("metadata was not preserved: %#v", decoded)
+	}
+	if len(decoded.Instances) != 2 || decoded.Instances[1].ID != "part-1" || decoded.Instances[1].ParentID != "workspace-1" {
+		t.Fatalf("DataModel identity was not preserved: %#v", decoded.Instances)
+	}
+}
+
+func TestValidateATPFRejectsParentCycle(t *testing.T) {
+	identity := []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+	doc := &ATDocument{Name: "cycle", Instances: []Instance{
+		{ID: "a", ParentID: "b", Class: "Folder", Name: "A", Transform: identity},
+		{ID: "b", ParentID: "a", Class: "Folder", Name: "B", Transform: identity},
+	}}
+	raw, err := EncodeATPF(doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(raw); err == nil || !strings.Contains(err.Error(), "parent cycle") {
+		t.Fatalf("expected parent cycle validation error, got %v", err)
 	}
 }

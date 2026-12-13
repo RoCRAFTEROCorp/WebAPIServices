@@ -136,6 +136,7 @@ func run() error {
 	uploadSlots := make(chan struct{}, 1)
 	downloadSlots := make(chan struct{}, 1)
 	mux.Handle("GET /altoriaplay-service/catalog", gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
+	mux.Handle("GET /altoriaplay-service/catalog/mine", gate(f.Catalog, "catalog", handlers.ListOwnedCatalogItems(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/catalog/{id}", gate(f.Catalog, "catalog", handlers.GetCatalogItem(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/catalog/{id}/asset", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadCatalogAsset(st, authMgr))))
 	mux.Handle("POST /altoriaplay-service/catalog", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CreateCatalogItem(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes, cfg.AltoriaPlay.Catalog.AllowedAssetTypes))))
@@ -145,12 +146,14 @@ func run() error {
 
 	// Games and ATPF.
 	mux.Handle("GET /altoriaplay-service/games", gate(f.Games, "games", handlers.ListGames(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/games/mine", gate(f.Games, "games", handlers.ListOwnedGames(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/games", gate(f.Games, "games", handlers.CreateGame(st, authMgr, cfg.AltoriaPlay.MaxGamesPerUser)))
 	mux.Handle("GET /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.GetGame(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/games/{id}/assets", gate(f.Games, "games", handlers.ListGameAssets(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/games/{id}/assets/{asset_id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGameAsset(st, authMgr))))
 	mux.Handle("PUT /altoriaplay-service/games/{id}/assets", gate(f.Games, "games", handlers.SetGameAssets(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/games/{id}/draft", withSemaphore(uploadSlots, gate(f.Games, "games", handlers.SaveGameDraft(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))))
 	mux.Handle("POST /altoriaplay-service/games/{id}/publish", withSemaphore(uploadSlots, gate(f.Games, "games", handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))))
 	mux.Handle("GET /altoriaplay-service/games/{id}/publish/status", gate(f.Games, "games", handlers.GetGamePublishStatus(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st, authMgr))))

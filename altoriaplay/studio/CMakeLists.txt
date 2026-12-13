@@ -1,46 +1,117 @@
 cmake_minimum_required(VERSION 3.24)
-project(AltoriaStudio CXX C)
+project(AltoriaStudio VERSION 2.0.0 LANGUAGES C CXX)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(ALTORIA_USE_VULKAN "Build Vulkan backend" ON)
-option(ALTORIA_USE_OPENGL "Build OpenGL backend" ON)
+option(ALTORIA_BUILD_GUI "Build the Qt 6 desktop Studio" ON)
+option(ALTORIA_REQUIRE_QT6 "Fail configuration if Qt 6 is unavailable" OFF)
+option(ALTORIA_ENABLE_LUAU "Fetch and embed the official Luau VM in the GUI Studio" ON)
+option(ALTORIA_USE_VULKAN "Build optional Vulkan backend" ON)
+option(ALTORIA_USE_OPENGL "Build optional OpenGL backend" ON)
+option(ALTORIA_BUILD_TESTS "Build Studio format and DataModel tests" ON)
+
+# Visual Studio/MSBuild creates extra nested projects under the binary tree.
+# Keep Windows build trees short to avoid the classic MAX_PATH failure.
+if(WIN32 AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+    string(LENGTH "${CMAKE_BINARY_DIR}" ALTORIA_STUDIO_BINARY_DIR_LENGTH)
+    if(ALTORIA_STUDIO_BINARY_DIR_LENGTH GREATER 80)
+        message(FATAL_ERROR
+            "Altoria Studio: the Windows build directory is too long "
+            "(${ALTORIA_STUDIO_BINARY_DIR_LENGTH} characters):\n  ${CMAKE_BINARY_DIR}\n\n"
+            "Use BUILD-WINDOWS.bat or a short build directory such as C:/b/AltoriaStudio.")
+    endif()
+endif()
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND AND NOT WIN32)
     pkg_check_modules(LIBCURL QUIET IMPORTED_TARGET libcurl)
 endif()
-if(NOT TARGET PkgConfig::LIBCURL)
-    find_package(CURL REQUIRED)
+
+# Prefer a system curl development package. Windows systems often have curl.exe
+# but no headers/import library, so fetch a pinned static libcurl using Schannel.
+set(ALTORIA_CURL_TARGET "")
+if(TARGET PkgConfig::LIBCURL)
+    set(ALTORIA_CURL_TARGET PkgConfig::LIBCURL)
+else()
+    find_package(CURL QUIET)
+    if(CURL_FOUND AND TARGET CURL::libcurl)
+        set(ALTORIA_CURL_TARGET CURL::libcurl)
+    elseif(WIN32)
+        include(FetchContent)
+        message(STATUS "Altoria: system libcurl development files not found; fetching libcurl 8.24.0")
+        set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+        set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+        set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+        set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+        set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+        set(CURL_USE_SCHANNEL ON CACHE BOOL "" FORCE)
+        set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_GNUTLS OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_MBEDTLS OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_WOLFSSL OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_RUSTLS OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_LIBSSH OFF CACHE BOOL "" FORCE)
+        set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+        set(CURL_ZLIB OFF CACHE BOOL "" FORCE)
+        set(CURL_BROTLI OFF CACHE BOOL "" FORCE)
+        set(CURL_ZSTD OFF CACHE BOOL "" FORCE)
+        set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)
+        set(USE_NGHTTP3 OFF CACHE BOOL "" FORCE)
+        set(USE_NGTCP2 OFF CACHE BOOL "" FORCE)
+        set(ENABLE_ARES OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(altoria_curl
+            URL https://curl.se/download/curl-8.24.0.tar.xz
+            URL_HASH SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        FetchContent_MakeAvailable(altoria_curl)
+        if(TARGET CURL::libcurl)
+            set(ALTORIA_CURL_TARGET CURL::libcurl)
+        elseif(TARGET libcurl)
+            set(ALTORIA_CURL_TARGET libcurl)
+        else()
+            message(FATAL_ERROR "Altoria: libcurl was downloaded, but no CMake library target was created.")
+        endif()
+    else()
+        find_package(CURL REQUIRED)
+        set(ALTORIA_CURL_TARGET CURL::libcurl)
+    endif()
 endif()
 
-add_executable(altoria-studio
-    src/main.cpp
+# Platform-independent Studio engine. The GUI and command-line utilities share
+# the same formats, DataModel, auth, publisher and network implementations.
+add_library(altoria_studio_core STATIC
     src/config/settings.cpp
+    src/core/datamodel/datamodel.cpp
     src/tools/editor.cpp
     src/formats/atpf.cpp
     src/publish/publisher.cpp
     src/physics/physics.cpp
     src/network/network.cpp
     src/network/asset_client.cpp
-    src/network/auth.cpp
-)
-target_include_directories(altoria-studio PRIVATE src)
+    src/network/auth.cpp)
+target_include_directories(altoria_studio_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_CURL_TARGET} Threads::Threads)
 
-# Avoid Windows SDK min/max macros breaking standard C++ calls such as
-# (std::numeric_limits<size_t>::max)().
 if(WIN32)
-    target_compile_definitions(altoria-studio PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(altoria_studio_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(altoria_studio_core PUBLIC ws2_32 Advapi32)
+elseif(APPLE)
+    target_link_libraries(altoria_studio_core PUBLIC "-framework Security")
 endif()
 
-# ---- Rendering ----
+# Optional rendering backends. The Qt 6 editor viewport is available without
+# Vulkan/OpenGL SDKs, so these remain optional acceleration paths.
 if(ALTORIA_USE_VULKAN)
     find_package(Vulkan QUIET)
     if(Vulkan_FOUND)
-        target_sources(altoria-studio PRIVATE src/render/vulkan_backend.cpp)
-        target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_VULKAN=1)
-        target_link_libraries(altoria-studio PRIVATE Vulkan::Vulkan)
+        target_sources(altoria_studio_core PRIVATE src/render/vulkan_backend.cpp)
+        target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_VULKAN=1)
+        target_link_libraries(altoria_studio_core PUBLIC Vulkan::Vulkan)
     endif()
 endif()
 
@@ -48,60 +119,119 @@ if(ALTORIA_USE_OPENGL)
     find_package(OpenGL QUIET)
     find_package(glfw3 QUIET)
     if(OpenGL_FOUND)
-        target_sources(altoria-studio PRIVATE src/render/opengl_backend.cpp)
-        target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_OPENGL=1)
-        target_link_libraries(altoria-studio PRIVATE OpenGL::GL)
+        target_sources(altoria_studio_core PRIVATE src/render/opengl_backend.cpp)
+        target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_OPENGL=1)
+        target_link_libraries(altoria_studio_core PUBLIC OpenGL::GL)
         if(TARGET glfw)
-            target_link_libraries(altoria-studio PRIVATE glfw)
+            target_link_libraries(altoria_studio_core PUBLIC glfw)
+        elseif(TARGET glfw3::glfw)
+            target_link_libraries(altoria_studio_core PUBLIC glfw3::glfw)
         endif()
     endif()
 endif()
 
-# ---- Physics: optional Jolt ----
+# Optional Jolt and ENet integrations.
 find_package(Jolt CONFIG QUIET)
-if(Jolt_FOUND)
-    message(STATUS "Altoria: Jolt Physics found, enabling Jolt backend")
-    target_sources(altoria-studio PRIVATE src/physics/jolt-backend.cpp)
-    target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_JOLT=1)
-    target_link_libraries(altoria-studio PRIVATE Jolt::Jolt)
+if(Jolt_FOUND AND TARGET Jolt::Jolt)
+    target_sources(altoria_studio_core PRIVATE src/physics/jolt-backend.cpp)
+    target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_JOLT=1)
+    target_link_libraries(altoria_studio_core PUBLIC Jolt::Jolt)
 else()
-    message(STATUS "Altoria: Jolt Physics not found, using built-in physics")
+    message(STATUS "Altoria: Jolt Physics not found; built-in physics remains available")
 endif()
 
-# ---- Networking: optional ENet ----
-find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(ENET QUIET enet)
 endif()
 if(ENET_FOUND)
-    message(STATUS "Altoria: ENet found, enabling ENet backend")
-    target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_ENET=1)
-    target_include_directories(altoria-studio PRIVATE ${ENET_INCLUDE_DIRS})
-    target_link_libraries(altoria-studio PRIVATE ${ENET_LIBRARIES})
+    target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_ENET=1)
+    target_include_directories(altoria_studio_core PRIVATE ${ENET_INCLUDE_DIRS})
+    target_link_libraries(altoria_studio_core PUBLIC ${ENET_LIBRARIES})
 else()
-    message(STATUS "Altoria: ENet not found, using built-in TCP networking")
+    message(STATUS "Altoria: ENet not found; built-in TCP networking remains available")
 endif()
 
-if(TARGET PkgConfig::LIBCURL)
-    target_link_libraries(altoria-studio PRIVATE PkgConfig::LIBCURL)
-else()
-    target_link_libraries(altoria-studio PRIVATE CURL::libcurl)
+# GUI target. Qt 6 is deliberately detected before enabling the desktop app;
+# the Windows build script sets ALTORIA_REQUIRE_QT6=ON to avoid silently
+# producing a console-only executable when the Qt kit is missing.
+set(ALTORIA_QT6_FOUND FALSE)
+if(ALTORIA_BUILD_GUI)
+    find_package(Qt6 6.4 QUIET COMPONENTS Widgets Network)
+    if(Qt6_FOUND)
+        set(ALTORIA_QT6_FOUND TRUE)
+        message(STATUS "Altoria: Qt ${Qt6_VERSION} found; building desktop Studio")
+    elseif(ALTORIA_REQUIRE_QT6)
+        message(FATAL_ERROR
+            "Qt 6 (Widgets and Network) was not found. Install the Qt 6 MSVC 2022 x64 kit, "
+            "then set CMAKE_PREFIX_PATH to its kit directory or Qt6_DIR to .../lib/cmake/Qt6. "
+            "Example: -DCMAKE_PREFIX_PATH=C:/Qt/6.x.x/msvc2022_64")
+    else()
+        message(WARNING "Qt 6 Widgets/Network not found: GUI target is disabled; only the CLI fallback will be built.")
+    endif()
 endif()
-target_link_libraries(altoria-studio PRIVATE Threads::Threads)
 
-if(WIN32)
-    target_link_libraries(altoria-studio PRIVATE ws2_32 Advapi32)
-elseif(APPLE)
-    target_link_libraries(altoria-studio PRIVATE "-framework Security")
+# Luau is the official open-source Luau compiler/VM, pinned to a release tag.
+# Fetch it only for the GUI app, so headless CI and Linux CLI builds do not need
+# to download the scripting dependency.
+if(ALTORIA_QT6_FOUND AND ALTORIA_ENABLE_LUAU)
+    include(FetchContent)
+    set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
+    set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
+    set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(luau
+        GIT_REPOSITORY https://github.com/luau-lang/luau.git
+        GIT_TAG 0.750
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(luau)
+    target_sources(altoria_studio_core PRIVATE src/scripting/luau_runtime.cpp)
+    target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_LUAU=1)
+    target_link_libraries(altoria_studio_core PUBLIC Luau.Compiler Luau.VM)
+else()
+    target_sources(altoria_studio_core PRIVATE src/scripting/luau_runtime.cpp)
+    message(STATUS "Altoria: Luau VM is not embedded in this build (requires Qt GUI + ALTORIA_ENABLE_LUAU=ON).")
 endif()
-# Keep a user-editable settings file beside the compiled executable.
-# Copy it only on first build so later rebuilds do not overwrite local edits.
-add_custom_command(TARGET altoria-studio POST_BUILD
-    COMMAND "${CMAKE_COMMAND}"
+
+# Keep the CLI commands for automation/developers, separate from the desktop UI.
+add_executable(altoria-studio-cli src/main.cpp)
+target_link_libraries(altoria-studio-cli PRIVATE altoria_studio_core)
+
+if(ALTORIA_QT6_FOUND)
+    qt_add_executable(altoria-studio
+        src/gui/main.cpp
+        src/gui/studio_window.cpp
+        src/gui/studio_window.hpp
+        src/network/platform_client.cpp)
+    target_include_directories(altoria-studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(altoria-studio PRIVATE altoria_studio_core Qt6::Widgets Qt6::Network)
+    target_compile_definitions(altoria-studio PRIVATE ALTORIA_STUDIO_GUI=1)
+else()
+    # Preserve the historical target name for builds without Qt, but be clear
+    # that it is the CLI utility and not the interactive Studio application.
+    add_executable(altoria-studio src/main.cpp)
+    target_link_libraries(altoria-studio PRIVATE altoria_studio_core)
+endif()
+
+function(altoria_copy_settings_after_build target_name)
+    add_custom_command(TARGET ${target_name} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}"
             "-DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml"
-            "-DDESTINATION_FILE=$<TARGET_FILE_DIR:altoria-studio>/BaseSettings.xml"
+            "-DDESTINATION_FILE=$<TARGET_FILE_DIR:${target_name}>/BaseSettings.xml"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyBaseSettingsIfMissing.cmake"
-    VERBATIM
-    COMMENT "Ensuring BaseSettings.xml exists beside AltoriaPlay Studio")
+        VERBATIM
+        COMMENT "Ensuring BaseSettings.xml exists beside ${target_name}")
+endfunction()
+altoria_copy_settings_after_build(altoria-studio)
+altoria_copy_settings_after_build(altoria-studio-cli)
 
+install(TARGETS altoria-studio RUNTIME DESTINATION .)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml" DESTINATION .)
+
+if(ALTORIA_BUILD_TESTS)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(altoria-studio-format-tests tests/format_roundtrip.cpp)
+        target_link_libraries(altoria-studio-format-tests PRIVATE altoria_studio_core)
+        add_test(NAME altoria-studio-format-roundtrip COMMAND altoria-studio-format-tests)
+    endif()
+endif()

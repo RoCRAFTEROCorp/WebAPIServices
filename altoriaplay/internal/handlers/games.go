@@ -59,6 +59,38 @@ func ListGames(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 	}
 }
 
+// ListOwnedGames returns every game owned by the authenticated Studio user,
+// including unpublished drafts. The public ListGames endpoint intentionally
+// remains limited to public games.
+func ListOwnedGames(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		rows, err := st.DB.Query(`SELECT id,owner_id,name,description,published,created_at,updated_at FROM games WHERE owner_id=? ORDER BY updated_at DESC LIMIT 500`, uid)
+		if err != nil {
+			errJSON(w, 500, "owned games lookup failed")
+			return
+		}
+		defer rows.Close()
+		out := make([]store.Game, 0)
+		for rows.Next() {
+			var game store.Game
+			if err := rows.Scan(&game.ID, &game.OwnerID, &game.Name, &game.Description, &game.Published, &game.CreatedAt, &game.UpdatedAt); err != nil {
+				errJSON(w, 500, "owned game data could not be read")
+				return
+			}
+			out = append(out, game)
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "owned game data could not be read")
+			return
+		}
+		ok(w, out)
+	}
+}
+
 func CreateGame(st *store.Store, am *auth.Manager, maxGames int) http.HandlerFunc {
 	configuredMaxGames := maxGames
 	if configuredMaxGames <= 0 {
@@ -218,6 +250,72 @@ func UpdateGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		ok(w, map[string]any{"updated": true})
+	}
+}
+
+// SaveGameDraft stores an owned ATPF document without making the game public.
+// This lets Studio save an unpublished place to the platform before publication.
+func SaveGameDraft(st *store.Store, am *auth.Manager, maxBytes int64) http.HandlerFunc {
+	limit := maxBytes
+	if limit <= 0 {
+		limit = 100 << 20
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, http.StatusBadRequest, "invalid game id")
+			return
+		}
+		contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+		if contentType != "application/atpf" && contentType != "application/octet-stream" {
+			errJSON(w, http.StatusUnsupportedMediaType, "content type must be application/atpf or application/octet-stream")
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+		if err != nil {
+			errJSON(w, http.StatusBadRequest, "could not read ATPF draft")
+			return
+		}
+		if int64(len(raw)) == 0 {
+			errJSON(w, http.StatusBadRequest, "ATPF draft is empty")
+			return
+		}
+		if int64(len(raw)) > limit {
+			errJSON(w, http.StatusRequestEntityTooLarge, "ATPF exceeds allowed size")
+			return
+		}
+		if err := formats.ValidateATPF(raw); err != nil {
+			errJSON(w, http.StatusBadRequest, "invalid .ATPF: "+err.Error())
+			return
+		}
+		// Keep this endpoint for private drafts only. Replacing a published
+		// version must go through PublishGame so the public update is explicit.
+		var ownerID int64
+		var published bool
+		err = st.DB.QueryRow(`SELECT owner_id,published FROM games WHERE id=?`, id).Scan(&ownerID, &published)
+		if err == sql.ErrNoRows || (err == nil && ownerID != uid) {
+			errJSON(w, http.StatusNotFound, "game not found or not owned by you")
+			return
+		}
+		if err != nil {
+			errJSON(w, http.StatusInternalServerError, "game lookup failed")
+			return
+		}
+		if published {
+			errJSON(w, http.StatusConflict, "game is already published; use Publish Game to replace its public version")
+			return
+		}
+		digest := sha256.Sum256(raw)
+		_, err = st.DB.Exec(`UPDATE games SET atpf_blob=?,updated_at=? WHERE id=? AND owner_id=? AND published=0`, raw, time.Now().Unix(), id, uid)
+		if err != nil {
+			errJSON(w, http.StatusInternalServerError, "game draft save failed")
+			return
+		}
+		ok(w, map[string]any{"saved": true, "game_id": id, "bytes": len(raw), "sha256": hex.EncodeToString(digest[:])})
 	}
 }
 
@@ -397,18 +495,36 @@ func DownloadGame(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 			errJSON(w, 500, "game download failed")
 			return
 		}
-		if !published || len(blob) == 0 {
-			errJSON(w, 404, "game not published")
+		if len(blob) == 0 {
+			errJSON(w, 404, "game has no saved place file")
 			return
 		}
-		visible, visibilityErr := userFeatureVisible(st, am, r, ownerID, "games_visibility")
-		if visibilityErr != nil {
-			errJSON(w, 500, "game privacy settings could not be read")
-			return
-		}
-		if !visible {
-			errJSON(w, 404, "game not found")
-			return
+		if !published {
+			// Unpublished drafts are only downloadable by their owner.
+			uid, authenticated := requireAuth(st, am, w, r)
+			if !authenticated {
+				return
+			}
+			if uid != ownerID {
+				errJSON(w, 404, "game not found")
+				return
+			}
+		} else {
+			visible, visibilityErr := userFeatureVisible(st, am, r, ownerID, "games_visibility")
+			if visibilityErr != nil {
+				errJSON(w, 500, "game privacy settings could not be read")
+				return
+			}
+			if !visible {
+				uid, authenticated := requireAuth(st, am, w, r)
+				if !authenticated {
+					return
+				}
+				if uid != ownerID {
+					errJSON(w, 404, "game not found")
+					return
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/atpf")
 		w.Header().Set("Content-Disposition", `attachment; filename="place.atpf"`)
