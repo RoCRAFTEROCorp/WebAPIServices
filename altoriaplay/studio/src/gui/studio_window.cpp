@@ -2024,7 +2024,7 @@ void StudioWindow::importSound() {
     previewSound_->play();
     dirty_ = true;
     refreshExplorer(); selectionChanged(); updateWindowTitle();
-    appendOutput("Inserted WAV sound asset: " + qstr(storedPath));
+    appendOutput(QString("Inserted WAV sound asset: %1").arg(storedPath));
 #endif
 }
 

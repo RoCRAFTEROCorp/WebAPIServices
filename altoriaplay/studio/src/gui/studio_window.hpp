@@ -27,6 +27,7 @@ class QProcess;
 class QSoundEffect;
 
 namespace altoria::qt { class PlatformClient; }
+namespace altoria { class LuauPlaySession; }
 
 namespace altoria::gui {
 
@@ -124,8 +125,8 @@ private:
     std::set<int> pressedPlayKeys_;
     std::set<std::string> selectedIds_;
     std::map<std::string, engine::CharacterController> playCharacters_;
-    std::unique_ptr<LuauPlaySession> serverLuauSession_;
-    std::unique_ptr<LuauPlaySession> clientLuauSession_;
+    std::unique_ptr<altoria::LuauPlaySession> serverLuauSession_;
+    std::unique_ptr<altoria::LuauPlaySession> clientLuauSession_;
     std::map<std::string, float> playAnimationClock_;
     std::map<std::string, std::map<std::string, std::array<float, 3>>> playCharacterRestPose_;
     std::map<std::string, float> playVerticalVelocity_;
