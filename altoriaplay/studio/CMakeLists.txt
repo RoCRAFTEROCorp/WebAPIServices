@@ -96,6 +96,7 @@ add_library(altoria_studio_core STATIC
     src/network/auth.cpp
     src/engine/editor_features.cpp
     src/engine/mesh.cpp
+    src/engine/gltf.cpp
     src/engine/character.cpp
     src/platform/project_branches.cpp
     src/platform/asset_versions.cpp

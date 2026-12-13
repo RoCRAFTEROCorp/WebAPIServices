@@ -4,6 +4,7 @@
 #include "tools/editor.hpp"
 #include "physics/physics.hpp"
 #include "engine/character.hpp"
+#include "engine/mesh.hpp"
 #include "engine/editor_features.hpp"
 #include "platform/project_branches.hpp"
 #include "platform/project_recovery.hpp"
@@ -53,6 +54,8 @@ private:
     void importModel();
     void importMesh();
     void exportSelectedModel();
+    void exportSelectedGlb();
+    bool buildSelectedGlbMesh(engine::MeshData& mesh, QString& error) const;
     void addPart();
     void addFolder();
     void addScript(bool localScript = false);

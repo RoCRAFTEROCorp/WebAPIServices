@@ -84,6 +84,26 @@ int main(){
     check(parse_ply_ascii(ply, plyMesh, error), "ASCII PLY parses");
     check(plyMesh.vertices.size()==6 && plyMesh.indices.size()==6, "ASCII PLY quad triangulates");
     check(!parse_ply_ascii("ply\nformat binary_little_endian 1.0\nend_header\n", plyMesh, error), "binary PLY is explicitly rejected");
+    MeshData glbSource;
+    glbSource.vertices.resize(3);
+    glbSource.vertices[0].position[0]=0.0f; glbSource.vertices[0].position[1]=0.0f; glbSource.vertices[0].position[2]=0.0f;
+    glbSource.vertices[1].position[0]=1.0f; glbSource.vertices[1].position[1]=0.0f; glbSource.vertices[1].position[2]=0.0f;
+    glbSource.vertices[2].position[0]=0.0f; glbSource.vertices[2].position[1]=1.0f; glbSource.vertices[2].position[2]=0.0f;
+    for (auto& vertex : glbSource.vertices) { vertex.normal[2]=1.0f; }
+    glbSource.vertices[1].uv[0]=1.0f; glbSource.vertices[2].uv[1]=1.0f;
+    glbSource.indices={0,1,2};
+    MeshMaterial glbMaterial; glbMaterial.name="Blue"; glbMaterial.base_color[0]=0.2f; glbMaterial.base_color[1]=0.4f; glbMaterial.base_color[2]=0.8f; glbMaterial.metallic=0.25f; glbMaterial.roughness=0.6f;
+    glbSource.materials.push_back(glbMaterial); glbSource.primitives.push_back({0,3,0});
+    std::string glbBytes;
+    check(encode_glb(glbSource,glbBytes,error,"Roadmap GLB"),"GLB 2.0 export encodes a mesh and PBR material");
+    check(is_glb(glbBytes),"GLB writer emits a version 2 binary container");
+    MeshData glbRoundtrip;
+    check(parse_glb(glbBytes,glbRoundtrip,error),"GLB parser reads its exported binary mesh");
+    check(glbRoundtrip.vertices.size()==3 && glbRoundtrip.indices.size()==3,"GLB roundtrip preserves triangle geometry");
+    check(glbRoundtrip.primitives.size()==1 && glbRoundtrip.materials.size()==1,"GLB roundtrip preserves primitive/material grouping");
+    check(std::fabs(glbRoundtrip.materials[0].base_color[2]-0.8f)<1e-5f && std::fabs(glbRoundtrip.materials[0].metallic-0.25f)<1e-5f,"GLB roundtrip preserves PBR material factors");
+    std::string invalidGlb=glbBytes; invalidGlb[0]='X';
+    check(!parse_glb(invalidGlb,glbRoundtrip,error),"GLB parser rejects invalid container magic");
     std::vector<JointInfluence> influences(mesh.vertices.size());std::vector<SkinMatrix> palette(1);palette[0].values={1,0,0,0,0,1,0,0,0,0,1,0,2,3,4,1};std::vector<MeshVertex> skinned;
     check(skin_vertices(mesh.vertices,influences,palette,skinned,error),"CPU skinning accepts normalized 1-joint influence");
     check(std::fabs(skinned[0].position[0]-mesh.vertices[0].position[0]-2.0f)<1e-5f,"skin matrix transforms vertices");

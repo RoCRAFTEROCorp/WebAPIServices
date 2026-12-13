@@ -60,6 +60,8 @@ func normalizeAssetFormat(format, kind string) (string, error) {
 
 func validDevelopmentBlob(kind, format string, raw []byte) error {
 	switch format {
+	case "glb":
+		return formats.ValidateGLB(raw)
 	case "atpf":
 		return formats.ValidateATPF(raw)
 	case "atpm":

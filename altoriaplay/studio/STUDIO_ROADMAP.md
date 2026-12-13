@@ -50,10 +50,14 @@ Implemented:
 - Editable heightfield `Terrain` data with raise/lower/flatten/smooth and
   material-paint brushes. Interactive viewport brush mode supports mouse
   strokes and brush feedback; terrain edits are captured in document history.
-- Mesh import for Wavefront OBJ, ASCII/binary STL, and ASCII PLY. Face
-  triangulation, finite-value/index validation and basic normals/UV handling
-  are provided where supported. Imported triangles are drawn in the viewport
-  instead of being represented only as a box proxy.
+- Mesh import for glTF 2.0 binary `.glb`, Wavefront OBJ, ASCII/binary STL,
+  and ASCII PLY. GLB import reads embedded binary geometry, mesh primitives,
+  scene-node transforms, normals, UV0 and PBR base-colour/metallic/roughness
+  factors; it validates container/accessor bounds and triangle indices. Imported
+  GLB primitives and supported material factors are rendered in the viewport.
+- Selected Parts/MeshParts/Model hierarchies can be exported to GLB 2.0. Export
+  bakes supported instance transforms, emits triangle primitives, UVs, normals
+  and PBR material factors. The importer/exporter have round-trip tests.
 - Project thumbnail capture to PNG and local project branches/snapshots.
 
 Remaining:
@@ -61,7 +65,9 @@ Remaining:
 - Robust transform gizmos with full handle constraints, rotation rings,
   nonuniform scaling, pivot editing in the viewport and multi-object local vs.
   world coordinate modes.
-- Binary PLY, glTF/GLB, FBX and robust OBJ material-library/texture import.
+- Binary PLY, textual `.gltf` with external resources, FBX and robust OBJ
+  material-library/texture import. GLB texture/image payloads, skinning,
+  morph targets, animation clips, and sparse accessors are not yet imported.
 - Terrain chunk LOD, sculpt brush falloff preview, painting across material
   layers and terrain collision mesh generation.
 - Material graph/texture authoring, PBR texture maps, instancing, mesh LOD and
@@ -128,7 +134,9 @@ Implemented:
 - Local project branches with create/commit/checkout/delete operations.
 - Project crash recovery and local thumbnail capture.
 - Development asset list, metadata update, download and delete; selected
-  DataModel subtrees can be uploaded as `.ATML` development assets.
+  DataModel subtrees can be uploaded as `.ATML` development assets or exported
+  as GLB 2.0 binary mesh assets (`asset_type=mesh`, `format=glb`). The API
+  validates GLB headers, chunk structure, glTF version and embedded-buffer size.
 - Before a downloaded development asset overwrites an existing local file,
   Studio stores a local per-asset snapshot in the application's data directory.
   Local snapshots can be browsed and restored.
@@ -143,7 +151,9 @@ Implemented:
 - Online games can be listed, opened, edited, drafted, published, versioned,
   downloaded by version and deleted by their owner.
 - Catalog model manager supports browse, download, publish, metadata update and
-  deletion when backend ownership/reference constraints permit it.
+  deletion when backend ownership/reference constraints permit it. Studio can
+  publish selected geometry as a GLB `MeshPart` catalog item and download GLB
+  catalog items back to `.glb` files for import into a place.
 - Game dependency manager can link and unlink owned development assets.
 
 Remaining:
@@ -167,8 +177,9 @@ asset upload route for backward compatibility.
 
 Implemented:
 
-- OpenGL 3.3 viewport draws Parts, imported OBJ/STL/ASCII-PLY triangles,
-  heightfield terrain, SpawnLocations and basic placeholder geometry.
+- OpenGL 3.3 viewport draws Parts, imported GLB/OBJ/STL/ASCII-PLY triangles,
+  heightfield terrain, SpawnLocations and basic placeholder geometry. GLB
+  primitives retain per-primitive material grouping and supported PBR factors.
 - The material shader includes a GGX-style direct-light PBR approximation
   with editable metallic/roughness values and a simple ambient term.
 - CPU reference skinning for four bone influences per vertex and a validated
