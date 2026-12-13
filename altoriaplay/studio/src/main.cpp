@@ -3,6 +3,7 @@
 #include "network/asset_client.hpp"
 #include "network/auth.hpp"
 #include "publish/publisher.hpp"
+#include "config/settings.hpp"
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -191,7 +192,7 @@ int run_asset_command(int argc,char**argv,const std::string& command){
 
 int run_auth_command(int argc,char**argv,const std::string&cmd){
  if(cmd=="--login"||cmd=="--signup"){
-  int need=cmd=="--login"?5:6;if(argc!=need){std::fprintf(stderr,cmd=="--login"?"usage: --login <api-base> <username/email> <password>\n":"usage: --signup <api-base> <username> <email> <password>\n");return 2;}
+  int need=cmd=="--login"?5:6;if(argc!=need){std::fprintf(stderr,cmd=="--login"?"usage: --login [api-base] <username/email> <password>\n":"usage: --signup [api-base] <username> <email> <password>\n");return 2;}
   std::string error;if(!altoria::secure_api_base(argv[2],error)){std::fprintf(stderr,"%s\n",error.c_str());return 2;}
   auto r=cmd=="--login"?altoria::studio_login(argv[2],argv[3],argv[4]):altoria::studio_register(argv[2],argv[3],argv[4],argv[5]);
   if(!r.ok){std::fprintf(stderr,"Authentication failed (HTTP %d): %s\n",r.http_status,r.body.c_str());return 1;}
@@ -204,7 +205,7 @@ int run_auth_command(int argc,char**argv,const std::string&cmd){
   std::puts("Signed in to AltoriaPlay Studio; presence is now in_studio.");return 0;
  }
  if(cmd=="--whoami"||cmd=="--logout"){
-  if(argc!=3){std::fprintf(stderr,"usage: %s <api-base>\n",cmd.c_str());return 2;}
+  if(argc!=3){std::fprintf(stderr,"usage: %s [api-base]\n",cmd.c_str());return 2;}
   std::string token=altoria::load_studio_token();if(token.empty()){std::puts("No saved Studio session.");return 1;}
   auto r=cmd=="--whoami"?altoria::studio_me(argv[2],token):altoria::studio_logout(argv[2],token);
   if(!r.ok){std::fprintf(stderr,"Session request failed (HTTP %d): %s\n",r.http_status,r.body.c_str());}
@@ -218,18 +219,49 @@ int run_auth_command(int argc,char**argv,const std::string&cmd){
 } // namespace
 
 int main(int argc, char** argv) {
+    // Normalize API commands so the API base can be omitted and read from
+    // BaseSettings.xml. Explicit URL arguments remain supported.
+    std::vector<std::string> arguments;
+    arguments.reserve(static_cast<size_t>(argc) + 1);
+    for (int i = 0; i < argc; ++i) arguments.emplace_back(argv[i] ? argv[i] : "");
+    if (arguments.size() > 1) {
+        const std::string command = arguments[1];
+        const bool api_command =
+            command == "--login" || command == "--signup" ||
+            command == "--whoami" || command == "--logout" ||
+            command == "--catalog-publish" || command == "--catalog-upload" ||
+            command == "--game-assets-set" || command == "--catalog-list" ||
+            command == "--catalog-download" || command == "--game-asset-download" ||
+            command == "--assets-list" || command == "--asset-download" ||
+            command == "--asset-upload" || command == "--publish" ||
+            command == "--publish-status";
+        if (api_command) {
+            const bool has_explicit_url = arguments.size() > 2 &&
+                (arguments[2].rfind("https://", 0) == 0 ||
+                 arguments[2].rfind("http://", 0) == 0);
+            if (!has_explicit_url) {
+                arguments.insert(arguments.begin() + 2, altoria::load_api_base_url(argv[0]));
+            }
+        }
+    }
+    std::vector<char*> normalized_argv;
+    normalized_argv.reserve(arguments.size());
+    for (auto& argument : arguments) normalized_argv.push_back(argument.data());
+    argv = normalized_argv.data();
+    argc = static_cast<int>(normalized_argv.size());
+
     if(argc>1){std::string c=argv[1];if(c=="--login"||c=="--signup"||c=="--whoami"||c=="--logout")return run_auth_command(argc,argv,c);}
     if (argc > 1 && (std::string(argv[1]) == "--catalog-publish" || std::string(argv[1]) == "--catalog-upload" || std::string(argv[1]) == "--game-assets-set" || std::string(argv[1]) == "--catalog-list" || std::string(argv[1]) == "--catalog-download" || std::string(argv[1]) == "--game-asset-download" || std::string(argv[1]) == "--assets-list" || std::string(argv[1]) == "--asset-download" || std::string(argv[1]) == "--asset-upload")) return run_asset_command(argc, argv, argv[1]);
     if (argc > 1 && std::string(argv[1]) == "--publish") {
         if (argc != 5) {
-            std::fprintf(stderr, "usage: altoria-studio --publish <api-base> <game-id> <file.atpf>\n");
+            std::fprintf(stderr, "usage: altoria-studio --publish [api-base] <game-id> <file.atpf>\n");
             return 2;
         }
         return run_publish(argv[2], argv[3], argv[4], false);
     }
     if (argc > 1 && std::string(argv[1]) == "--publish-status") {
         if (argc != 4) {
-            std::fprintf(stderr, "usage: altoria-studio --publish-status <api-base> <game-id>\n");
+            std::fprintf(stderr, "usage: altoria-studio --publish-status [api-base] <game-id>\n");
             return 2;
         }
         return run_publish(argv[2], argv[3], "", true);

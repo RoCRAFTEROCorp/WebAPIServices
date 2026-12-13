@@ -117,6 +117,8 @@ PublishResult get_game_publish_status(const PublishConfig& cfg) {
         result.body = "missing API base URL, authentication token, or valid game id";
         return result;
     }
+    std::string security_error;
+    if (!secure_api_base(cfg.api_base, security_error)) { result.body = security_error; return result; }
     if (!curl_ready()) { result.body = "could not initialize libcurl"; return result; }
     std::string base = cfg.api_base;
     while (!base.empty() && base.back() == '/') base.pop_back();

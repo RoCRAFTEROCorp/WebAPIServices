@@ -17,6 +17,7 @@ endif()
 
 add_executable(altoria-studio
     src/main.cpp
+    src/config/settings.cpp
     src/tools/editor.cpp
     src/formats/atpf.cpp
     src/publish/publisher.cpp
@@ -87,3 +88,13 @@ if(WIN32)
 elseif(APPLE)
     target_link_libraries(altoria-studio PRIVATE "-framework Security")
 endif()
+# Keep a user-editable settings file beside the compiled executable.
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml"
+               "${CMAKE_CURRENT_BINARY_DIR}/BaseSettings.xml" COPYONLY)
+add_custom_command(TARGET altoria-studio POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml"
+            "$<TARGET_FILE_DIR:altoria-studio>/BaseSettings.xml"
+    COMMENT "Copying editable BaseSettings.xml beside AltoriaPlay Studio")
+
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml" DESTINATION .)
