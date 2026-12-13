@@ -819,9 +819,8 @@ write access to it. `groups.assets.url_prefix` must be a clean URL path beginnin
 `/`. `groups.assets.max_image_bytes` defaults to 5 MiB (maximum 20 MiB). The server
 request-body ceiling must allow up to two images plus multipart overhead; the
 endpoint-specific limit is computed from this setting and is still capped by
-`server.max_body_bytes`. Back up this folder together with the SQLite database. Existing
-SQLite databases receive additive
-migrations for the group image, role, invitation, ban, profile, and user-settings data.
+`server.max_body_bytes`. Back up this folder together with the configured database. Existing databases receive
+additive migrations for the group image, role, invitation, ban, profile, and user-settings data.
 
 Group creation accepts either JSON image URLs or multipart files named `icon_file` and
 `cover_file`. Group settings accept the same upload fields. Local file URLs returned by
@@ -844,9 +843,9 @@ Shoes, Emotes, Faces, Places, Badges, Game Passes, and Avatar Animations.
 `altoriaplay.avatar.max_wear_items` limits the number of catalog items on one outfit
 (default 25, maximum 100). `default_body_colors` defines the initial `#RRGGBB` color
 for `head`, `torso`, `left_arm`, `right_arm`, `left_leg`, and `right_leg`. These colors
-and equipped catalog item IDs are persisted in SQLite (`user_avatars` and
-`user_avatar_items`). Existing databases are migrated automatically when the server
-starts because the tables are created with `IF NOT EXISTS`.
+and equipped catalog item IDs are persisted in the configured database (`user_avatars`
+and `user_avatar_items`). The required tables are created automatically when the server
+starts.
 
 Items can only be worn when an entry for the same catalog item exists in the user's
 `user_inventory` and its `asset_type` is avatar-compatible. A catalog entry by itself
@@ -904,8 +903,8 @@ The rate limiter uses the TCP peer address and intentionally does not trust
 `X-Forwarded-For`. When deploying behind a reverse proxy, configure rate limiting
 at that trusted proxy as well; do not make arbitrary client-supplied forwarding
 headers authoritative. Put the API behind HTTPS in production, restrict write
-access to `config.json` and the SQLite database, and back up the database before
-upgrades. Keep the database on a local filesystem that supports SQLite locking
+access to `config.json` and the configured database, and back up the database before
+upgrades. If using SQLite, keep the database on a local filesystem that supports SQLite locking
 and WAL semantics; do not place a live WAL database on an arbitrary network share.
 
 The assistant endpoint currently runs in **stub mode**. Setting
@@ -1136,8 +1135,8 @@ also accepted).
 | `database.driver` | Go SQL driver | DSN format | Default pool |
 | --- | --- | --- | --- |
 | `sqlite` | `modernc.org/sqlite` | `./altoria.db` | 1 connection |
-| `postgres` | `pgx` | `postgres://user:password@host:5432/database?sslmode=require` | 10 connections |
-| `mysql` | `go-sql-driver/mysql` | `user:password@tcp(host:3306)/database?parseTime=true` | 10 connections |
+| `postgres` | `pgx` | `postgres://user:password@host:5432/database?sslmode=require` | 1 connection unless configured |
+| `mysql` | `go-sql-driver/mysql` | `user:password@tcp(host:3306)/database?parseTime=true` | 1 connection unless configured |
 
 Example configurations for each database are in the [Database drivers](#database-drivers)
 section below. Create the target database and a least-privilege application user
@@ -1148,6 +1147,47 @@ remote database connections and keep credentials out of source control.
 
 SQLite is intentionally limited to one open connection. PostgreSQL and MySQL can
 use a larger pool through `database.max_open_conns`.
+
+SQLite configuration (the default):
+
+```json
+{
+  "database": {
+    "driver": "sqlite",
+    "dsn": "./altoria.db",
+    "max_open_conns": 1
+  }
+}
+```
+
+PostgreSQL configuration:
+
+```json
+{
+  "database": {
+    "driver": "postgres",
+    "dsn": "postgres://altoria:CHANGE_ME@127.0.0.1:5432/altoriaplay?sslmode=require",
+    "max_open_conns": 10
+  }
+}
+```
+
+MySQL configuration:
+
+```json
+{
+  "database": {
+    "driver": "mysql",
+    "dsn": "altoria:CHANGE_ME@tcp(127.0.0.1:3306)/altoriaplay?parseTime=true&charset=utf8mb4",
+    "max_open_conns": 10
+  }
+}
+```
+
+Create the target database and a least-privilege application user before starting
+the service. Changing the driver does not copy data from the previous database.
+Back up and migrate data separately before switching a live installation. Use TLS
+for remote database connections and keep credentials out of source control.
 
 The source contains dialect-specific SQL adaptation and schema setup, but this
 repository snapshot has not been validated against live PostgreSQL and MySQL servers.
@@ -1204,17 +1244,18 @@ All API error messages begin with an uppercase letter. All API responses are in 
 
 ### AltoriaPlay — users, presence, friends
 
+Privacy settings accepted by the settings API include `games_visibility`, `friends_visibility`, `chat_visibility`, `inventory_visibility`, `groups_visibility`, `forums_visibility`, and `profile_search_visibility` (`public`, `friends`, or `nobody`). Existing `message_privacy`, `friend_request_privacy`, `presence_visibility`, and `activity_visibility` settings remain supported. These settings hide the corresponding feature data or discovery surfaces; direct user profile endpoints remain public by platform design. `friends_visibility` also controls whether a public profile exposes its friends array and count. `games_visibility`, `groups_visibility`, `inventory_visibility`, `forums_visibility`, and `chat_visibility` are enforced by their corresponding AltoriaPlay APIs.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | /altoriaplay-service/users/{id} | Public user summary (profiles are always public) |
-| GET | /altoriaplay-service/users/{id}/profile | Extended public profile with friends list/count, visible statistics, and privacy-filtered presence |
-| GET | /altoriaplay-service/users/me/profile | Current user's extended profile |
+| GET | /altoriaplay-service/users/{id}/profile | Extended public profile with privacy-filtered friends list/count, visible statistics, and presence |
+| GET | /altoriaplay-service/users/me/profile | Current user's extended profile (authentication required) |
 | PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar, banner, and website |
 | PATCH | /altoriaplay-service/users/me/profile | Alias for the current user's profile update |
-| GET | /altoriaplay-service/users/me/settings | Read saved account and privacy settings |
+| GET | /altoriaplay-service/users/me/settings | Read saved account and privacy settings (authentication required) |
 | PATCH | /altoriaplay-service/users/me/settings | Partially update privacy, notifications, theme, language, and group-invite settings |
 
-Privacy settings accepted by the settings API include `games_visibility`, `friends_visibility`, `chat_visibility`, `inventory_visibility`, `groups_visibility`, `forums_visibility`, and `profile_search_visibility` (`public`, `friends`, or `nobody`). Existing `message_privacy`, `friend_request_privacy`, `presence_visibility`, and `activity_visibility` settings remain supported. These settings hide the corresponding feature data or discovery surfaces; direct user profile endpoints remain public by platform design. `friends_visibility` also controls whether a public profile exposes its friends array and count. `games_visibility`, `groups_visibility`, `inventory_visibility`, `forums_visibility`, and `chat_visibility` are enforced by their corresponding AltoriaPlay APIs. 
 | PATCH | /altoriaplay-service/users/me/account | Change username and/or email; current password is required |
 | PUT | /altoriaplay-service/users/me/password | Change password and revoke all active sessions |
 | GET | /altoriaplay-service/users/{id}/inventory | Item inventory, grouped with category metadata; optional `?category=Accessories` filter |
@@ -1386,16 +1427,24 @@ whose role carries permissions above the moderator's own.
 
 #### User settings and profile APIs
 
-`PATCH /altoriaplay-service/users/me/settings` accepts a partial JSON object. Supported
-settings and values are:
+`PATCH /altoriaplay-service/users/me/settings` accepts a partial JSON object.
+Authentication is required. Supported settings and values are:
 
-- `profile_visibility`: `public`, `friends`, or `private`.
+- `profile_search_visibility`, `games_visibility`, `friends_visibility`,
+  `chat_visibility`, `inventory_visibility`, `groups_visibility`, and
+  `forums_visibility`: `public`, `friends`, or `nobody`.
 - `friend_request_privacy`, `message_privacy`, `presence_visibility`, and
   `activity_visibility`: `everyone`, `friends`, or `nobody`.
 - `show_online_status`, `allow_group_invites`, `email_notifications`, and
   `push_notifications`: booleans.
-- `theme`: `system`, `light`, or `dark`; `language`: a simple language tag such as `en`
-  or `en-US`.
+- `theme`: `system`, `light`, or `dark`.
+- `language`: a language tag such as `en` or `en-US`.
+
+`profile_visibility` is returned as `public` for compatibility, but it is not an
+editable privacy setting. AltoriaPlay user profile endpoints are always public;
+`profile_search_visibility` controls profile discovery only and does not block direct
+profile lookups. Feature visibility settings control the corresponding profile sections
+or API data. A user's own feature data is always visible to that user.
 
 For example:
 
@@ -1407,7 +1456,9 @@ Content-Type: application/json
 
 ```json
 {
-  "profile_visibility": "friends",
+  "profile_search_visibility": "friends",
+  "friends_visibility": "friends",
+  "games_visibility": "public",
   "presence_visibility": "friends",
   "show_online_status": true,
   "allow_group_invites": false,
@@ -1415,19 +1466,21 @@ Content-Type: application/json
 }
 ```
 
-Settings are persisted in SQLite and defaults are merged for accounts without saved
-settings. Profile visibility is enforced by user/profile APIs; presence visibility is
-applied to presence responses; friend-request and direct-message privacy are checked
-when requests are created/sent; and group-invite preferences are checked before an
-invitation is issued. Changing DM privacy also affects subsequent sends in an existing
-DM. Email and push notification settings are stored preferences only: this backend does
-not include an email or push delivery provider.
+Settings are persisted in the configured database (SQLite, PostgreSQL, or MySQL), and
+defaults are merged for accounts without saved settings. Presence visibility is applied
+to presence responses; friend-request and direct-message privacy are checked when
+requests are created or sent; and group-invite preferences are checked before an
+invitation is issued. Feature visibility settings are enforced by their corresponding
+AltoriaPlay APIs. Changing DM privacy also affects subsequent sends in an existing DM.
+Email and push notification settings are stored preferences only: this backend does not
+include an email or push delivery provider.
 
-`PATCH /users/me/profile` (also available as `PATCH /users/me`) supports `display_name`,
+`PATCH /altoriaplay-service/users/me/profile` (also available as
+`PATCH /altoriaplay-service/users/me`) supports `display_name`,
 `bio`, `avatar_url`, `profile_banner_url`, and `website`. Image URLs may be HTTP(S) URLs
-or same-origin absolute paths. `PATCH /users/me/account` requires `current_password`
+or same-origin absolute paths. `PATCH /altoriaplay-service/users/me/account` requires `current_password`
 and accepts `username` and/or `email` (email verification is not integrated in this
-backend). `PUT /users/me/password` requires
+backend). `PUT /altoriaplay-service/users/me/password` requires
 `current_password` and `new_password`; it revokes all current sessions after changing
 the password, so the client must sign in again.
 
@@ -1468,7 +1521,16 @@ if (!result.ok) {
 ```
 
 Use a valid bearer token and a game ID owned by the authenticated account. Keep tokens
-out of source code and logs.
+out of source code and logs. The endpoint is
+`POST /altoriaplay-service/games/{id}/publish` with
+`Content-Type: application/atpf`; successful responses include the game ID, byte count,
+SHA-256 digest, and publication timestamp. The authenticated
+`GET /altoriaplay-service/games/{id}/publish/status` endpoint lets the owning user
+check publication metadata after an interrupted or timed-out request.
+
+The current `studio/src/main.cpp` does not expose publishing through CLI arguments;
+the in-process publishing API above must be connected to the editor's publishing UI
+or another C++ entry point.
 
 ## 15 · Troubleshooting
 
@@ -1495,64 +1557,3 @@ out of source code and logs.
 
 Internal RoCRAFTERO Corp project. Not for redistribution outside the company
 without written permission.
-
-```text
-```
-
----
-
-
-## Database drivers
-
-The `/altoriaplay-service/` backend can be configured to use SQLite (default),
-PostgreSQL, or MySQL. Set `database.driver` and `database.dsn` in `config.json`:
-
-```json
-{
-  "database": {
-    "driver": "sqlite",
-    "dsn": "./altoria.db",
-    "max_open_conns": 1
-  }
-}
-```
-
-PostgreSQL example:
-
-```json
-{
-  "database": {
-    "driver": "postgres",
-    "dsn": "postgres://altoria:CHANGE_ME@127.0.0.1:5432/altoriaplay?sslmode=disable",
-    "max_open_conns": 20
-  }
-}
-```
-
-MySQL example:
-
-```json
-{
-  "database": {
-    "driver": "mysql",
-    "dsn": "altoria:CHANGE_ME@tcp(127.0.0.1:3306)/altoriaplay?parseTime=true&charset=utf8mb4",
-    "max_open_conns": 20
-  }
-}
-```
-
-Create the database and least-privilege application user before starting the service.
-The service applies its schema and additive migrations at startup. SQLite remains
-single-connection by design; PostgreSQL and MySQL may use a connection pool.
-Use TLS for database connections outside a trusted local network and keep DSNs
-out of source control in production (for example, supply them through a protected
-configuration file or deployment secret).
-
-### Studio publishing API
-
-Studio publishes ATPF files with `POST /altoriaplay-service/games/{id}/publish`
-using a Bearer token and `Content-Type: application/atpf`. Successful responses
-include the game ID, byte count, SHA-256 digest, and publication timestamp.
-Studio can reconcile a timed-out request with the authenticated
-`GET /altoriaplay-service/games/{id}/publish/status` endpoint; the status route
-only exposes publication metadata to the owning user.
