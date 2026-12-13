@@ -162,9 +162,17 @@ func (d *DB) adapt(q string) string {
 		q = strings.ReplaceAll(q, " BLOB", " BYTEA")
 	} else {
 		q = strings.ReplaceAll(q, "INSERT OR IGNORE INTO", "INSERT IGNORE INTO")
+		// Convert TEXT columns used in keys before quoting the reserved KEY
+		// identifier; otherwise PRIMARY KEY is corrupted into PRIMARY `key`.
 		q = mysqlIndexedText.ReplaceAllString(q, "${1}VARCHAR(191)${2}")
 		q = strings.ReplaceAll(q, "name TEXT NOT NULL,permissions_json", "name VARCHAR(191) NOT NULL,permissions_json")
+		// Quote the reserved column name `key` without corrupting SQL
+		// constraint keywords such as PRIMARY KEY and FOREIGN KEY.
+		q = regexp.MustCompile(`(?i)\bPRIMARY\s+KEY\b`).ReplaceAllString(q, "PRIMARY __ALTORIA_PRIMARY_KEY__")
+		q = regexp.MustCompile(`(?i)\bFOREIGN\s+KEY\b`).ReplaceAllString(q, "FOREIGN __ALTORIA_FOREIGN_KEY__")
 		q = mysqlKeyIdentifier.ReplaceAllString(q, "`key`")
+		q = strings.ReplaceAll(q, "PRIMARY __ALTORIA_PRIMARY_KEY__", "PRIMARY KEY")
+		q = strings.ReplaceAll(q, "FOREIGN __ALTORIA_FOREIGN_KEY__", "FOREIGN KEY")
 		q = mysqlValueIdentifier.ReplaceAllString(q, "`value`")
 		q = mysqlUpsert.ReplaceAllString(q, "ON DUPLICATE KEY UPDATE")
 		q = excludedColumn.ReplaceAllString(q, "VALUES($1)")

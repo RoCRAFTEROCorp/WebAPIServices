@@ -124,7 +124,7 @@ func IsWearableAssetType(assetType string) bool {
 
 func IsSupportedCatalogAssetType(assetType string) bool {
 	switch strings.ToLower(strings.TrimSpace(assetType)) {
-	case "model", "mesh", "xml", "game", "decal", "modelasset", "plugin",
+	case "model", "mesh", "xml", "game", "atpf", "atpm", "atxm", "decal", "modelasset", "plugin",
 		"animation", "audio", "meshpart", "dynamichead", "video", "bundle",
 		"accessories", "classicclothing", "tops", "bottoms", "shoes", "place",
 		"badge", "gamepass", "faces":

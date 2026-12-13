@@ -157,11 +157,10 @@ func ListDevelopmentAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		defer rows.Close()
-		out := []map[string]any{}
+		out := []developmentAsset{}
 		for rows.Next() {
 			var a developmentAsset
-			var required int
-			if err := rows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Description, &a.AssetType, &a.Format, &a.SHA256, &a.Visibility, &a.CreatedAt, &a.UpdatedAt, &required); err != nil {
+			if err := rows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Description, &a.AssetType, &a.Format, &a.SHA256, &a.Visibility, &a.CreatedAt, &a.UpdatedAt); err != nil {
 				errJSON(w, 500, "asset data could not be read")
 				return
 			}
@@ -456,11 +455,10 @@ func ListGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		defer rows.Close()
-		out := []map[string]any{}
+		out := []developmentAsset{}
 		for rows.Next() {
 			var a developmentAsset
-			var required int
-			if err := rows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Description, &a.AssetType, &a.Format, &a.SHA256, &a.Visibility, &a.CreatedAt, &a.UpdatedAt, &required); err != nil {
+			if err := rows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Description, &a.AssetType, &a.Format, &a.SHA256, &a.Visibility, &a.CreatedAt, &a.UpdatedAt); err != nil {
 				errJSON(w, 500, "dependency data could not be read")
 				return
 			}
