@@ -22,7 +22,7 @@ struct ResponseBuffer {
 
 static size_t curl_write(char* ptr, size_t sz, size_t n, void* userdata) {
     auto* response = static_cast<ResponseBuffer*>(userdata);
-    if (!response || sz != 0 && n > std::numeric_limits<size_t>::max() / sz) return 0;
+    if (!response || (sz != 0 && n > (std::numeric_limits<size_t>::max)() / sz)) return 0;
     const size_t bytes = sz * n;
     if (bytes > kMaxResponseBytes - response->body.size()) {
         response->overflow = true;

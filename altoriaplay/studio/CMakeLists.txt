@@ -28,6 +28,12 @@ add_executable(altoria-studio
 )
 target_include_directories(altoria-studio PRIVATE src)
 
+# Avoid Windows SDK min/max macros breaking standard C++ calls such as
+# (std::numeric_limits<size_t>::max)().
+if(WIN32)
+    target_compile_definitions(altoria-studio PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
 # ---- Rendering ----
 if(ALTORIA_USE_VULKAN)
     find_package(Vulkan QUIET)
@@ -89,12 +95,13 @@ elseif(APPLE)
     target_link_libraries(altoria-studio PRIVATE "-framework Security")
 endif()
 # Keep a user-editable settings file beside the compiled executable.
-configure_file("${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml"
-               "${CMAKE_CURRENT_BINARY_DIR}/BaseSettings.xml" COPYONLY)
+# Copy it only on first build so later rebuilds do not overwrite local edits.
 add_custom_command(TARGET altoria-studio POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml"
-            "$<TARGET_FILE_DIR:altoria-studio>/BaseSettings.xml"
-    COMMENT "Copying editable BaseSettings.xml beside AltoriaPlay Studio")
+    COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml"
+            "-DDESTINATION_FILE=$<TARGET_FILE_DIR:altoria-studio>/BaseSettings.xml"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyBaseSettingsIfMissing.cmake"
+    VERBATIM
+    COMMENT "Ensuring BaseSettings.xml exists beside AltoriaPlay Studio")
 
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml" DESTINATION .)

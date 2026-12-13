@@ -1,0 +1,16 @@
+if(NOT DEFINED SOURCE_FILE OR NOT DEFINED DESTINATION_FILE)
+    message(FATAL_ERROR "SOURCE_FILE and DESTINATION_FILE must be provided")
+endif()
+
+if(NOT EXISTS "${SOURCE_FILE}")
+    message(FATAL_ERROR "BaseSettings.xml source file not found: ${SOURCE_FILE}")
+endif()
+
+if(NOT EXISTS "${DESTINATION_FILE}")
+    get_filename_component(_destination_dir "${DESTINATION_FILE}" DIRECTORY)
+    file(MAKE_DIRECTORY "${_destination_dir}")
+    file(COPY_FILE "${SOURCE_FILE}" "${DESTINATION_FILE}")
+    message(STATUS "Installed default BaseSettings.xml beside AltoriaPlay Studio")
+else()
+    message(STATUS "Keeping existing BaseSettings.xml: ${DESTINATION_FILE}")
+endif()
