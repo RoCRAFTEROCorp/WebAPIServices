@@ -1620,3 +1620,21 @@ The API origin is the host root; Studio appends `/altoriaplay-service/...` itsel
 
 Internal RoCRAFTERO Corp project. Not for redistribution outside the company
 without written permission.
+
+
+## Presence lifecycle
+
+Presence is updated server-side for successful AltoriaPlay authentication:
+- `POST /altoriaplay-service/auth/register` and `POST /altoriaplay-service/auth/login` set the new session's user to the configured `presence_codes.online` value.
+- `POST /altoriaplay-service/auth/logout` sets the user to `0` only after their last unexpired session is revoked.
+- Studio and game runtimes must signal context transitions through the authenticated `PUT /altoriaplay-service/presence` endpoint. Send `{"status":2}` when entering Studio, `{"status":3}` when entering a game outside Studio, and `{"status":1}` when leaving a game while remaining signed in. The handler validates these numeric values against `altoriaplay.presence_codes`.
+
+Example:
+```sh
+curl -X PUT http://localhost:8080/altoriaplay-service/presence \
+  -H "Authorization: Bearer token_here" \
+  -H "Content-Type: application/json" \
+  -d '{"status":1}'
+```
+
+The server cannot infer that a client has opened Studio or entered/left a game without receiving a corresponding authenticated API request or a server-side game-session event.

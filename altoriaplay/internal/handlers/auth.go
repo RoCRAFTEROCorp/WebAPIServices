@@ -22,7 +22,7 @@ type creds struct {
 	Password string `json:"password"`
 }
 
-func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int64, adminCfg config.AdminConfig) http.HandlerFunc {
+func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int64, adminCfg config.AdminConfig, onlinePresence int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var c creds
 		if err := decode(r, &c); err != nil {
@@ -123,11 +123,17 @@ func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int
 			errJSON(w, 500, "account created but session could not be issued; please log in")
 			return
 		}
-		ok(w, map[string]any{"user_id": uid, "token": token, "is_admin": promote})
+		// A successful registration also creates an authenticated session.
+		if _, err := st.DB.Exec(`UPDATE users SET presence=? WHERE id=?`, onlinePresence, uid); err != nil {
+			_ = am.Revoke(st, token)
+			errJSON(w, 500, "account created but presence could not be initialized")
+			return
+		}
+		ok(w, map[string]any{"user_id": uid, "token": token, "is_admin": promote, "presence": onlinePresence})
 	}
 }
 
-func Login(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func Login(st *store.Store, am *auth.Manager, onlinePresence int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var c creds
 		if err := decode(r, &c); err != nil || len(c.Password) == 0 || len(c.Password) > 72 {
@@ -163,7 +169,12 @@ func Login(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, 500, "could not create session")
 			return
 		}
-		ok(w, map[string]any{"user_id": uid, "token": token})
+		if _, err := st.DB.Exec(`UPDATE users SET presence=? WHERE id=?`, onlinePresence, uid); err != nil {
+			_ = am.Revoke(st, token)
+			errJSON(w, 500, "session created but presence could not be updated")
+			return
+		}
+		ok(w, map[string]any{"user_id": uid, "token": token, "presence": onlinePresence})
 	}
 }
 
@@ -174,9 +185,19 @@ func Logout(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
+		uid, _ := am.Resolve(st, token)
 		if err := am.Revoke(st, token); err != nil {
 			errJSON(w, 500, "could not end session")
 			return
+		}
+		if uid > 0 {
+			var active int
+			if err := st.DB.QueryRow(`SELECT COUNT(*) FROM sessions WHERE user_id=? AND expires_at>?`, uid, time.Now().Unix()).Scan(&active); err == nil && active == 0 {
+				if _, err := st.DB.Exec(`UPDATE users SET presence=0 WHERE id=?`, uid); err != nil {
+					errJSON(w, 500, "session ended but presence could not be updated")
+					return
+				}
+			}
 		}
 		ok(w, map[string]any{"logged_out": true})
 	}
