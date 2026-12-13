@@ -302,8 +302,32 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 			errJSON(w, 400, "invalid .ATPF: "+err.Error())
 			return
 		}
+		// Serialize publishing with dependency edits. Both operations acquire a
+		// write lock on the same game row before inspecting or mutating game_assets.
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "publishing temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`UPDATE games SET published=0 WHERE id=? AND owner_id=?`, id, uid); err != nil {
+			errJSON(w, 500, "could not lock game for publishing")
+			return
+		}
+		var lockedOwner int64
+		if err := tx.QueryRow(`SELECT owner_id FROM games WHERE id=?`, id).Scan(&lockedOwner); err == sql.ErrNoRows {
+			errJSON(w, 404, "not found or not owned")
+			return
+		} else if err != nil {
+			errJSON(w, 500, "could not verify game ownership")
+			return
+		}
+		if lockedOwner != uid {
+			errJSON(w, 404, "not found or not owned")
+			return
+		}
 		// Validate every declared dependency before making the game public.
-		depRows, depErr := st.DB.Query(`SELECT a.asset_blob,a.sha256 FROM game_assets ga JOIN development_assets a ON a.id=ga.asset_id WHERE ga.game_id=?`, id)
+		depRows, depErr := tx.Query(`SELECT a.asset_blob,a.sha256 FROM game_assets ga JOIN development_assets a ON a.id=ga.asset_id WHERE ga.game_id=?`, id)
 		if depErr != nil {
 			errJSON(w, 500, "could not verify game dependencies")
 			return
@@ -332,18 +356,12 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 		publishedAt := time.Now().Unix()
 		digest := sha256.Sum256(raw)
 		checksum := hex.EncodeToString(digest[:])
-		res, err := st.DB.Exec(`UPDATE games SET atpf_blob=?,published=1,updated_at=? WHERE id=? AND owner_id=?`, raw, publishedAt, id, uid)
-		if err != nil {
+		if _, err := tx.Exec(`UPDATE games SET atpf_blob=?,published=1,updated_at=? WHERE id=? AND owner_id=?`, raw, publishedAt, id, uid); err != nil {
 			errJSON(w, 500, "publish failed")
 			return
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			errJSON(w, 500, "could not verify publication")
-			return
-		}
-		if n == 0 {
-			errJSON(w, 404, "not found or not owned")
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "could not commit publication")
 			return
 		}
 		ok(w, map[string]any{

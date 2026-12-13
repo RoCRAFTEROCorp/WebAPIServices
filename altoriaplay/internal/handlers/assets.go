@@ -29,6 +29,11 @@ type developmentAsset struct {
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
+type gameAssetDependency struct {
+	Asset    developmentAsset `json:"asset"`
+	Required bool             `json:"required"`
+}
+
 func normalizeAssetFormat(format, kind string) (string, error) {
 	f := strings.ToLower(strings.TrimSpace(format))
 	if f == "" {
@@ -371,11 +376,29 @@ func SetGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		defer tx.Rollback()
+		// Lock the game row before changing its dependency set. This serializes
+		// dependency edits with publishing on SQLite, PostgreSQL, and MySQL.
+		now := time.Now().Unix()
+		if _, err := tx.Exec(`UPDATE games SET published=0,updated_at=? WHERE id=? AND owner_id=?`, now, gid, uid); err != nil {
+			errJSON(w, 500, "could not lock game for dependency update")
+			return
+		}
+		var lockedOwner int64
+		if err := tx.QueryRow(`SELECT owner_id FROM games WHERE id=?`, gid).Scan(&lockedOwner); err == sql.ErrNoRows {
+			errJSON(w, 404, "game not found")
+			return
+		} else if err != nil {
+			errJSON(w, 500, "could not verify game ownership")
+			return
+		}
+		if lockedOwner != uid {
+			errJSON(w, 404, "game not found")
+			return
+		}
 		if _, err := tx.Exec(`DELETE FROM game_assets WHERE game_id=?`, gid); err != nil {
 			errJSON(w, 500, "could not replace dependencies")
 			return
 		}
-		now := time.Now().Unix()
 		for _, dep := range b.Assets {
 			if dep.ID <= 0 {
 				errJSON(w, 400, "invalid asset_id")
@@ -398,12 +421,6 @@ func SetGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 				errJSON(w, 500, "could not save game dependency")
 				return
 			}
-		}
-		// Any dependency change invalidates an existing publication. The owner
-		// must publish again so the dependency manifest and game file stay in sync.
-		if _, err := tx.Exec(`UPDATE games SET published=0,updated_at=? WHERE id=? AND owner_id=?`, now, gid, uid); err != nil {
-			errJSON(w, 500, "could not invalidate the previous publication")
-			return
 		}
 		if err := tx.Commit(); err != nil {
 			errJSON(w, 500, "could not commit dependencies")
@@ -455,14 +472,15 @@ func ListGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		defer rows.Close()
-		out := []developmentAsset{}
+		out := make([]gameAssetDependency, 0)
 		for rows.Next() {
 			var a developmentAsset
-			if err := rows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Description, &a.AssetType, &a.Format, &a.SHA256, &a.Visibility, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			var required int
+			if err := rows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Description, &a.AssetType, &a.Format, &a.SHA256, &a.Visibility, &a.CreatedAt, &a.UpdatedAt, &required); err != nil {
 				errJSON(w, 500, "dependency data could not be read")
 				return
 			}
-			out = append(out, map[string]any{"asset": a, "required": required != 0})
+			out = append(out, gameAssetDependency{Asset: a, Required: required != 0})
 		}
 		if rows.Err() != nil {
 			errJSON(w, 500, "dependency lookup failed")
