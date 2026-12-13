@@ -197,7 +197,11 @@ int run_auth_command(int argc,char**argv,const std::string&cmd){
   if(!r.ok){std::fprintf(stderr,"Authentication failed (HTTP %d): %s\n",r.http_status,r.body.c_str());return 1;}
   if(r.token.empty()){std::fprintf(stderr,"Server response did not contain a session token; inspect auth API response contract.\n");return 1;}
   if(!altoria::save_studio_token(r.token,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
-  std::puts("Signed in; session saved in the operating-system credential store.");return 0;
+  // The Studio authentication flow immediately transitions the authenticated
+  // account from online (set by the auth API) to in_studio.
+  auto presence=altoria::studio_set_presence(argv[2],r.token,2);
+  if(!presence.ok){std::fprintf(stderr,"Signed in, but Studio presence could not be updated (HTTP %d): %s\n",presence.http_status,presence.body.c_str());return 1;}
+  std::puts("Signed in to AltoriaPlay Studio; presence is now in_studio.");return 0;
  }
  if(cmd=="--whoami"||cmd=="--logout"){
   if(argc!=3){std::fprintf(stderr,"usage: %s <api-base>\n",cmd.c_str());return 2;}

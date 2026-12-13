@@ -1624,17 +1624,11 @@ without written permission.
 
 ## Presence lifecycle
 
-Presence is updated server-side for successful AltoriaPlay authentication:
-- `POST /altoriaplay-service/auth/register` and `POST /altoriaplay-service/auth/login` set the new session's user to the configured `presence_codes.online` value.
+Presence is updated automatically for successful AltoriaPlay authentication:
+- `POST /altoriaplay-service/auth/register` and `POST /altoriaplay-service/auth/login` set the user's presence to the configured `presence_codes.online` value.
+- The AltoriaPlay Studio `--login` and `--signup` flows automatically send an authenticated presence transition to `presence_codes.in_studio` after the token is saved. No manual `curl` command is required.
 - `POST /altoriaplay-service/auth/logout` sets the user to `0` only after their last unexpired session is revoked.
-- Studio and game runtimes must signal context transitions through the authenticated `PUT /altoriaplay-service/presence` endpoint. Send `{"status":2}` when entering Studio, `{"status":3}` when entering a game outside Studio, and `{"status":1}` when leaving a game while remaining signed in. The handler validates these numeric values against `altoriaplay.presence_codes`.
 
-Example:
-```sh
-curl -X PUT http://localhost:8080/altoriaplay-service/presence \
-  -H "Authorization: Bearer token_here" \
-  -H "Content-Type: application/json" \
-  -d '{"status":1}'
-```
+The Studio client uses the existing authenticated `PUT /altoriaplay-service/presence` API internally. Game presence (`in_game`) must be emitted by the game runtime when a player joins/leaves a game. This repository currently contains the Studio networking demo and HTTP API, but does not contain an authenticated game-player runtime/session implementation from which the backend could infer game entry or exit. A raw TCP connection alone cannot safely identify an AltoriaPlay account. Until that runtime is connected, game transitions cannot be made automatic solely by changing the HTTP backend.
 
-The server cannot infer that a client has opened Studio or entered/left a game without receiving a corresponding authenticated API request or a server-side game-session event.
+The accepted presence values are read from `altoriaplay.presence_codes` in `config.json` (defaults: `online=1`, `in_studio=2`, `in_game=3`). The numeric `PUT` endpoint remains available for integrations, but normal Studio authentication performs its transition automatically.

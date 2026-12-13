@@ -6,6 +6,7 @@ AuthResult studio_login(const std::string&,const std::string&,const std::string&
 AuthResult studio_register(const std::string&,const std::string&,const std::string&,const std::string&);
 AuthResult studio_me(const std::string&,const std::string&);
 AuthResult studio_logout(const std::string&,const std::string&);
+AuthResult studio_set_presence(const std::string&,const std::string&,int);
 bool save_studio_token(const std::string&,std::string&);
 std::string load_studio_token();
 bool clear_studio_token(std::string&);
