@@ -74,9 +74,10 @@ The C++ executable is built from `studio/CMakeLists.txt` and the sources under
 
 - Go **1.22 or newer**.
 - Network access on the first dependency resolution so Go can download the modules
-  listed in `go.mod` (`modernc.org/sqlite` and `golang.org/x/crypto`).
-- No C compiler or CGO toolchain is required. The SQLite driver used by this project
-  is implemented in Go.
+  listed in `go.mod` (`modernc.org/sqlite`, `github.com/jackc/pgx/v5`, `github.com/go-sql-driver/mysql`,
+  and `golang.org/x/crypto`).
+- No C compiler or CGO toolchain is required. The SQLite, PostgreSQL, and MySQL
+  drivers used by this project are Go-based dependencies.
 
 All commands in this section are run from the `altoriaplay/` directory, the one that
 contains `go.mod`, `config.json`, `cmd/`, and `internal/`.
@@ -1124,23 +1125,34 @@ Every grant / revoke returns 403. For production, edit `admin.user_ids` and
 restart to promote the intended accounts. Use `admin.usernames` only for names
 that are explicitly reserved from public registration.
 
-## 11 · Storage backend support
+## 11 · Database driver support
 
-This version of the backend supports **SQLite only**, using the pure-Go
-`modernc.org/sqlite` driver. The `database.driver` value must be `sqlite` (the
-legacy alias `sqlite3` is accepted internally). Selecting `postgres`, `mysql`, or
-another driver causes startup to fail with an explicit unsupported-driver error.
+The `/altoriaplay-service/` backend includes database driver selection for **SQLite,
+PostgreSQL, and MySQL**. SQLite is the default. The selected driver is read from
+`database.driver` in `config.json` (or overridden by `DB_DRIVER`). The DSN is read
+from `database.dsn` (or overridden by `DB_DSN`; the legacy `DB_PATH` override is
+also accepted).
 
-The current store deliberately uses one open database connection. This avoids
-SQLite write-lock contention and prevents handlers from deadlocking by opening a
-second connection while a transaction is active. Keep `database.max_open_conns`
-at `1`; values greater than `1` are rejected during configuration validation.
+| `database.driver` | Go SQL driver | DSN format | Default pool |
+| --- | --- | --- | --- |
+| `sqlite` | `modernc.org/sqlite` | `./altoria.db` | 1 connection |
+| `postgres` | `pgx` | `postgres://user:password@host:5432/database?sslmode=require` | 10 connections |
+| `mysql` | `go-sql-driver/mysql` | `user:password@tcp(host:3306)/database?parseTime=true` | 10 connections |
 
-PostgreSQL and MySQL are **not implemented by this build**. Supporting them requires
-adding and registering a driver, replacing SQLite-specific DDL and `PRAGMA`
-initialization, and testing transaction and migration behaviour against each
-engine. Merely changing `database.driver` or importing another driver is not
-sufficient.
+Example configurations for each database are in the [Database drivers](#database-drivers)
+section below. Create the target database and a least-privilege application user
+before starting the service. The service initializes its schema at startup; changing
+the driver does **not** copy or migrate existing data from another database. Back up
+and migrate data separately before switching a live installation. Use TLS for
+remote database connections and keep credentials out of source control.
+
+SQLite is intentionally limited to one open connection. PostgreSQL and MySQL can
+use a larger pool through `database.max_open_conns`.
+
+The source contains dialect-specific SQL adaptation and schema setup, but this
+repository snapshot has not been validated against live PostgreSQL and MySQL servers.
+Run the Go test suite and integration tests against the exact database versions you
+intend to deploy before production use.
 
 ## 12 · File formats
 
