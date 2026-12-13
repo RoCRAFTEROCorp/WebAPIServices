@@ -528,8 +528,10 @@ int runservice_is_client(lua_State* state) {
 int task_wait(lua_State* state) {
     auto* context = static_cast<ExecutionContext*>(lua_callbacks(state)->userdata);
     auto* task = static_cast<ScheduledScript*>(lua_getthreaddata(state));
-    if (!context || !task)
-        return luaL_error(state, "task.wait can only be called from a Studio-managed Script/LocalScript coroutine");
+    if (!context || !task) {
+        luaL_error(state, "task.wait can only be called from a Studio-managed Script/LocalScript coroutine");
+        return 0;
+    }
     double seconds = 1.0 / 60.0;
     if (lua_gettop(state) >= 1) seconds = luaL_checknumber(state, 1);
     if (!std::isfinite(seconds)) seconds = 1.0 / 60.0;
@@ -542,12 +544,18 @@ int task_wait(lua_State* state) {
 
 ScheduledScript* schedule_task(lua_State* state, int functionIndex, double delaySeconds) {
     auto* context = static_cast<ExecutionContext*>(lua_callbacks(state)->userdata);
-    if (!context || !context->state || !context->scheduled_scripts)
+    if (!context || !context->state || !context->scheduled_scripts) {
         luaL_error(state, "task scheduler is not available");
-    if (!lua_isfunction(state, functionIndex))
+        return nullptr;
+    }
+    if (!lua_isfunction(state, functionIndex)) {
         luaL_typeerror(state, functionIndex, "function");
-    if (context->scheduled_scripts->size() >= 512)
+        return nullptr;
+    }
+    if (context->scheduled_scripts->size() >= 512) {
         luaL_error(state, "AltoriaPlay playtest coroutine limit (512) exceeded");
+        return nullptr;
+    }
     const int argumentCount = lua_gettop(state) - functionIndex + 1;
     context->scheduled_scripts->emplace_back();
     ScheduledScript& task = context->scheduled_scripts->back();
