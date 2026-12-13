@@ -1255,7 +1255,6 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | PATCH | /altoriaplay-service/users/me/profile | Alias for the current user's profile update |
 | GET | /altoriaplay-service/users/me/settings | Read saved account and privacy settings (authentication required) |
 | PATCH | /altoriaplay-service/users/me/settings | Partially update privacy, notifications, theme, language, and group-invite settings |
-
 | PATCH | /altoriaplay-service/users/me/account | Change username and/or email; current password is required |
 | PUT | /altoriaplay-service/users/me/password | Change password and revoke all active sessions |
 | GET | /altoriaplay-service/users/{id}/inventory | Item inventory, grouped with category metadata; optional `?category=Accessories` filter |
