@@ -56,22 +56,36 @@ if errorlevel 1 (
 
 echo.
 echo Building Release...
-"%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target altoria-studio --parallel
+"%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target altoria-studio altoria-studio-cli altoria-game-server --parallel
 if errorlevel 1 (
     echo.
-    echo ERROR: AltoriaPlay Studio build failed.
+    echo ERROR: AltoriaPlay Studio or dedicated-server build failed.
+    exit /b 1
+)
+
+if exist "%BUILD_DIR%\package" rmdir /s /q "%BUILD_DIR%\package"
+"%CMAKE_EXE%" --install "%BUILD_DIR%" --config Release --prefix "%BUILD_DIR%\package"
+if errorlevel 1 (
+    echo.
+    echo ERROR: Could not stage the release package.
     exit /b 1
 )
 
 if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" (
     echo.
-    echo Deploying Qt runtime libraries...
-    "%QTDIR%\bin\windeployqt.exe" --release --compiler-runtime "%BUILD_DIR%\Release\altoria-studio.exe"
+    echo Deploying Qt runtime libraries into the release package...
+    "%QTDIR%\bin\windeployqt.exe" --release --compiler-runtime "%BUILD_DIR%\package\altoria-studio.exe"
+    if errorlevel 1 (
+        echo WARNING: windeployqt reported a deployment problem. Check the output above.
+    )
 )
 
 echo.
-echo SUCCESS: AltoriaPlay Studio desktop build completed.
-echo Executable and BaseSettings.xml:
-echo "%BUILD_DIR%\Release"
+echo SUCCESS: AltoriaPlay Studio, CLI and local dedicated server built.
+echo Release package:
+echo "%BUILD_DIR%\package"
+echo.
+echo Local server executable:
+echo "%BUILD_DIR%\package\altoria-game-server.exe"
 echo.
 exit /b 0

@@ -1,149 +1,171 @@
-# AltoriaPlay Studio — Qt 6 / C++ implementation status
+# AltoriaPlay Studio — roadmap implementation status
 
-This update builds on the Phase 1 archive and delivers the editor/runtime and
-platform-management increments that can be implemented against the APIs present
-in this repository. It is not a claim that AltoriaPlay now has feature parity
-with Roblox Studio or a production game runtime.
+This document records what is present in this source package and what still
+requires work or backend infrastructure. “Implemented” below means a source
+implementation exists; it does not imply that the Qt/MSVC desktop build or a
+production deployment has been verified in this environment.
 
-## Phase 1 — desktop editor foundation (included)
+## Phase 1 — desktop editor foundation
 
 - Qt 6 desktop application with Explorer, Properties, Luau source editor,
   Output, menus, toolbars and local place workflows.
 - New/open/save/save-as for `.ATPF`; `.ATXM`, `.ATML` and legacy `.ATPM`
   import/export compatibility.
 - Roblox-inspired DataModel document tree, service roots and structural
-  validation.
+  validation; default `RunService` and its `Heartbeat`, `Stepped` and
+  `RenderStepped` signals are included.
 - Basic Part/Folder/Script/LocalScript authoring and property editing.
 - AltoriaPlay sign-in, online game/model discovery, game drafts and publication.
+- Login compatibility improvements: both `username` and `email` fields are
+  sent; credential JSON is escaped; a returned token is checked through
+  `/auth/me`; logout attempts server-side revocation.
 - `BaseSettings.xml` provides the platform API base URL after build.
 
-## Phase 2 — scene editor (implemented core; advanced tools remain)
+## Phase 2 — scene editor
 
-- Hardware-backed Qt `QOpenGLWidget` viewport targeting OpenGL 3.3 core.
-- Perspective camera, orbit, pan, zoom, depth testing, shaded box geometry,
-  scene grid, material color presets and selected-object axis display.
-- Select/Move/Rotate/Scale tools with keyboard shortcuts 1–4.
-- Document-level Undo/Redo history (up to 100 snapshots).
-- Base terrain creation as a large anchored grass Part; this is a starter
-  baseplate, not a sculptable heightfield terrain system.
-- Import/export model hierarchy and custom material color editing.
-- Not yet included: multi-selection, snapping, robust ray-based gizmo handles,
-  terrain sculpt/paint tools, mesh import, PBR texture/material graphs and
-  renderer integration for arbitrary imported meshes.
+Implemented source features:
 
-## Phase 3 — scripting and play test (initial runtime integration)
+- OpenGL 3.3 core `QOpenGLWidget` viewport, perspective camera, orbit/pan/zoom,
+  depth testing, grid, selected-object axis display and shaded geometry.
+- Select/Move/Rotate/Scale tools; Ctrl/Shift multi-selection in the viewport
+  and Explorer; ray-based object picking and ray/axis gizmo hit testing.
+- Configurable move/rotate/scale snapping and multi-object transforms.
+- Document Undo/Redo history (up to 100 snapshots).
+- Editable heightfield `Terrain` data with raise/lower/flatten/smooth and
+  material-paint brushes. The UI accepts terrain-local brush centre/radius;
+  it is not yet a drag-and-paint sculpt cursor.
+- Wavefront OBJ import with face triangulation, UV/normal parsing and rendered
+  triangle geometry. OBJ material-library/texture import is not implemented.
+- Project thumbnail capture to PNG and local project branches/snapshots.
 
-- Official Luau compiler/VM remains an optional CMake-fetched dependency for
-  the Qt desktop build.
-- Mutable DataModel bindings: `Instance.new`, service lookup, child traversal,
-  property/position/attribute mutation, reparenting, destroy and `BindableEvent`
-  Connect/Fire/Disconnect.
-- Restricted VM removes OS, filesystem, dynamic-loader and debug entry points;
-  scripts have a time budget, 1 MiB source cap and 64 MiB VM allocator budget.
-- Play captures an edit snapshot, runs existing Script/LocalScript sources once
-  as startup scripts, simulates physics on a timer and restores the edit
-  document on Stop.
-- This is not yet a full Roblox-compatible API: there is no persistent VM
-  scheduler, `task.wait`/coroutines, separate server/client contexts, networking,
-  full typed value semantics, full property reflection, signal lifecycle across
-  different script VMs, autocomplete or complete diagnostics. In builds without
-  the Luau dependency, scripts are not executed and Output reports that fact.
+Remaining editor work: pivot editing, hierarchy-aware grouping/align/duplicate,
+full multi-selection transform gizmos, viewport brush cursor/stroke undo,
+terrain chunk LOD, more mesh formats, material graph/texture authoring, and
+complete GPU resource lifetime management.
 
-## Phase 4 — projects, assets and publishing (repository API workflows)
+## Phase 3 — scripting, characters and Playtesting
 
-- Local version snapshots are saved under `.altoria_versions` before a local
-  project file is overwritten; users can browse and reopen those snapshots.
+Implemented source features:
+
+- Optional official Luau compiler/VM fetched by CMake and configured with
+  `LUAU_EXTERN_C=ON` and static libraries for the C API used by Studio.
+- Restricted persistent play-session VM with 1 MiB source cap, 64 MiB VM
+  allocator cap, bounded coroutine count, instruction time budget per resume,
+  and an aggregate scheduler budget per play tick.
+- `task.wait`, `task.spawn`, `task.defer`, `task.delay` and `task.cancel` are
+  provided for Studio-managed coroutines. `task.wait` returns elapsed simulated
+  time when resumed.
+- Server and client scripts run in separate Luau VMs. These are isolated script
+  globals/contexts in one local process; they currently share the in-process
+  DataModel and do not implement authoritative network replication.
+- DataModel scripting includes service lookup, Instance creation, child
+  traversal, property/position/attribute mutation, reparent/destroy, and
+  `BindableEvent` Connect/Fire/Disconnect.
+- Play ticks drive server Heartbeat/Stepped and client Heartbeat/RenderStepped
+  callbacks. Errors and script output are sent to Output.
+- Basic R15 placeholder rig, 15 Motor6D relationship instances, procedural
+  preview motion, health/death state, WASD movement, jump and manual respawn.
+- Avatar appearance request reads account body colors and item metadata. The
+  current viewport still uses placeholder handles for catalog accessories when
+  real mesh/texture payloads are not available.
+- Play captures the edit document and Stop restores it.
+
+Remaining scripting/character work: client/server DataModel replication and
+ownership, `Players`/character lifecycle parity, complete signal lifecycle and
+argument semantics, scheduler timers beyond basic task calls, proper typed
+property reflection, task error correlation, debugger/breakpoints/autocomplete,
+full animation authoring/playback with Motor6D transform solving, collision-
+aware capsule character movement, swim/climb/seated states, and real avatar
+mesh/clothing/accessory asset loading.
+
+In builds where the optional Luau dependency is disabled or unavailable, scripts
+are not executed; Studio reports this in Output.
+
+## Phase 4 — projects, assets and publishing
+
+Implemented source features:
+
+- Local project version snapshots before an existing ATPF file is overwritten.
+- Local project branches with create/commit/checkout/delete operations.
+- Development asset list, metadata update, download and delete; selected
+  DataModel subtrees can be uploaded as `.ATML` development assets.
+- Before a downloaded development asset overwrites an existing local file,
+  Studio stores a local per-asset snapshot in the application's data directory.
+  Local snapshots can be browsed and restored. These are workstation backups,
+  not immutable versions on the platform API.
+- Project viewport thumbnail capture to PNG.
 - Online games can be listed, opened, edited, drafted, published, versioned,
   downloaded by version and deleted by their owner.
-- Every successful game publication stores an immutable ATPF version snapshot
-  with version number, SHA-256 digest and creation timestamp.
-- Development asset manager supports list, metadata update, download and delete;
-  selected DataModel subtrees can be uploaded as `.ATML` development assets.
-- Game dependency manager can link and unlink owned development assets; the API
-  enforces ownership and returns whether republishing is required. Studio unwraps
-  the service's standard `{ok,data}` response envelope for all list/create flows.
 - Catalog model manager supports browse, download, publish, metadata update and
-  deletion when the backend permits removal (no inventory/avatar references).
-- New endpoints are owner-scoped. Deletion returns a conflict/error if an asset
-  is still referenced. API routes are registered in the same server as the
-  existing game/catalog routes.
-- Not yet included: resumable/chunked uploads, thumbnail generation, moderation
-  dashboards, project branching, collaborative editing or archival/restore.
+  deletion when backend ownership/reference constraints permit it.
+- Game dependency manager can link and unlink owned development assets.
 
-## Phase 5 — rendering, physics and execution (usable foundation, not complete)
+Remaining platform work: server-backed immutable asset-version endpoints,
+resumable/chunked uploads (the current API uses single-request uploads with a
+50 MiB limit), automatic thumbnail upload/API storage, project archival/restore,
+branch merges, collaboration locks/merging and presence-aware live co-editing,
+moderation dashboards, and full content hash verification on downloaded assets.
+The current repository API does not expose a collaboration or upload-session
+contract, so Studio does not invent one.
 
-- The Studio viewport now draws perspective 3D geometry with the Qt OpenGL 3.3
-  pipeline. Its current scene primitive renderer covers Parts, MeshParts as box
-  proxies, SpawnLocations and Terrain/baseplate instances.
+## Phase 5 — rendering, physics, audio and execution
+
+Implemented source features:
+
+- OpenGL 3.3 viewport draws Parts, imported OBJ triangles, heightfield terrain,
+  SpawnLocations and basic placeholder geometry.
+- The material shader includes a GGX-style direct-light PBR approximation with
+  editable metallic/roughness values and a simple ambient term.
+- CPU reference skinning for four bone influences per vertex and a validated
+  animation keyframe interpolation utility exist in the engine core. The
+  viewport does not yet execute a GPU skeletal skinning pipeline or a full
+  animation clip controller.
 - Built-in physics handles gravity, ground-plane contact and AABB collisions
-  between dynamic and anchored/static boxes (the current shape collision is an
-  AABB approximation, not a full rigid-body contact solver). An optional Jolt backend is still
-  selected when Jolt is available at configure time.
-- Play/Stop integrates the physics world with the document and rolls runtime
-  transforms back on Stop.
-- Not yet included: a production renderer with mesh/animation/skinning, PBR,
-  shadows, post-processing, Vulkan swapchain/presentation, sound, a production-grade character controller, a packaged standalone player, deterministic replication or an
-  end-to-end live game-hosting runtime. Publishing stores ATPF place data on the
-  platform; it does not provision a live server process by itself.
+  between box bodies; optional Jolt is selected when found at configure time.
+- WAV preview and local Sound instances are available when Qt Multimedia is
+  installed. This is not a spatial audio mixer.
+- `altoria-game-server` is a self-hosted headless development server that loads
+  an ATPF, simulates basic physics and exposes a small TCP/optional ENet
+  development protocol (welcome, ping, snapshot and state broadcast).
+- The Windows build script now builds Studio, CLI and the local server, stages
+  an installable release folder, and runs `windeployqt` against the staged
+  desktop executable when available.
 
-## Validation performed for this update
+Remaining production runtime work: shadow maps, image-based lighting, material
+textures/maps, renderer post-processing, full mesh GPU skinning, asset streaming,
+spatial audio, production collision/contact solver, complete server-side Luau,
+validated client input handling, authentication/anti-cheat/rate limiting,
+client replication, persistence, crash recovery, server health/metrics, cloud
+host provisioning and a packaged end-user player. The local development server
+is not an AltoriaPlay public hosting service, and publishing an ATPF does not
+provision a live server.
 
-- Linux C++ core configured and built with CMake/Ninja.
-- C++ core also built with `-Wall -Wextra -Wpedantic -Werror`.
-- CTest: `altoria-studio-format-roundtrip` and `altoria-studio-engine-smoke`
-  both pass. The engine smoke test includes a dynamic box settling on a static
-  platform as well as DataModel and Luau-availability checks.
-- Go files were formatted with `gofmt`. Full Go tests could not run because
-  this environment cannot download the modules declared in `go.mod` and the
-  checkout has no `go.sum` entries for them.
-- Qt 6, Qt OpenGLWidgets and the Luau fetched source are unavailable in this
-  environment. Therefore the Qt desktop target, OpenGL viewport and Luau-enabled
-  C++ branch have not been compiled here. A Windows MSVC + Qt 6 build remains
-  necessary before treating the desktop release as verified.
+## Validation performed for this source update
+
+- Platform-independent C++ core configured and built with CMake/Ninja and
+  `-Wall -Wextra -Wpedantic -Werror`.
+- CTest: `altoria-studio-format-roundtrip`, `altoria-studio-engine-smoke`, and
+  `altoria-studio-roadmap-features` pass (3/3). The roadmap suite covers ray
+  picking, multi-selection transform/snapping, terrain edit/serialization,
+  OBJ triangulation, CPU skinning, character state/death/respawn, animation
+  interpolation, branch safety and local asset version restore.
+- The desktop Qt GUI, Qt OpenGL viewport, optional Qt Multimedia branch and
+  Luau-enabled play-session implementation have not been compiled here because
+  the environment has no Qt 6 kit and cannot fetch Luau from GitHub.
+- Go backend tests were not run in this environment; its module dependencies
+  could not be fetched in the earlier validation session.
+- A Windows MSVC 2022 + Qt 6.12.1 build and runtime smoke test remain required.
 
 ## Windows desktop build requirements
 
-- Visual Studio 2022 x64 with MSVC and CMake 3.24+.
-- Qt 6 MSVC 2022 x64 with Widgets, Network, OpenGL and OpenGLWidgets.
+- Visual Studio 2022 x64 with MSVC and CMake 3.25+.
+- Qt 6 MSVC 2022 x64 with Widgets, Network, OpenGL and OpenGLWidgets; Qt
+  Multimedia is optional for WAV preview.
 - Graphics driver supporting desktop OpenGL 3.3 core profile.
-- Git and Internet access on first configure for pinned libcurl/Luau fetches.
+- Git and Internet access on first configure for pinned libcurl/Luau sources.
 - Set `CMAKE_PREFIX_PATH` to the Qt kit and run `BUILD-WINDOWS.bat` from this
   directory. Do not mix the MSVC build with a MinGW Qt kit.
-
-
-## Avatar and playtest update
-
-- Studio can insert a basic R15-style placeholder character into `Workspace`.
-  The model contains a `Humanoid`, a hidden `HumanoidRootPart`, and 15 visible
-  body-part `Part` instances with editable body colors.
-- The Humanoid exposes editable `Health`, `MaxHealth`, `WalkSpeed` and
-  `JumpPower` properties in the Properties panel.
-- The platform client can request the authenticated account appearance from
-  `GET /altoriaplay-service/users/me/avatar`. The response's body colors and
-  equipped-item metadata are stored on the Studio character. The current
-  viewport applies the body colors; it does not yet load/render accessory meshes,
-  clothing textures, layered clothing or dynamic-head assets.
-- Play automatically creates a controllable placeholder avatar. When Studio
-  has a saved account token, it asynchronously fetches the latest account
-  appearance and replaces the placeholder. `WASD` moves the character and
-  `Space` jumps. Stop restores the original edit document.
-- This is a first playable character foundation, not a complete Humanoid
-  implementation. It does not yet include Motor6D joints, animation playback,
-  avatar mesh/skin rendering, accessory attachment, collision-aware character
-  controller, swimming/climbing/seated states, damage/death/respawn, server
-  replication, or Roblox-compatible Humanoid events and APIs.
-
-
-## Windows build compatibility follow-up
-
-- Luau 0.750 is configured with `LUAU_EXTERN_C=ON` and `LUAU_BUILD_SHARED=OFF`.
-  This makes the VM's `lua_*` and compiler's `luau_*` APIs use the C linkage
-  expected by `luau_runtime.cpp`, resolving the reported class of MSVC
-  unresolved-external linker errors.
-- The Windows build script discovers CMake from `PATH` or common install paths
-  and uses `%LOCALAPPDATA%\AltoriaPlayStudioBuild` by default rather than
-  `%TEMP%`. `ALTORIA_STUDIO_BUILD_DIR` can override that location.
-- The Linux platform-independent C++ core was rebuilt after these edits and
-  both CTest tests passed. A Qt 6.12.1 + MSVC 2022 GUI build has not been run in
-  this environment; the updated Windows package still requires that final
-  verification on the target machine.
+- The script stages a release package at
+  `%LOCALAPPDATA%\AltoriaPlayStudioBuild\package` containing the desktop Studio,
+  CLI and local dedicated server. Run Studio from that staged folder so its
+  server executable is found beside it.

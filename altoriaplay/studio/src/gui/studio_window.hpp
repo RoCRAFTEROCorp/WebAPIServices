@@ -3,10 +3,14 @@
 #include "formats/atpf.hpp"
 #include "tools/editor.hpp"
 #include "physics/physics.hpp"
+#include "engine/character.hpp"
+#include "engine/editor_features.hpp"
+#include "platform/project_branches.hpp"
 
 #include <QMainWindow>
 #include <QString>
 #include <memory>
+#include <array>
 #include <vector>
 #include <utility>
 #include <set>
@@ -19,6 +23,8 @@ class QTableWidget;
 class QTreeWidget;
 class QWidget;
 class QTimer;
+class QProcess;
+class QSoundEffect;
 
 namespace altoria::qt { class PlatformClient; }
 
@@ -42,6 +48,7 @@ private:
     bool writeDocumentFile(const QString& path, const ATDocument& document, QString& error);
     bool readDocumentFile(const QString& path, ATDocument& document, QString& error);
     void importModel();
+    void importMesh();
     void exportSelectedModel();
     void addPart();
     void addFolder();
@@ -61,6 +68,7 @@ private:
     void appendOutput(const QString& text);
     bool ensurePlatformClient();
     void loginToPlatform();
+    void logoutFromPlatform();
     void createOnlineGame();
     void publishCurrentGame();
     void saveGameDraft();
@@ -70,9 +78,17 @@ private:
     void browseModels();
     void manageMyModels();
     void manageDevelopmentAssets();
+    void manageLocalAssetVersions(qint64 assetId);
     void uploadSelectedModelAsset();
     void publishSelectedModel();
     void createTerrain();
+    void sculptTerrain(const QString& mode);
+    void paintTerrain();
+    void manageProjectBranches();
+    void captureProjectThumbnail();
+    void runLocalDedicatedServer();
+    void importSound();
+    void previewSelectedSound();
     void chooseMaterial();
     void pushUndoState();
     void undo();
@@ -106,8 +122,17 @@ private:
     std::unique_ptr<PhysicsWorld> physicsWorld_;
     std::vector<std::pair<std::string, BodyID>> playBodies_;
     std::set<int> pressedPlayKeys_;
+    std::set<std::string> selectedIds_;
+    std::map<std::string, engine::CharacterController> playCharacters_;
+    std::unique_ptr<LuauPlaySession> serverLuauSession_;
+    std::unique_ptr<LuauPlaySession> clientLuauSession_;
+    std::map<std::string, float> playAnimationClock_;
+    std::map<std::string, std::map<std::string, std::array<float, 3>>> playCharacterRestPose_;
     std::map<std::string, float> playVerticalVelocity_;
     QTimer* playTimer_ = nullptr;
+    QProcess* localServerProcess_ = nullptr;
+    QSoundEffect* previewSound_ = nullptr;
+    engine::SnapSettings snapSettings_{};
 
     SceneViewport* viewport_ = nullptr;
     QTreeWidget* explorer_ = nullptr;
