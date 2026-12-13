@@ -179,11 +179,20 @@ if(ALTORIA_QT6_FOUND AND ALTORIA_ENABLE_LUAU)
     set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
     set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
+    # Studio calls Luau through its C API (the headers are included in an
+    # extern "C" block). Build the static VM/compiler with matching C linkage;
+    # without this, MSVC reports unresolved lua_* and luau_* symbols at link.
+    set(LUAU_EXTERN_C ON CACHE BOOL "" FORCE)
+    set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(luau
         GIT_REPOSITORY https://github.com/luau-lang/luau.git
         GIT_TAG 0.750
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(luau)
+    if(NOT TARGET Luau.Compiler OR NOT TARGET Luau.VM)
+        message(FATAL_ERROR "Altoria: Luau was fetched but Luau.Compiler/Luau.VM targets are missing.")
+    endif()
+    message(STATUS "Altoria: Luau static libraries configured with extern C API linkage")
     target_sources(altoria_studio_core PRIVATE src/scripting/luau_runtime.cpp)
     target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_LUAU=1)
     target_link_libraries(altoria_studio_core PUBLIC Luau.Compiler Luau.VM)

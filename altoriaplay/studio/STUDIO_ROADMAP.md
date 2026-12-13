@@ -132,3 +132,18 @@ with Roblox Studio or a production game runtime.
   avatar mesh/skin rendering, accessory attachment, collision-aware character
   controller, swimming/climbing/seated states, damage/death/respawn, server
   replication, or Roblox-compatible Humanoid events and APIs.
+
+
+## Windows build compatibility follow-up
+
+- Luau 0.750 is configured with `LUAU_EXTERN_C=ON` and `LUAU_BUILD_SHARED=OFF`.
+  This makes the VM's `lua_*` and compiler's `luau_*` APIs use the C linkage
+  expected by `luau_runtime.cpp`, resolving the reported class of MSVC
+  unresolved-external linker errors.
+- The Windows build script discovers CMake from `PATH` or common install paths
+  and uses `%LOCALAPPDATA%\AltoriaPlayStudioBuild` by default rather than
+  `%TEMP%`. `ALTORIA_STUDIO_BUILD_DIR` can override that location.
+- The Linux platform-independent C++ core was rebuilt after these edits and
+  both CTest tests passed. A Qt 6.12.1 + MSVC 2022 GUI build has not been run in
+  this environment; the updated Windows package still requires that final
+  verification on the target machine.
