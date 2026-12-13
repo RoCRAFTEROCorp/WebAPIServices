@@ -1,5 +1,6 @@
 #include "physics/physics.hpp"
 #include "network/network.hpp"
+#include "network/asset_client.hpp"
 #include "publish/publisher.hpp"
 #include <chrono>
 #include <thread>
@@ -146,9 +147,48 @@ int run_publish(const std::string& api_base, const std::string& game_id_text,
     return 0;
 }
 
+int run_asset_command(int argc,char**argv,const std::string& command){
+    const char* token=std::getenv("ALTORIA_TOKEN");
+    if(!token||!*token){std::fprintf(stderr,"set ALTORIA_TOKEN to a valid AltoriaPlay access token\n");return 2;}
+    altoria::AssetAPIResult result;
+    if(command=="--catalog-publish"){
+        if(argc!=4){std::fprintf(stderr,"usage: altoria-studio --catalog-publish <api-base> <item-id>\\n");return 2;}
+        char*end=nullptr;long long id=std::strtoll(argv[3],&end,10);if(!end||*end||id<=0)return 2;result=altoria::publish_catalog_item(argv[2],token,id);
+    }else if(command=="--catalog-upload"){
+        if(argc!=8){std::fprintf(stderr,"usage: altoria-studio --catalog-upload <api-base> <name> <description> <price-bricks> <asset-type> <file>\\n");return 2;}
+        char*end=nullptr;long long price=std::strtoll(argv[5],&end,10);if(!end||*end||price<0)return 2;result=altoria::upload_catalog_asset(argv[2],token,argv[3],argv[4],price,argv[6],argv[7]);
+    }else if(command=="--game-assets-set"){
+        if(argc!=5){std::fprintf(stderr,"usage: altoria-studio --game-assets-set <api-base> <game-id> <asset-id,asset-id,...>\\n");return 2;}
+        char*end=nullptr;long long gid=std::strtoll(argv[3],&end,10);if(!end||*end||gid<=0)return 2;result=altoria::set_game_assets(argv[2],token,gid,argv[4]);
+    }else if(command=="--catalog-list"){
+        if(argc!=3){std::fprintf(stderr,"usage: altoria-studio --catalog-list <api-base>\\n");return 2;}
+        result=altoria::list_catalog(argv[2],token);
+    }else if(command=="--catalog-download"){
+        if(argc!=5){std::fprintf(stderr,"usage: altoria-studio --catalog-download <api-base> <item-id> <output-file>\\n");return 2;}
+        char*end=nullptr;long long id=std::strtoll(argv[3],&end,10);if(!end||*end||id<=0)return 2;result=altoria::download_catalog_asset(argv[2],token,id,argv[4]);
+    }else if(command=="--game-asset-download"){
+        if(argc!=6){std::fprintf(stderr,"usage: altoria-studio --game-asset-download <api-base> <game-id> <asset-id> <output-file>\\n");return 2;}
+        char*e1=nullptr;char*e2=nullptr;long long gid=std::strtoll(argv[3],&e1,10),aid=std::strtoll(argv[4],&e2,10);if(!e1||*e1||!e2||*e2||gid<=0||aid<=0)return 2;result=altoria::download_game_asset(argv[2],token,gid,aid,argv[5]);
+    }else if(command=="--assets-list"){
+        if(argc!=3){std::fprintf(stderr,"usage: altoria-studio --assets-list <api-base>\n");return 2;}
+        result=altoria::list_assets(argv[2],token);
+    }else if(command=="--asset-download"){
+        if(argc!=5){std::fprintf(stderr,"usage: altoria-studio --asset-download <api-base> <asset-id> <output-file>\n");return 2;}
+        char*end=nullptr;long long id=std::strtoll(argv[3],&end,10);if(!end||*end||id<=0){std::fprintf(stderr,"invalid asset id\n");return 2;}
+        result=altoria::download_asset(argv[2],token,id,argv[4]);
+    }else if(command=="--asset-upload"){
+        if(argc!=8){std::fprintf(stderr,"usage: altoria-studio --asset-upload <api-base> <name> <asset-type> <format> <file> <public|private>\n");return 2;}
+        result=altoria::upload_asset(argv[2],token,argv[3],argv[4],argv[5],argv[6],argv[7]);
+    }
+    if(!result.body.empty())std::printf("%s\n",result.body.c_str());
+    if(!result.ok){std::fprintf(stderr,"AltoriaPlay asset API returned HTTP %d\n",result.http_status);return 1;}
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && (std::string(argv[1]) == "--catalog-publish" || std::string(argv[1]) == "--catalog-upload" || std::string(argv[1]) == "--game-assets-set" || std::string(argv[1]) == "--catalog-list" || std::string(argv[1]) == "--catalog-download" || std::string(argv[1]) == "--game-asset-download" || std::string(argv[1]) == "--assets-list" || std::string(argv[1]) == "--asset-download" || std::string(argv[1]) == "--asset-upload")) return run_asset_command(argc, argv, argv[1]);
     if (argc > 1 && std::string(argv[1]) == "--publish") {
         if (argc != 5) {
             std::fprintf(stderr, "usage: altoria-studio --publish <api-base> <game-id> <file.atpf>\n");

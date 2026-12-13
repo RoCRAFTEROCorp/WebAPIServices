@@ -85,7 +85,7 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 	}
 	allowed := make(map[string]bool, len(allowedTypes))
 	if len(allowedTypes) == 0 {
-		allowedTypes = []string{"model", "mesh", "xml", "game"}
+		allowedTypes = []string{"model", "mesh", "xml", "game", "atpf", "atpm", "atxm"}
 	}
 	for _, kind := range allowedTypes {
 		allowed[strings.ToLower(strings.TrimSpace(kind))] = true
@@ -111,12 +111,18 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 		switch strings.ToLower(body.AssetType) {
 		case "model":
 			body.AssetType = "model"
+		case "atpm":
+			body.AssetType = "atpm"
 		case "mesh":
 			body.AssetType = "mesh"
 		case "xml":
 			body.AssetType = "xml"
+		case "atxm":
+			body.AssetType = "atxm"
 		case "game":
 			body.AssetType = "game"
+		case "atpf":
+			body.AssetType = "atpf"
 		}
 		if body.Name == "" || len(body.Name) > 100 || len(body.Description) > 4000 || body.PriceBricks < 0 {
 			errJSON(w, 400, "name (1-100 chars), description (max 4000 chars), and non-negative price are required")

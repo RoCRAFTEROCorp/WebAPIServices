@@ -1,6 +1,7 @@
 package formats
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -75,5 +76,59 @@ func TestDecodeATPMRejectsTrailingBytes(t *testing.T) {
 	raw = append(raw, 0)
 	if _, err := DecodeATPM(raw); err == nil {
 		t.Fatal("expected trailing ATPM bytes to be rejected")
+	}
+}
+
+func TestATPMAndATXMRoundTrip(t *testing.T) {
+	doc := &ATDocument{Name: "asset", EngineVersion: "1.0", Instances: []Instance{{
+		Class: "MeshPart", Name: "Cube",
+		Transform:  []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+		Properties: map[string]any{"material": "metal"},
+	}}}
+	atpm, err := EncodeATPM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeATPM(atpm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "asset" || len(got.Instances) != 1 {
+		t.Fatalf("unexpected ATPM decode: %#v", got)
+	}
+	atxm, err := EncodeATXM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = DecodeATXM(atxm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "asset" || len(got.Instances) != 1 {
+		t.Fatalf("unexpected ATXM decode: %#v", got)
+	}
+}
+
+func TestValidateAssetRecognizesEngineExtensions(t *testing.T) {
+	doc := &ATDocument{Name: "place", Instances: []Instance{}}
+	atpf, err := EncodeATPF(doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atpm, err := EncodeATPM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atxm, err := EncodeATXM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		kind string
+		raw  []byte
+	}{{"atpf", atpf}, {"atpm", atpm}, {"atxm", atxm}} {
+		if _, err := ValidateAsset(tc.kind, base64.StdEncoding.EncodeToString(tc.raw)); err != nil {
+			t.Errorf("%s rejected: %v", tc.kind, err)
+		}
 	}
 }

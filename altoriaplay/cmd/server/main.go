@@ -127,10 +127,11 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/decline", gate(f.Friends, "friends", handlers.DeclineFriendRequest(st, authMgr)))
 
 	// Catalog, codes, and economy.
-	mux.Handle("GET /altoriaplay-service/catalog", gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
-	mux.Handle("GET /altoriaplay-service/catalog/{id}", gate(f.Catalog, "catalog", handlers.GetCatalogItem(st, authMgr)))
 	uploadSlots := make(chan struct{}, 1)
 	downloadSlots := make(chan struct{}, 1)
+	mux.Handle("GET /altoriaplay-service/catalog", gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
+	mux.Handle("GET /altoriaplay-service/catalog/{id}", gate(f.Catalog, "catalog", handlers.GetCatalogItem(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/catalog/{id}/asset", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadCatalogAsset(st, authMgr))))
 	mux.Handle("POST /altoriaplay-service/catalog", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CreateCatalogItem(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes, cfg.AltoriaPlay.Catalog.AllowedAssetTypes))))
 	mux.Handle("POST /altoriaplay-service/catalog/{id}/publish", gate(f.Catalog, "catalog", handlers.PublishCatalogItem(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/catalog/{id}/purchase", gate(f.Catalog, "catalog", gate(f.Economy, "economy", handlers.PurchaseCatalogItem(st, authMgr))))
@@ -140,10 +141,21 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/games", gate(f.Games, "games", handlers.ListGames(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/games", gate(f.Games, "games", handlers.CreateGame(st, authMgr, cfg.AltoriaPlay.MaxGamesPerUser)))
 	mux.Handle("GET /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.GetGame(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/games/{id}/assets", gate(f.Games, "games", handlers.ListGameAssets(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/games/{id}/assets/{asset_id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGameAsset(st, authMgr))))
+	mux.Handle("PUT /altoriaplay-service/games/{id}/assets", gate(f.Games, "games", handlers.SetGameAssets(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/games/{id}/publish", withSemaphore(uploadSlots, gate(f.Games, "games", handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))))
 	mux.Handle("GET /altoriaplay-service/games/{id}/publish/status", gate(f.Games, "games", handlers.GetGamePublishStatus(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st, authMgr))))
+
+	// Development assets for Studio and game dependency management.
+	mux.Handle("GET /altoriaplay-service/assets", gate(f.Catalog, "catalog", handlers.ListDevelopmentAssets(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/assets", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CreateDevelopmentAsset(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes))))
+	mux.Handle("GET /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.GetDevelopmentAsset(st, authMgr)))
+	mux.Handle("PATCH /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.UpdateDevelopmentAsset(st, authMgr)))
+	mux.Handle("DELETE /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.DeleteDevelopmentAsset(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/assets/{id}/download", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadDevelopmentAsset(st, authMgr))))
 
 	// Forums.
 	mux.Handle("GET /altoriaplay-service/forums", gate(f.Forums, "forums", handlers.ListForums(st)))

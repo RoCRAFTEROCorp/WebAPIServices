@@ -1527,9 +1527,8 @@ SHA-256 digest, and publication timestamp. The authenticated
 `GET /altoriaplay-service/games/{id}/publish/status` endpoint lets the owning user
 check publication metadata after an interrupted or timed-out request.
 
-The current `studio/src/main.cpp` does not expose publishing through CLI arguments;
-the in-process publishing API above must be connected to the editor's publishing UI
-or another C++ entry point.
+Studio exposes publishing through `--publish` and `--publish-status` CLI commands;
+the publisher sends the ATPF file to the authenticated AltoriaPlay service endpoint.
 
 ## 15 · Troubleshooting
 
@@ -1551,6 +1550,71 @@ or another C++ entry point.
 | you can only DM friends | DMs are friends-only by design | Exchange friend requests first |
 | the 'chat' feature is disabled on this server | features.chat = false | Enable in config.json and restart |
 | runtime admin grants are disabled | admin.allow_runtime_grants = false | Set to true and restart |
+
+## Studio asset pipeline and file formats
+
+The HTTP API is served under `/altoriaplay-service/`. AltoriaPlay Studio connects directly to this API; there is no separate website frontend required for the asset workflow. Set `ALTORIA_TOKEN` to a valid bearer token and pass the API origin (for example `https://api.example.com`) to Studio commands.
+
+### Development assets
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/altoriaplay-service/assets` | List public assets and the authenticated user's private assets |
+| POST | `/altoriaplay-service/assets` | Upload a development asset |
+| GET | `/altoriaplay-service/assets/{id}` | Read asset metadata |
+| PATCH | `/altoriaplay-service/assets/{id}` | Update owned asset metadata and visibility |
+| DELETE | `/altoriaplay-service/assets/{id}` | Delete an owned asset when no game depends on it |
+| GET | `/altoriaplay-service/assets/{id}/download` | Download an accessible development asset |
+| GET | `/altoriaplay-service/catalog/{id}/asset` | Download a published catalog item (or an unpublished item as its creator) |
+
+Development asset upload accepts JSON with `name`, `description`, `asset_type`, `format`, `visibility` (`private` or `public`), and `data_b64`. The decoded payload is size-limited by `altoriaplay.catalog.max_asset_bytes` (maximum 50 MiB). Each development asset receives a SHA-256 digest. Private assets are visible only to their owner except when deliberately attached as a dependency to a published game. Paid catalog item downloads require the purchaser to own the item in their inventory; free published catalog items can be downloaded publicly.
+
+### Game dependencies
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/altoriaplay-service/games/{id}/assets` | List a game's development-asset dependencies |
+| PUT | `/altoriaplay-service/games/{id}/assets` | Replace dependencies; body: `{"assets":[{"asset_id":42,"required":true}]}` |
+| GET | `/altoriaplay-service/games/{id}/assets/{asset_id}/download` | Download an asset attached to a published game (or by its owner before publication) |
+
+Only the game owner can change dependencies, and every attached development asset must belong to that owner. Deleting a referenced asset returns HTTP 409 until it is detached. Published-game dependency downloads are served through the game route, so a private development asset can be intentionally shipped with that game without making it generally public. Game visibility settings also apply to dependency listing and downloads.
+
+### Engine file formats
+
+| Extension | Format | API validation |
+|---|---|---|
+| `.ATPF` | Altoria Place File; game document plus optional binary tail | Versioned header and JSON document validation |
+| `.ATPM` | Altoria Place Model; versioned model document | Versioned header and JSON document validation |
+| `.ATXM` | Altoria XML; XML wrapper containing a base64-encoded document payload | XML root, format, version and payload validation |
+
+All three formats currently use format version 1. ATPF and ATPM use a 12-byte header (`magic`, little-endian version, little-endian JSON payload length). ATXM uses an XML `altoria` root with `format="atxm"` and `version="1"`. Studio provides import/export functions for all three formats and preserves ATPF binary-tail data. Format limits and structural validation are enforced by the API before catalog storage or game publication.
+
+### Studio asset commands
+
+```sh
+# List accessible development assets
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --assets-list https://api.example.com
+
+# Download a development asset
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --asset-download https://api.example.com 42 ./asset.atpm
+
+# Upload a development asset (asset type and format are explicit)
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --asset-upload https://api.example.com "My Model" model atpm ./asset.atpm private
+
+# Upload, browse and download catalog items
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --catalog-upload https://api.example.com "My Model" "Creator asset" 25 atpm ./asset.atpm
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --catalog-publish https://api.example.com 15
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --catalog-list https://api.example.com
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --catalog-download https://api.example.com 15 ./catalog-asset.bin
+
+# Attach development assets to a game before publishing
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --game-assets-set https://api.example.com 7 42,43,44
+
+# Download a dependency from a published game
+ALTORIA_TOKEN="YOUR_TOKEN" altoria-studio --game-asset-download https://api.example.com 7 42 ./asset.atpm
+```
+
+The API origin is the host root; Studio appends `/altoriaplay-service/...` itself. Do not pass `/altoriaplay-service` as part of the API origin.
 
 ## License
 

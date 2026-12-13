@@ -142,7 +142,7 @@ func withAPIBodyLimits(globalLimit, defaultLimit, assistantLimit, catalogLimit, 
 		switch {
 		case path == "/ai-assistant-service/chat":
 			limit = assistantLimit
-		case path == "/altoriaplay-service/catalog" && r.Method == http.MethodPost:
+		case (path == "/altoriaplay-service/catalog" || path == "/altoriaplay-service/assets") && r.Method == http.MethodPost:
 			limit = catalogLimit
 		case strings.HasPrefix(path, "/altoriaplay-service/games/") && strings.HasSuffix(path, "/publish") && r.Method == http.MethodPost:
 			limit = atpfLimit

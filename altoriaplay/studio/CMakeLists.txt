@@ -22,6 +22,7 @@ add_executable(altoria-studio
     src/publish/publisher.cpp
     src/physics/physics.cpp
     src/network/network.cpp
+    src/network/asset_client.cpp
 )
 target_include_directories(altoria-studio PRIVATE src)
 

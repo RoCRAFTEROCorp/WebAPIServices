@@ -302,6 +302,33 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 			errJSON(w, 400, "invalid .ATPF: "+err.Error())
 			return
 		}
+		// Validate every declared dependency before making the game public.
+		depRows, depErr := st.DB.Query(`SELECT a.asset_blob,a.sha256 FROM game_assets ga JOIN development_assets a ON a.id=ga.asset_id WHERE ga.game_id=?`, id)
+		if depErr != nil {
+			errJSON(w, 500, "could not verify game dependencies")
+			return
+		}
+		for depRows.Next() {
+			var depBlob []byte
+			var expected string
+			if scanErr := depRows.Scan(&depBlob, &expected); scanErr != nil {
+				depRows.Close()
+				errJSON(w, 500, "could not read game dependency")
+				return
+			}
+			sum := sha256.Sum256(depBlob)
+			if hex.EncodeToString(sum[:]) != expected {
+				depRows.Close()
+				errJSON(w, 409, "a game dependency failed its integrity check")
+				return
+			}
+		}
+		if depErr = depRows.Err(); depErr != nil {
+			depRows.Close()
+			errJSON(w, 500, "could not verify game dependencies")
+			return
+		}
+		depRows.Close()
 		publishedAt := time.Now().Unix()
 		digest := sha256.Sum256(raw)
 		checksum := hex.EncodeToString(digest[:])

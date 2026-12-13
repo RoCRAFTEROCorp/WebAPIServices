@@ -233,15 +233,15 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 		return nil, errors.New("asset is empty or exceeds 50 MiB limit")
 	}
 	switch kind {
-	case "model", "mesh":
+	case "model", "mesh", "atpm":
 		if _, err := DecodeATPM(raw); err != nil {
 			return nil, err
 		}
-	case "xml":
+	case "xml", "atxm":
 		if _, err := DecodeATXM(raw); err != nil {
 			return nil, err
 		}
-	case "game":
+	case "game", "atpf":
 		if err := ValidateATPF(raw); err != nil {
 			return nil, err
 		}
