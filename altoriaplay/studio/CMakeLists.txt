@@ -179,12 +179,6 @@ if(ALTORIA_QT6_FOUND AND ALTORIA_ENABLE_LUAU)
     set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
     set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
-    # Studio includes Luau's C API headers inside extern "C". Build Luau
-    # with matching C linkage or MSVC will report unresolved lua_* symbols
-    # even though Luau.VM.lib and Luau.Compiler.lib were successfully built.
-    # This also enables LUA_USE_LONGJMP for safe C API error propagation.
-    set(LUAU_EXTERN_C ON CACHE BOOL "" FORCE)
-    set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(luau
         GIT_REPOSITORY https://github.com/luau-lang/luau.git
         GIT_TAG 0.750
@@ -210,12 +204,6 @@ if(ALTORIA_QT6_FOUND)
         src/network/platform_client.cpp)
     target_include_directories(altoria-studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(altoria-studio PRIVATE altoria_studio_core Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets)
-    # Explicitly link Luau on the final GUI target as well as exporting it
-    # through the static core library. This keeps MSVC's final link line
-    # unambiguous for the embedded Luau VM/compiler symbols.
-    if(ALTORIA_ENABLE_LUAU)
-        target_link_libraries(altoria-studio PRIVATE Luau.Compiler Luau.VM)
-    endif()
     target_compile_definitions(altoria-studio PRIVATE ALTORIA_STUDIO_GUI=1)
 else()
     # Preserve the historical target name for builds without Qt, but be clear

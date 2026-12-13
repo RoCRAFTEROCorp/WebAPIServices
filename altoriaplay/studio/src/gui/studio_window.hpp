@@ -9,7 +9,10 @@
 #include <memory>
 #include <vector>
 #include <utility>
+#include <set>
+#include <map>
 
+class QJsonObject;
 class QDockWidget;
 class QPlainTextEdit;
 class QTableWidget;
@@ -43,6 +46,9 @@ private:
     void addPart();
     void addFolder();
     void addScript(bool localScript = false);
+    void insertBasicAvatar();
+    void fetchMyAvatar(bool runtimeSpawn = false);
+    void insertAvatarFromAppearance(const QJsonObject& appearance, bool runtimeSpawn);
     void deleteSelected();
     void rotateSelected();
     void scaleSelected();
@@ -99,6 +105,8 @@ private:
     ATDocument playSnapshot_;
     std::unique_ptr<PhysicsWorld> physicsWorld_;
     std::vector<std::pair<std::string, BodyID>> playBodies_;
+    std::set<int> pressedPlayKeys_;
+    std::map<std::string, float> playVerticalVelocity_;
     QTimer* playTimer_ = nullptr;
 
     SceneViewport* viewport_ = nullptr;

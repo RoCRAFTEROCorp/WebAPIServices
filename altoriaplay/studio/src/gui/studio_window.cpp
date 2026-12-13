@@ -75,6 +75,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -174,6 +175,7 @@ public:
 
     void setDocument(ATDocument* document) { document_ = document; update(); }
     void setSelectedId(QString id) { selectedId_ = std::move(id); update(); }
+    void setCameraTarget(const QVector3D& target) { cameraTarget_ = target; update(); }
     void setTool(Tool tool) {
         tool_ = tool;
         switch (tool_) {
@@ -187,6 +189,7 @@ public:
     std::function<void(const std::string&)> onSelectionChanged;
     std::function<void()> onBeginEdit;
     std::function<void()> onDocumentChanged;
+    std::function<void(int, bool)> onPlayKeyChanged;
 
 protected:
     void initializeGL() override {
@@ -406,11 +409,27 @@ void main() {
         else if (event->key() == Qt::Key_2) setTool(Tool::Move);
         else if (event->key() == Qt::Key_3) setTool(Tool::Rotate);
         else if (event->key() == Qt::Key_4) setTool(Tool::Scale);
-        else QOpenGLWidget::keyPressEvent(event);
+        else if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
+                 event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
+                 event->key() == Qt::Key_Space) {
+            if (onPlayKeyChanged) onPlayKeyChanged(event->key(), true);
+            event->accept();
+        } else QOpenGLWidget::keyPressEvent(event);
+    }
+
+    void keyReleaseEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
+            event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
+            event->key() == Qt::Key_Space) {
+            if (onPlayKeyChanged) onPlayKeyChanged(event->key(), false);
+            event->accept();
+        } else QOpenGLWidget::keyReleaseEvent(event);
     }
 
 private:
     static bool isRenderable(const Instance& instance) {
+        const auto hidden = instance.properties.find("render");
+        if (hidden != instance.properties.end() && hidden->second == "false") return false;
         return instance.class_name == "Part" || instance.class_name == "MeshPart" ||
                instance.class_name == "SpawnLocation" || instance.class_name == "Terrain";
     }
@@ -620,6 +639,11 @@ void StudioWindow::buildUi() {
     };
     viewport_->onBeginEdit = [this]() { pushUndoState(); };
     viewport_->onDocumentChanged = [this]() { dirty_ = true; refreshProperties(); updateWindowTitle(); };
+    viewport_->onPlayKeyChanged = [this](int key, bool pressed) {
+        if (!playing_) return;
+        if (pressed) pressedPlayKeys_.insert(key);
+        else pressedPlayKeys_.erase(key);
+    };
 
     explorerDock_ = new QDockWidget("Explorer", this);
     explorerDock_->setObjectName("ExplorerDock");
@@ -747,8 +771,13 @@ void StudioWindow::buildActions() {
     model->addAction("Create Base Terrain", this, [this]() { createTerrain(); });
     model->addAction("Set Material Color...", this, [this]() { chooseMaterial(); });
 
+    auto* avatar = menuBar()->addMenu("&Avatar");
+    avatar->addAction("Insert Basic R15 Avatar", this, [this]() { insertBasicAvatar(); });
+    avatar->addAction("Insert My Current AltoriaPlay Avatar...", this, [this]() { fetchMyAvatar(false); });
+
     auto* test = menuBar()->addMenu("&Test");
     test->addAction("Play", this, [this]() { startPlay(); }, QKeySequence("F6"));
+    test->addAction("Spawn My Avatar in Playtest...", this, [this]() { fetchMyAvatar(true); });
     test->addAction("Stop", this, [this]() { stopPlay(); }, QKeySequence("Shift+F6"));
     test->addAction("Run Selected Luau Script", this, [this]() { runSelectedScript(); }, QKeySequence("F5"));
 
@@ -1020,6 +1049,175 @@ void StudioWindow::addScript(bool localScript) {
     scriptDock_->raise();
 }
 
+
+void StudioWindow::insertBasicAvatar() {
+    QJsonObject appearance;
+    appearance.insert("user_id", 0);
+    appearance.insert("body_colors", QJsonObject{
+        {"head", "#F2C9A5"}, {"torso", "#F2C9A5"},
+        {"left_arm", "#F2C9A5"}, {"right_arm", "#F2C9A5"},
+        {"left_leg", "#334B78"}, {"right_leg", "#334B78"}
+    });
+    appearance.insert("items", QJsonArray{});
+    insertAvatarFromAppearance(appearance, false);
+}
+
+void StudioWindow::fetchMyAvatar(bool runtimeSpawn) {
+    if (!ensurePlatformClient()) return;
+    if (runtimeSpawn && !playing_) {
+        QMessageBox::information(this, "Playtest Avatar", "Start Play before spawning your account avatar into the runtime.");
+        return;
+    }
+    auto* reply = platform_->getMyAvatar();
+    connect(reply, &QNetworkReply::finished, this, [this, reply, runtimeSpawn]() {
+        const QByteArray body = reply->readAll();
+        const QString error = replyError(reply, body);
+        reply->deleteLater();
+        if (!error.isEmpty()) {
+            appendOutput("Avatar request failed: " + error);
+            QMessageBox::warning(this, "Avatar", "Could not fetch your current AltoriaPlay avatar:\n" + error);
+            return;
+        }
+        const QJsonValue data = apiResponseData(body);
+        if (!data.isObject()) {
+            QMessageBox::warning(this, "Avatar", "The avatar service returned an invalid response.");
+            return;
+        }
+        insertAvatarFromAppearance(data.toObject(), runtimeSpawn);
+    });
+    statusBar()->showMessage("Fetching your current AltoriaPlay avatar…", 4000);
+}
+
+void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, bool runtimeSpawn) {
+    if (runtimeSpawn && !playing_) return;
+    if (!runtimeSpawn) pushUndoState();
+
+    Instance* workspace = find_service(document_, "Workspace");
+    if (!workspace) {
+        QMessageBox::warning(this, "Avatar", "Workspace service is missing from this place.");
+        return;
+    }
+
+    if (runtimeSpawn) {
+        std::vector<std::string> oldAvatars;
+        for (const auto& candidate : document_.instances) {
+            const auto source = candidate.properties.find("avatar_source");
+            if (candidate.class_name == "Model" && source != candidate.properties.end())
+                oldAvatars.push_back(candidate.id);
+        }
+        for (const auto& oldId : oldAvatars) remove_instance_tree(document_, oldId);
+    }
+    const qint64 userId = static_cast<qint64>(appearance.value("user_id").toDouble(0));
+    const QString modelName = userId > 0 ? QString("PlayerAvatar_%1").arg(userId) : QString("BasicR15Avatar");
+    Instance model;
+    model.id = generate_instance_id();
+    model.class_name = "Model";
+    model.name = utf8(modelName);
+    model.properties["rig_type"] = "R15";
+    model.properties["avatar_source"] = userId > 0 ? "AltoriaPlayAccount" : "StudioDefault";
+    std::string error;
+    if (!add_instance(document_, model, workspace->id, error)) {
+        QMessageBox::warning(this, "Avatar", qstr(error));
+        return;
+    }
+    const std::string modelId = model.id;
+
+    QJsonObject colors = appearance.value("body_colors").toObject();
+    const auto colorFor = [&colors](const QString& key, const QString& fallback) {
+        const QString value = colors.value(key).toString(fallback).trimmed();
+        return QColor(value).isValid() ? value : fallback;
+    };
+    const QString headColor = colorFor("head", "#F2C9A5");
+    const QString torsoColor = colorFor("torso", "#F2C9A5");
+    const QString leftArmColor = colorFor("left_arm", torsoColor);
+    const QString rightArmColor = colorFor("right_arm", torsoColor);
+    const QString leftLegColor = colorFor("left_leg", "#334B78");
+    const QString rightLegColor = colorFor("right_leg", "#334B78");
+
+    Instance humanoid;
+    humanoid.class_name = "Humanoid";
+    humanoid.name = "Humanoid";
+    humanoid.properties["health"] = "100";
+    humanoid.properties["max_health"] = "100";
+    humanoid.properties["walk_speed"] = "16";
+    humanoid.properties["jump_power"] = "50";
+    humanoid.properties["rig_type"] = "R15";
+    humanoid.properties["display_name"] = appearance.value("display_name").toString().toStdString();
+    humanoid.properties["avatar_user_id"] = std::to_string(userId);
+    humanoid.properties["appearance_items_json"] =
+        QString::fromUtf8(QJsonDocument(appearance.value("items").toArray()).toJson(QJsonDocument::Compact)).toStdString();
+    if (!add_instance(document_, std::move(humanoid), modelId, error)) {
+        remove_instance_tree(document_, modelId);
+        QMessageBox::warning(this, "Avatar", qstr(error));
+        return;
+    }
+
+    struct BodyPart { const char* name; float x, y, z, sx, sy, sz; const char* color; };
+    const BodyPart parts[] = {
+        {"HumanoidRootPart", 0, 3.2f, 0, 1.0f, 2.0f, 0.6f, "#000000"},
+        {"Head", 0, 5.65f, 0, 1.0f, 1.0f, 1.0f, nullptr},
+        {"UpperTorso", 0, 4.35f, 0, 1.35f, 1.25f, 0.65f, nullptr},
+        {"LowerTorso", 0, 3.45f, 0, 1.15f, 0.65f, 0.6f, nullptr},
+        {"LeftUpperArm", -0.95f, 4.45f, 0, 0.48f, 0.8f, 0.5f, nullptr},
+        {"LeftLowerArm", -0.95f, 3.65f, 0, 0.42f, 0.8f, 0.45f, nullptr},
+        {"LeftHand", -0.95f, 3.15f, 0, 0.44f, 0.3f, 0.45f, nullptr},
+        {"RightUpperArm", 0.95f, 4.45f, 0, 0.48f, 0.8f, 0.5f, nullptr},
+        {"RightLowerArm", 0.95f, 3.65f, 0, 0.42f, 0.8f, 0.45f, nullptr},
+        {"RightHand", 0.95f, 3.15f, 0, 0.44f, 0.3f, 0.45f, nullptr},
+        {"LeftUpperLeg", -0.34f, 2.55f, 0, 0.55f, 0.95f, 0.58f, nullptr},
+        {"LeftLowerLeg", -0.34f, 1.6f, 0, 0.48f, 0.9f, 0.52f, nullptr},
+        {"LeftFoot", -0.34f, 0.95f, 0.16f, 0.5f, 0.35f, 0.85f, nullptr},
+        {"RightUpperLeg", 0.34f, 2.55f, 0, 0.55f, 0.95f, 0.58f, nullptr},
+        {"RightLowerLeg", 0.34f, 1.6f, 0, 0.48f, 0.9f, 0.52f, nullptr},
+        {"RightFoot", 0.34f, 0.95f, 0.16f, 0.5f, 0.35f, 0.85f, nullptr}
+    };
+    for (const BodyPart& part : parts) {
+        Instance limb;
+        limb.class_name = "Part";
+        limb.name = part.name;
+        limb.transform[12] = part.x;
+        limb.transform[13] = part.y;
+        limb.transform[14] = part.z;
+        limb.properties["size"] = std::to_string(part.sx) + "," + std::to_string(part.sy) + "," + std::to_string(part.sz);
+        limb.properties["anchored"] = "true";
+        limb.properties["can_collide"] = "false";
+        limb.properties["material"] = "Fabric";
+        limb.properties["body_part"] = part.name;
+        if (std::string(part.name) == "HumanoidRootPart") {
+            limb.properties["render"] = "false";
+        } else if (std::string(part.name) == "Head") {
+            limb.properties["color"] = utf8(headColor);
+        } else if (std::string(part.name).find("Arm") != std::string::npos ||
+                   std::string(part.name).find("Hand") != std::string::npos) {
+            const bool left = std::string(part.name).rfind("Left", 0) == 0;
+            limb.properties["color"] = utf8(left ? leftArmColor : rightArmColor);
+        } else if (std::string(part.name).find("Leg") != std::string::npos ||
+                   std::string(part.name).find("Foot") != std::string::npos) {
+            const bool left = std::string(part.name).rfind("Left", 0) == 0;
+            limb.properties["color"] = utf8(left ? leftLegColor : rightLegColor);
+        } else {
+            limb.properties["color"] = utf8(torsoColor);
+        }
+        if (!add_instance(document_, std::move(limb), modelId, error)) {
+            remove_instance_tree(document_, modelId);
+            QMessageBox::warning(this, "Avatar", qstr(error));
+            return;
+        }
+    }
+
+    selectedId_ = qstr(modelId);
+    if (!runtimeSpawn) dirty_ = true;
+    refreshExplorer();
+    refreshProperties();
+    refreshViewport();
+    updateWindowTitle();
+    const int itemCount = appearance.value("items").toArray().size();
+    appendOutput(QString("%1 %2 (R15) with Humanoid and %3 equipped appearance item(s).")
+        .arg(QString::fromLatin1(runtimeSpawn ? "Spawned runtime avatar" : "Inserted avatar"))
+        .arg(modelName).arg(itemCount));
+    statusBar()->showMessage(runtimeSpawn ? "Your avatar was spawned in the playtest." : "Avatar inserted into Workspace.", 5000);
+}
+
 void StudioWindow::deleteSelected() {
     auto* selected = selectedInstance();
     if (!selected) return;
@@ -1055,7 +1253,7 @@ void StudioWindow::scaleSelected() {
     QStringList size = parseVector(qstr(selected->properties["size"]));
     if (size.size() < 3) size = {"4", "1", "2"};
     for (QString& component : size) component = QString::number(std::clamp(component.toFloat() * 1.1f, 0.1f, 1000.0f), 'f', 2);
-    selected->properties["size"] = utf8(size[0] + "," + size[1] + "," + size[2]);
+    selected->properties["size"] = size[0] + "," + size[1] + "," + size[2];
     selected->properties_json.clear(); dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
 }
 
@@ -1163,6 +1361,9 @@ void StudioWindow::startPlay() {
     playBodies_.clear();
     for (const auto& instance : document_.instances) {
         if (instance.class_name != "Part" && instance.class_name != "MeshPart" && instance.class_name != "SpawnLocation") continue;
+        // The current R15 placeholder rig is a visual assembly; do not let its
+        // individual body-part proxies fall independently in the box physics world.
+        if (instance.properties.count("body_part")) continue;
         RigidBodyDesc body;
         const auto anchoredIt = instance.properties.find("anchored");
         const bool anchored = anchoredIt != instance.properties.end() && anchoredIt->second == "true";
@@ -1182,9 +1383,25 @@ void StudioWindow::startPlay() {
         if (id != kInvalidBody) playBodies_.emplace_back(instance.id, id);
     }
     playing_ = true;
+    pressedPlayKeys_.clear();
+    playVerticalVelocity_.clear();
     playTimer_->start();
-    statusBar()->showMessage(QString("Playing — physics backend: %1").arg(physicsWorld_->backend_name()));
-    appendOutput(QString("Play started (%1 physics bodies). Changes are discarded when Stop is pressed.").arg(playBodies_.size()));
+    if (viewport_) viewport_->setFocus();
+    // Always give the playtest a controllable R15 character. If this Studio
+    // session has an account token, replace its default colors with the
+    // authenticated user's latest server-side avatar appearance.
+    QJsonObject defaultAppearance;
+    defaultAppearance.insert("user_id", 0);
+    defaultAppearance.insert("body_colors", QJsonObject{
+        {"head", "#F2C9A5"}, {"torso", "#F2C9A5"},
+        {"left_arm", "#F2C9A5"}, {"right_arm", "#F2C9A5"},
+        {"left_leg", "#334B78"}, {"right_leg", "#334B78"}
+    });
+    defaultAppearance.insert("items", QJsonArray{});
+    insertAvatarFromAppearance(defaultAppearance, true);
+    if (!qstr(altoria::load_studio_token()).isEmpty()) fetchMyAvatar(true);
+    statusBar()->showMessage(QString("Playing — physics backend: %1 — WASD to move, Space to jump").arg(physicsWorld_->backend_name()));
+    appendOutput(QString("Play started (%1 physics bodies). WASD moves the R15 test character; Space jumps. Changes are discarded when Stop is pressed.").arg(playBodies_.size()));
 }
 
 void StudioWindow::stepPlay() {
@@ -1198,6 +1415,52 @@ void StudioWindow::stepPlay() {
         instance->transform[13] = transform.position.y;
         instance->transform[14] = transform.position.z;
     }
+
+    constexpr float dt = 1.0f / 60.0f;
+    constexpr float groundRootY = 3.2f;
+    constexpr float gravity = 28.0f;
+    for (const auto& humanoid : document_.instances) {
+        if (humanoid.class_name != "Humanoid" || humanoid.parent_id.empty()) continue;
+        Instance* rootPart = nullptr;
+        for (auto& candidate : document_.instances) {
+            if (candidate.parent_id == humanoid.parent_id && candidate.name == "HumanoidRootPart") {
+                rootPart = &candidate;
+                break;
+            }
+        }
+        if (!rootPart) continue;
+        float dx = 0.0f, dz = 0.0f;
+        if (pressedPlayKeys_.count(Qt::Key_A)) dx -= 1.0f;
+        if (pressedPlayKeys_.count(Qt::Key_D)) dx += 1.0f;
+        if (pressedPlayKeys_.count(Qt::Key_W)) dz -= 1.0f;
+        if (pressedPlayKeys_.count(Qt::Key_S)) dz += 1.0f;
+        const float length = std::sqrt(dx * dx + dz * dz);
+        if (length > 0.0f) { dx /= length; dz /= length; }
+        const auto speedIt = humanoid.properties.find("walk_speed");
+        const float speed = speedIt == humanoid.properties.end() ? 16.0f :
+            std::clamp(std::strtof(speedIt->second.c_str(), nullptr), 0.0f, 100.0f);
+        float dy = 0.0f;
+        float& verticalVelocity = playVerticalVelocity_[humanoid.parent_id];
+        if (pressedPlayKeys_.count(Qt::Key_Space) && rootPart->transform[13] <= groundRootY + 0.001f)
+            verticalVelocity = 11.5f;
+        verticalVelocity -= gravity * dt;
+        dy = verticalVelocity * dt;
+        if (rootPart->transform[13] + dy < groundRootY) {
+            dy = groundRootY - rootPart->transform[13];
+            verticalVelocity = 0.0f;
+        }
+        const float moveX = dx * speed * dt;
+        const float moveZ = dz * speed * dt;
+        for (auto& bodyPart : document_.instances) {
+            if (bodyPart.parent_id != humanoid.parent_id || bodyPart.class_name != "Part") continue;
+            bodyPart.transform[12] += moveX;
+            bodyPart.transform[13] += dy;
+            bodyPart.transform[14] += moveZ;
+        }
+        if (viewport_) viewport_->setCameraTarget(QVector3D(
+            rootPart->transform[12], rootPart->transform[13] + 1.0f, rootPart->transform[14]));
+        break;
+    }
     refreshViewport();
 }
 
@@ -1207,6 +1470,8 @@ void StudioWindow::stopPlay() {
     if (physicsWorld_) physicsWorld_->shutdown();
     physicsWorld_.reset();
     playBodies_.clear();
+    pressedPlayKeys_.clear();
+    playVerticalVelocity_.clear();
     document_ = std::move(playSnapshot_);
     playing_ = false;
     dirty_ = playWasDirty_;
@@ -1261,7 +1526,8 @@ void StudioWindow::refreshProperties() {
     const QSignalBlocker blocker(properties_);
     const auto* instance = selectedInstance();
     properties_->clearContents();
-    properties_->setRowCount(instance ? 6 : 0);
+    const bool isHumanoid = instance && instance->class_name == "Humanoid";
+    properties_->setRowCount(instance ? (isHumanoid ? 10 : 6) : 0);
     if (!instance) return;
 
     QStringList size = parseVector(qstr(instance->properties.count("size") ? instance->properties.at("size") : "4,1,2"));
@@ -1271,9 +1537,18 @@ void StudioWindow::refreshProperties() {
     const QString sizeText = size[0] + ", " + size[1] + ", " + size[2];
     const QString anchored = qstr(instance->properties.count("anchored") ? instance->properties.at("anchored") : "false");
     const QString material = qstr(instance->properties.count("material") ? instance->properties.at("material") : "Plastic");
-    const QString values[] = {qstr(instance->name), qstr(instance->class_name), position, sizeText, anchored, material};
-    const QString labels[] = {"Name", "ClassName", "Position", "Size", "Anchored", "Material"};
-    for (int row = 0; row < 6; ++row) {
+    QStringList labels = {"Name", "ClassName", "Position", "Size", "Anchored", "Material"};
+    QStringList values = {qstr(instance->name), qstr(instance->class_name), position, sizeText, anchored, material};
+    if (isHumanoid) {
+        const auto propertyValue = [instance](const char* key, const char* fallback) {
+            const auto it = instance->properties.find(key);
+            return it == instance->properties.end() ? QString::fromLatin1(fallback) : qstr(it->second);
+        };
+        labels << "Health" << "MaxHealth" << "WalkSpeed" << "JumpPower";
+        values << propertyValue("health", "100") << propertyValue("max_health", "100")
+               << propertyValue("walk_speed", "16") << propertyValue("jump_power", "50");
+    }
+    for (int row = 0; row < labels.size(); ++row) {
         auto* name = new QTableWidgetItem(labels[row]);
         name->setFlags(name->flags() & ~Qt::ItemIsEditable);
         auto* value = new QTableWidgetItem(values[row]);
@@ -1332,6 +1607,12 @@ void StudioWindow::propertyChanged(int row, int column) {
         static const QSet<QString> materials = {"Plastic", "Wood", "Metal", "Grass", "Concrete", "Glass", "Neon", "Fabric", "Custom"};
         if (!materials.contains(value.trimmed())) { refreshProperties(); return; }
         instance->properties["material"] = utf8(value.trimmed());
+    } else if (row >= 6 && row <= 9 && instance->class_name == "Humanoid") {
+        bool ok = false;
+        const double number = value.trimmed().toDouble(&ok);
+        if (!ok || !std::isfinite(number) || number < 0.0 || number > 100000.0) { refreshProperties(); return; }
+        static const char* keys[] = {"health", "max_health", "walk_speed", "jump_power"};
+        instance->properties[keys[row - 6]] = utf8(QString::number(number));
     }
     instance->properties_json.clear();
     dirty_ = true;

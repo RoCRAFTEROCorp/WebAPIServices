@@ -82,8 +82,7 @@ with Roblox Studio or a production game runtime.
 - Play/Stop integrates the physics world with the document and rolls runtime
   transforms back on Stop.
 - Not yet included: a production renderer with mesh/animation/skinning, PBR,
-  shadows, post-processing, Vulkan swapchain/presentation, sound, input/player
-  simulation, a packaged standalone player, deterministic replication or an
+  shadows, post-processing, Vulkan swapchain/presentation, sound, a production-grade character controller, a packaged standalone player, deterministic replication or an
   end-to-end live game-hosting runtime. Publishing stores ATPF place data on the
   platform; it does not provision a live server process by itself.
 
@@ -110,3 +109,26 @@ with Roblox Studio or a production game runtime.
 - Git and Internet access on first configure for pinned libcurl/Luau fetches.
 - Set `CMAKE_PREFIX_PATH` to the Qt kit and run `BUILD-WINDOWS.bat` from this
   directory. Do not mix the MSVC build with a MinGW Qt kit.
+
+
+## Avatar and playtest update
+
+- Studio can insert a basic R15-style placeholder character into `Workspace`.
+  The model contains a `Humanoid`, a hidden `HumanoidRootPart`, and 15 visible
+  body-part `Part` instances with editable body colors.
+- The Humanoid exposes editable `Health`, `MaxHealth`, `WalkSpeed` and
+  `JumpPower` properties in the Properties panel.
+- The platform client can request the authenticated account appearance from
+  `GET /altoriaplay-service/users/me/avatar`. The response's body colors and
+  equipped-item metadata are stored on the Studio character. The current
+  viewport applies the body colors; it does not yet load/render accessory meshes,
+  clothing textures, layered clothing or dynamic-head assets.
+- Play automatically creates a controllable placeholder avatar. When Studio
+  has a saved account token, it asynchronously fetches the latest account
+  appearance and replaces the placeholder. `WASD` moves the character and
+  `Space` jumps. Stop restores the original edit document.
+- This is a first playable character foundation, not a complete Humanoid
+  implementation. It does not yet include Motor6D joints, animation playback,
+  avatar mesh/skin rendering, accessory attachment, collision-aware character
+  controller, swimming/climbing/seated states, damage/death/respawn, server
+  replication, or Roblox-compatible Humanoid events and APIs.

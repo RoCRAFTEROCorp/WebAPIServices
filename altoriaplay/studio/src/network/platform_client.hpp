@@ -30,6 +30,7 @@ public:
     QNetworkReply* listGameAssets(qint64 gameId);
     QNetworkReply* setGameAssets(qint64 gameId, const QByteArray& jsonBody);
 
+    QNetworkReply* getMyAvatar();
     QNetworkReply* listCatalog();
     QNetworkReply* getCatalogItem(qint64 itemId);
     QNetworkReply* updateCatalogItem(qint64 itemId, const QString& name,

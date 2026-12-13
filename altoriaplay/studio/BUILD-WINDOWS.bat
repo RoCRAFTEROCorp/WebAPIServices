@@ -5,39 +5,12 @@ REM Build the Qt 6 desktop AltoriaPlay Studio with Visual Studio 2022 x64.
 REM This script intentionally uses the exact Visual Studio-bundled CMake path
 REM requested for this project, for both configure and build operations.
 for %%I in ("%~dp0.") do set "SOURCE_DIR=%%~fI"
-REM Use standalone CMake first. Qt 6.8+ requires CMake 3.25 or newer;
-REM the CMake bundled with some VS 2022 installations may still be 3.24.
-set "BUILD_DIR=%LOCALAPPDATA%\APStudioBuild"
-if not defined LOCALAPPDATA set "BUILD_DIR=%USERPROFILE%\APStudioBuild"
-set "CMAKE_EXE=C:\Program Files\CMake\bin\cmake.exe"
-if not exist "%CMAKE_EXE%" set "CMAKE_EXE="
-if not defined CMAKE_EXE (
-    for /f "delims=" %%I in ('where cmake 2^>nul') do if not defined CMAKE_EXE set "CMAKE_EXE=%%I"
-)
-if not defined CMAKE_EXE (
-    set "CMAKE_EXE=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-    if not exist "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" set "CMAKE_EXE=C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-)
+set "BUILD_DIR=%TEMP%\AltoriaPlayStudioBuild"
+set "CMAKE_EXE=C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 
 if not exist "%CMAKE_EXE%" (
-    echo ERROR: CMake was not found. Install CMake 3.25 or newer and add it to PATH.
-    exit /b 1
-)
-for /f "tokens=3" %%V in ('"%CMAKE_EXE%" --version 2^>nul ^| findstr /b /c:"cmake version"') do set "CMAKE_VERSION=%%V"
-if not defined CMAKE_VERSION (
-    echo ERROR: Could not read the CMake version from "%CMAKE_EXE%".
-    exit /b 1
-)
-for /f "tokens=1,2 delims=." %%A in ("%CMAKE_VERSION%") do (
-    set "CMAKE_MAJOR=%%A"
-    set "CMAKE_MINOR=%%B"
-)
-if %CMAKE_MAJOR% LSS 3 (
-    echo ERROR: CMake %CMAKE_VERSION% is too old. Qt requires CMake 3.25 or newer.
-    exit /b 1
-)
-if %CMAKE_MAJOR% EQU 3 if %CMAKE_MINOR% LSS 25 (
-    echo ERROR: CMake %CMAKE_VERSION% is too old. Qt requires CMake 3.25 or newer.
+    echo ERROR: CMake was not found at:
+    echo "%CMAKE_EXE%"
     exit /b 1
 )
 if not exist "%SOURCE_DIR%\CMakeLists.txt" (
@@ -59,7 +32,7 @@ if not defined CMAKE_PREFIX_PATH (
 
 echo.
 echo Configuring AltoriaPlay Studio GUI...
-echo CMake:  "%CMAKE_EXE%" (version %CMAKE_VERSION%)
+echo CMake:  "%CMAKE_EXE%"
 echo Source: "%SOURCE_DIR%"
 echo Build:  "%BUILD_DIR%"
 echo Qt:     "%CMAKE_PREFIX_PATH%"

@@ -88,6 +88,10 @@ QNetworkReply* PlatformClient::setGameAssets(qint64 gameId, const QByteArray& js
     return request("PUT", QString("/altoriaplay-service/games/%1/assets").arg(gameId), jsonBody);
 }
 
+QNetworkReply* PlatformClient::getMyAvatar() {
+    return request("GET", "/altoriaplay-service/users/me/avatar", {}, {});
+}
+
 QNetworkReply* PlatformClient::listCatalog() {
     return request("GET", "/altoriaplay-service/catalog", {}, {});
 }
