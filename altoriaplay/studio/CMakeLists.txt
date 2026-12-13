@@ -93,7 +93,14 @@ add_library(altoria_studio_core STATIC
     src/physics/physics.cpp
     src/network/network.cpp
     src/network/asset_client.cpp
-    src/network/auth.cpp)
+    src/network/auth.cpp
+    src/engine/editor_features.cpp
+    src/engine/mesh.cpp
+    src/engine/character.cpp
+    src/platform/project_branches.cpp
+    src/platform/asset_versions.cpp
+    src/platform/project_recovery.cpp
+    src/server/dedicated_server.cpp)
 target_include_directories(altoria_studio_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_CURL_TARGET} Threads::Threads)
 
@@ -159,6 +166,13 @@ if(ALTORIA_BUILD_GUI)
     find_package(Qt6 6.4 QUIET COMPONENTS Widgets Network OpenGL OpenGLWidgets)
     if(Qt6_FOUND)
         set(ALTORIA_QT6_FOUND TRUE)
+        # Audio preview is optional so a minimal Qt kit can still build Studio.
+        find_package(Qt6 COMPONENTS Multimedia QUIET)
+        if(TARGET Qt6::Multimedia)
+            message(STATUS "Altoria: Qt Multimedia found; WAV audio preview enabled")
+        else()
+            message(STATUS "Altoria: Qt Multimedia not found; audio preview is disabled")
+        endif()
         message(STATUS "Altoria: Qt ${Qt6_VERSION} found; building desktop Studio")
     elseif(ALTORIA_REQUIRE_QT6)
         message(FATAL_ERROR
@@ -179,11 +193,20 @@ if(ALTORIA_QT6_FOUND AND ALTORIA_ENABLE_LUAU)
     set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
     set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
+    # Studio calls Luau through its C API (the headers are included in an
+    # extern "C" block). Build the static VM/compiler with matching C linkage;
+    # without this, MSVC reports unresolved lua_* and luau_* symbols at link.
+    set(LUAU_EXTERN_C ON CACHE BOOL "" FORCE)
+    set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(luau
         GIT_REPOSITORY https://github.com/luau-lang/luau.git
         GIT_TAG 0.750
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(luau)
+    if(NOT TARGET Luau.Compiler OR NOT TARGET Luau.VM)
+        message(FATAL_ERROR "Altoria: Luau was fetched but Luau.Compiler/Luau.VM targets are missing.")
+    endif()
+    message(STATUS "Altoria: Luau static libraries configured with extern C API linkage")
     target_sources(altoria_studio_core PRIVATE src/scripting/luau_runtime.cpp)
     target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_LUAU=1)
     target_link_libraries(altoria_studio_core PUBLIC Luau.Compiler Luau.VM)
@@ -196,6 +219,11 @@ endif()
 add_executable(altoria-studio-cli src/main.cpp)
 target_link_libraries(altoria-studio-cli PRIVATE altoria_studio_core)
 
+# Headless self-hosted game server; it loads ATPF places and simulates their
+# physics independently of the Qt editor. Platform provisioning is separate.
+add_executable(altoria-game-server src/server/main.cpp)
+target_link_libraries(altoria-game-server PRIVATE altoria_studio_core)
+
 if(ALTORIA_QT6_FOUND)
     qt_add_executable(altoria-studio
         src/gui/main.cpp
@@ -204,6 +232,10 @@ if(ALTORIA_QT6_FOUND)
         src/network/platform_client.cpp)
     target_include_directories(altoria-studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(altoria-studio PRIVATE altoria_studio_core Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets)
+    if(TARGET Qt6::Multimedia)
+        target_link_libraries(altoria-studio PRIVATE Qt6::Multimedia)
+        target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_QT_MULTIMEDIA=1)
+    endif()
     target_compile_definitions(altoria-studio PRIVATE ALTORIA_STUDIO_GUI=1)
 else()
     # Preserve the historical target name for builds without Qt, but be clear
@@ -224,8 +256,13 @@ endfunction()
 altoria_copy_settings_after_build(altoria-studio)
 altoria_copy_settings_after_build(altoria-studio-cli)
 
-install(TARGETS altoria-studio RUNTIME DESTINATION .)
+install(TARGETS altoria-studio altoria-studio-cli altoria-game-server RUNTIME DESTINATION .)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml" DESTINATION .)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/STUDIO_ROADMAP.md"
+    "${CMAKE_CURRENT_SOURCE_DIR}/STUDIO_NEXT_IMPLEMENTATION_PLAN.md"
+    "${CMAKE_CURRENT_SOURCE_DIR}/AUTHENTICATION_DIAGNOSTICS.md"
+    DESTINATION docs)
 
 if(ALTORIA_BUILD_TESTS)
     include(CTest)
@@ -236,5 +273,8 @@ if(ALTORIA_BUILD_TESTS)
         add_executable(altoria-studio-engine-tests tests/engine_smoke.cpp)
         target_link_libraries(altoria-studio-engine-tests PRIVATE altoria_studio_core)
         add_test(NAME altoria-studio-engine-smoke COMMAND altoria-studio-engine-tests)
+        add_executable(altoria-studio-roadmap-tests tests/roadmap_features.cpp)
+        target_link_libraries(altoria-studio-roadmap-tests PRIVATE altoria_studio_core)
+        add_test(NAME altoria-studio-roadmap-features COMMAND altoria-studio-roadmap-tests)
     endif()
 endif()

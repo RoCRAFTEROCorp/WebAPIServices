@@ -88,6 +88,10 @@ QNetworkReply* PlatformClient::setGameAssets(qint64 gameId, const QByteArray& js
     return request("PUT", QString("/altoriaplay-service/games/%1/assets").arg(gameId), jsonBody);
 }
 
+QNetworkReply* PlatformClient::getMyAvatar() {
+    return request("GET", "/altoriaplay-service/users/me/avatar", {}, {});
+}
+
 QNetworkReply* PlatformClient::listCatalog() {
     return request("GET", "/altoriaplay-service/catalog", {}, {});
 }
@@ -161,6 +165,49 @@ QNetworkReply* PlatformClient::updateDevelopmentAsset(qint64 assetId, const QStr
 
 QNetworkReply* PlatformClient::deleteDevelopmentAsset(qint64 assetId) {
     return request("DELETE", QString("/altoriaplay-service/assets/%1").arg(assetId), {}, {});
+}
+
+QNetworkReply* PlatformClient::listDevelopmentAssetVersions(qint64 assetId) {
+    return request("GET", QString("/altoriaplay-service/assets/%1/versions").arg(assetId), {}, {});
+}
+
+QNetworkReply* PlatformClient::createDevelopmentAssetVersion(qint64 assetId, const QString& comment) {
+    const QJsonObject body{{"comment", comment}};
+    return request("POST", QString("/altoriaplay-service/assets/%1/versions").arg(assetId),
+                   QJsonDocument(body).toJson(QJsonDocument::Compact));
+}
+
+QNetworkReply* PlatformClient::downloadDevelopmentAssetVersion(qint64 assetId, qint64 versionId) {
+    return request("GET", QString("/altoriaplay-service/assets/%1/versions/%2/download").arg(assetId).arg(versionId), {}, {});
+}
+
+QNetworkReply* PlatformClient::createAssetUploadSession(const QString& name, const QString& description,
+                                                         const QString& assetType, const QString& format,
+                                                         const QString& visibility, qint64 totalBytes,
+                                                         qint64 chunkSize, const QString& sha256, qint64 targetAssetId) {
+    const QJsonObject body{{"asset_id", static_cast<double>(targetAssetId)},
+                           {"name", name}, {"description", description}, {"asset_type", assetType},
+                           {"format", format}, {"visibility", visibility},
+                           {"total_bytes", static_cast<double>(totalBytes)},
+                           {"chunk_size", static_cast<double>(chunkSize)}, {"sha256", sha256}};
+    return request("POST", "/altoriaplay-service/assets/uploads", QJsonDocument(body).toJson(QJsonDocument::Compact));
+}
+
+QNetworkReply* PlatformClient::uploadAssetChunk(const QString& uploadId, qint64 index, const QByteArray& bytes) {
+    return request("PUT", QString("/altoriaplay-service/assets/uploads/%1/chunks/%2").arg(uploadId).arg(index),
+                   bytes, "application/octet-stream");
+}
+
+QNetworkReply* PlatformClient::getAssetUploadStatus(const QString& uploadId) {
+    return request("GET", QString("/altoriaplay-service/assets/uploads/%1").arg(uploadId), {}, {});
+}
+
+QNetworkReply* PlatformClient::completeAssetUpload(const QString& uploadId) {
+    return request("POST", QString("/altoriaplay-service/assets/uploads/%1/complete").arg(uploadId), "{}");
+}
+
+QNetworkReply* PlatformClient::cancelAssetUpload(const QString& uploadId) {
+    return request("DELETE", QString("/altoriaplay-service/assets/uploads/%1").arg(uploadId), {}, {});
 }
 
 } // namespace altoria::qt

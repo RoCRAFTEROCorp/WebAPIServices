@@ -28,6 +28,18 @@ ATDocument make_default_document(const std::string& name) {
     document.instances.push_back(make_service("SoundService", "SoundService"));
     document.instances.push_back(make_service("ServerStorage", "ServerStorage"));
     document.instances.push_back(make_service("StarterPlayer", "StarterPlayer"));
+    Instance runService = make_service("RunService", "RunService");
+    const std::string runServiceId = runService.id;
+    document.instances.push_back(std::move(runService));
+    for (const char* signalName : {"Heartbeat", "Stepped", "RenderStepped"}) {
+        Instance signal;
+        signal.id = generate_instance_id();
+        signal.parent_id = runServiceId;
+        signal.class_name = "BindableEvent";
+        signal.name = signalName;
+        signal.properties["engine_signal"] = "true";
+        document.instances.push_back(std::move(signal));
+    }
     return document;
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,7 +135,13 @@ func CreateDevelopmentAsset(st *store.Store, am *auth.Manager, maxBytes int64) h
 		sum := sha256.Sum256(raw)
 		digest := hex.EncodeToString(sum[:])
 		now := time.Now().Unix()
-		res, err := st.DB.Exec(`INSERT INTO development_assets(owner_id,name,description,asset_type,format,asset_blob,sha256,visibility,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, uid, b.Name, b.Description, b.AssetType, format, raw, digest, b.Visibility, now, now)
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "asset storage is temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		res, err := tx.Exec(`INSERT INTO development_assets(owner_id,name,description,asset_type,format,asset_blob,sha256,visibility,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, uid, b.Name, b.Description, b.AssetType, format, raw, digest, b.Visibility, now, now)
 		if err != nil {
 			errJSON(w, 500, "could not store development asset")
 			return
@@ -144,7 +151,15 @@ func CreateDevelopmentAsset(st *store.Store, am *auth.Manager, maxBytes int64) h
 			errJSON(w, 500, "asset stored but identifier could not be read")
 			return
 		}
-		ok(w, map[string]any{"id": id, "sha256": digest, "bytes": len(raw), "format": format})
+		if _, err = tx.Exec(`INSERT INTO development_asset_versions(asset_id,owner_id,version_number,asset_blob,sha256,comment,created_at) VALUES(?,?,?,?,?,?,?)`, id, uid, 1, raw, digest, "Initial upload", now); err != nil {
+			errJSON(w, 500, "asset stored but its initial immutable version could not be recorded")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "could not commit development asset")
+			return
+		}
+		ok(w, map[string]any{"id": id, "sha256": digest, "bytes": len(raw), "format": format, "version": 1})
 	}
 }
 
@@ -330,6 +345,187 @@ func DeleteDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFunc 
 			return
 		}
 		ok(w, map[string]any{"deleted": true})
+	}
+}
+
+type developmentAssetVersion struct {
+	ID            int64  `json:"id"`
+	AssetID       int64  `json:"asset_id"`
+	VersionNumber int64  `json:"version_number"`
+	SHA256        string `json:"sha256"`
+	Bytes         int    `json:"bytes"`
+	Comment       string `json:"comment"`
+	CreatedAt     int64  `json:"created_at"`
+}
+
+func assetReadableBy(st *store.Store, am *auth.Manager, r *http.Request, assetID int64) (int64, bool, error) {
+	var owner int64
+	var visibility string
+	if err := st.DB.QueryRow(`SELECT owner_id,visibility FROM development_assets WHERE id=?`, assetID).Scan(&owner, &visibility); err != nil {
+		return 0, false, err
+	}
+	uid, authenticated := authUserID(st, am, r)
+	if visibility != "public" && (!authenticated || uid != owner) {
+		return owner, false, sql.ErrNoRows
+	}
+	return owner, true, nil
+}
+
+func ListDevelopmentAssetVersions(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		assetID, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid asset id")
+			return
+		}
+		if _, readable, err := assetReadableBy(st, am, r, assetID); err != nil || !readable {
+			if err == sql.ErrNoRows {
+				http.NotFound(w, r)
+			} else {
+				errJSON(w, 404, "asset not found")
+			}
+			return
+		}
+		rows, err := st.DB.Query(`SELECT id,asset_id,version_number,sha256,LENGTH(asset_blob),comment,created_at FROM development_asset_versions WHERE asset_id=? ORDER BY version_number DESC`, assetID)
+		if err != nil {
+			errJSON(w, 500, "asset version listing failed")
+			return
+		}
+		defer rows.Close()
+		versions := make([]developmentAssetVersion, 0)
+		for rows.Next() {
+			var version developmentAssetVersion
+			if err := rows.Scan(&version.ID, &version.AssetID, &version.VersionNumber, &version.SHA256, &version.Bytes, &version.Comment, &version.CreatedAt); err != nil {
+				errJSON(w, 500, "asset version data could not be read")
+				return
+			}
+			versions = append(versions, version)
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "asset version listing failed")
+			return
+		}
+		ok(w, versions)
+	}
+}
+
+func CreateDevelopmentAssetVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := authUserID(st, am, r)
+		if !authenticated {
+			errJSON(w, 401, "authentication required")
+			return
+		}
+		assetID, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid asset id")
+			return
+		}
+		var body struct {
+			Comment string `json:"comment"`
+		}
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "invalid version JSON")
+			return
+		}
+		body.Comment = strings.TrimSpace(body.Comment)
+		if len(body.Comment) > 1000 {
+			errJSON(w, 400, "version comment exceeds 1000 characters")
+			return
+		}
+
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "version storage is temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		// Updating the parent row serializes version-number allocation on all
+		// supported SQL backends without relying on dialect-specific locks.
+		res, err := tx.Exec(`UPDATE development_assets SET updated_at=updated_at WHERE id=? AND owner_id=?`, assetID, uid)
+		if err != nil {
+			errJSON(w, 500, "could not lock asset for version creation")
+			return
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		var blob []byte
+		var digest string
+		if err := tx.QueryRow(`SELECT asset_blob,sha256 FROM development_assets WHERE id=? AND owner_id=?`, assetID, uid).Scan(&blob, &digest); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		sum := sha256.Sum256(blob)
+		actualDigest := hex.EncodeToString(sum[:])
+		if actualDigest != digest {
+			errJSON(w, 500, "stored asset checksum mismatch")
+			return
+		}
+		var versionNumber int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(version_number),0)+1 FROM development_asset_versions WHERE asset_id=?`, assetID).Scan(&versionNumber); err != nil {
+			errJSON(w, 500, "could not allocate asset version number")
+			return
+		}
+		now := time.Now().Unix()
+		result, err := tx.Exec(`INSERT INTO development_asset_versions(asset_id,owner_id,version_number,asset_blob,sha256,comment,created_at) VALUES(?,?,?,?,?,?,?)`, assetID, uid, versionNumber, blob, digest, body.Comment, now)
+		if err != nil {
+			errJSON(w, 500, "could not create immutable asset version")
+			return
+		}
+		versionID, err := result.LastInsertId()
+		if err != nil {
+			errJSON(w, 500, "version created but identifier could not be read")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "could not commit asset version")
+			return
+		}
+		ok(w, map[string]any{"id": versionID, "asset_id": assetID, "version_number": versionNumber, "sha256": digest, "bytes": len(blob), "created_at": now})
+	}
+}
+
+func DownloadDevelopmentAssetVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		assetID, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid asset id")
+			return
+		}
+		versionID, err := pathInt(r, "version_id")
+		if err != nil {
+			errJSON(w, 400, "invalid version id")
+			return
+		}
+		if _, readable, err := assetReadableBy(st, am, r, assetID); err != nil || !readable {
+			http.NotFound(w, r)
+			return
+		}
+		var blob []byte
+		var digest string
+		var format string
+		err = st.DB.QueryRow(`SELECT v.asset_blob,v.sha256,a.format FROM development_asset_versions v JOIN development_assets a ON a.id=v.asset_id WHERE v.id=? AND v.asset_id=?`, versionID, assetID).Scan(&blob, &digest, &format)
+		if err == sql.ErrNoRows {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			errJSON(w, 500, "asset version download failed")
+			return
+		}
+		sum := sha256.Sum256(blob)
+		if hex.EncodeToString(sum[:]) != digest {
+			errJSON(w, 500, "stored asset version checksum mismatch")
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="asset-v`+strconv.FormatInt(versionID, 10)+`.`+format+`"`)
+		w.Header().Set("ETag", `"`+digest+`"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(blob)
 	}
 }
 

@@ -12,7 +12,72 @@
 namespace altoria { namespace {
 struct B{std::string s;}; size_t wr(char*p,size_t a,size_t b,void*u){auto*x=(B*)u;size_t n=a*b;if(n>1048576-x->s.size())return 0;x->s.append(p,n);return n;}
 std::string trim(std::string s){while(!s.empty()&&s.back()=='/')s.pop_back();return s;}
-std::string esc(const std::string&s){std::string o;for(char c:s){if(c=='"'||c=='\\')o+='\\';if((unsigned char)c>=32)o+=c;}return o;}
+// Encode arbitrary UTF-8 input as a valid JSON string. Credentials may contain
+// quotes, backslashes, tabs, or other control characters; dropping those bytes
+// changes the password and can make a correct login appear to be rejected.
+std::string json_quote(const std::string& value) {
+ static constexpr char hex[] = "0123456789abcdef";
+ std::string out;
+ out.reserve(value.size() + 2);
+ out.push_back('"');
+ for (unsigned char ch : value) {
+  switch (ch) {
+   case '"': out += "\\\""; break;
+   case '\\': out += "\\\\"; break;
+   case '\b': out += "\\b"; break;
+   case '\f': out += "\\f"; break;
+   case '\n': out += "\\n"; break;
+   case '\r': out += "\\r"; break;
+   case '\t': out += "\\t"; break;
+   default:
+    if (ch < 0x20) {
+     out += "\\u00";
+     out.push_back(hex[(ch >> 4) & 0x0f]);
+     out.push_back(hex[ch & 0x0f]);
+    } else {
+     out.push_back(static_cast<char>(ch));
+    }
+  }
+ }
+ out.push_back('"');
+ return out;
+}
+std::string extract_json_string(const std::string& json, const std::string& key) {
+ const std::string marker = "\"" + key + "\"";
+ size_t pos = json.find(marker);
+ if (pos == std::string::npos) return {};
+ pos = json.find(':', pos + marker.size());
+ if (pos == std::string::npos) return {};
+ ++pos;
+ while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+ if (pos >= json.size() || json[pos++] != '\"') return {};
+ std::string value;
+ bool escaped = false;
+ for (; pos < json.size(); ++pos) {
+  const char ch = json[pos];
+  if (escaped) {
+   switch (ch) {
+    case '\"': value.push_back('\"'); break;
+    case '\\': value.push_back('\\'); break;
+    case '/': value.push_back('/'); break;
+    case 'b': value.push_back('\b'); break;
+    case 'f': value.push_back('\f'); break;
+    case 'n': value.push_back('\n'); break;
+    case 'r': value.push_back('\r'); break;
+    case 't': value.push_back('\t'); break;
+    default: return {}; // Session tokens should not need Unicode escapes.
+   }
+   escaped = false;
+  } else if (ch == '\\') {
+   escaped = true;
+  } else if (ch == '\"') {
+   return value;
+  } else {
+   value.push_back(ch);
+  }
+ }
+ return {};
+}
 #ifndef _WIN32
 std::string shell_quote(const std::string& value){
  std::string quoted="'";
@@ -22,7 +87,7 @@ std::string shell_quote(const std::string& value){
 }
 #endif
 AuthResult call(const std::string&base,const std::string&path,const std::string&body,const std::string&token,const char* method){
- AuthResult r;std::string e;if(!secure_api_base(base,e)){r.body=e;return r;}static bool init=curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK;if(!init){r.body="libcurl initialization failed";return r;}CURL*c=curl_easy_init();if(!c){r.body="request initialization failed";return r;}B b;curl_slist*h=nullptr;h=curl_slist_append(h,"Accept: application/json");if(method && std::string(method)!="GET")h=curl_slist_append(h,"Content-Type: application/json");if(!token.empty()){auto a="Authorization: Bearer "+token;h=curl_slist_append(h,a.c_str());}auto url=trim(base)+path;curl_easy_setopt(c,CURLOPT_URL,url.c_str());curl_easy_setopt(c,CURLOPT_HTTPHEADER,h);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wr);curl_easy_setopt(c,CURLOPT_WRITEDATA,&b);curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,10L);curl_easy_setopt(c,CURLOPT_TIMEOUT,30L);curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,0L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,2L);curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);if(method && std::string(method)!="GET"){curl_easy_setopt(c,CURLOPT_CUSTOMREQUEST,method);curl_easy_setopt(c,CURLOPT_POSTFIELDS,body.c_str());curl_easy_setopt(c,CURLOPT_POSTFIELDSIZE,(long)body.size());}else curl_easy_setopt(c,CURLOPT_HTTPGET,1L);auto rc=curl_easy_perform(c);long st=0;if(rc==CURLE_OK)curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&st);r.http_status=(int)st;r.ok=rc==CURLE_OK&&st>=200&&st<300;r.body=rc==CURLE_OK?b.s:curl_easy_strerror(rc);auto q=b.s.find("\"token\"");if(q!=std::string::npos&&(q=b.s.find(':',q))!=std::string::npos&&(q=b.s.find('"',q))!=std::string::npos){auto z=b.s.find('"',q+1);if(z!=std::string::npos)r.token=b.s.substr(q+1,z-q-1);}curl_slist_free_all(h);curl_easy_cleanup(c);return r;
+ AuthResult r;std::string e;if(!secure_api_base(base,e)){r.body=e;return r;}static bool init=curl_global_init(CURL_GLOBAL_DEFAULT)==CURLE_OK;if(!init){r.body="libcurl initialization failed";return r;}CURL*c=curl_easy_init();if(!c){r.body="request initialization failed";return r;}B b;curl_slist*h=nullptr;h=curl_slist_append(h,"Accept: application/json");if(method && std::string(method)!="GET")h=curl_slist_append(h,"Content-Type: application/json");if(!token.empty()){auto a="Authorization: Bearer "+token;h=curl_slist_append(h,a.c_str());}auto url=trim(base)+path;curl_easy_setopt(c,CURLOPT_URL,url.c_str());curl_easy_setopt(c,CURLOPT_HTTPHEADER,h);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,wr);curl_easy_setopt(c,CURLOPT_WRITEDATA,&b);curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,10L);curl_easy_setopt(c,CURLOPT_TIMEOUT,30L);curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,0L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,2L);curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);if(method && std::string(method)!="GET"){curl_easy_setopt(c,CURLOPT_CUSTOMREQUEST,method);curl_easy_setopt(c,CURLOPT_POSTFIELDS,body.c_str());curl_easy_setopt(c,CURLOPT_POSTFIELDSIZE,(long)body.size());}else curl_easy_setopt(c,CURLOPT_HTTPGET,1L);auto rc=curl_easy_perform(c);long st=0;if(rc==CURLE_OK)curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&st);r.http_status=(int)st;r.ok=rc==CURLE_OK&&st>=200&&st<300;r.body=rc==CURLE_OK?b.s:curl_easy_strerror(rc);r.token=extract_json_string(b.s,"token");curl_slist_free_all(h);curl_easy_cleanup(c);return r;
 }}
 namespace {
 bool valid_url_authority(const std::string& url, size_t scheme_length,
@@ -71,8 +136,22 @@ bool secure_api_base(const std::string& b,std::string& e){
  e="A valid HTTPS URL is required; HTTP is allowed only for localhost development servers";
  return false;
 }
-AuthResult studio_login(const std::string&b,const std::string&u,const std::string&p){return call(b,"/altoriaplay-service/auth/login","{\"username\":\""+esc(u)+"\",\"password\":\""+esc(p)+"\"}","","POST");}
-AuthResult studio_register(const std::string&b,const std::string&u,const std::string&m,const std::string&p){return call(b,"/altoriaplay-service/auth/register","{\"username\":\""+esc(u)+"\",\"email\":\""+esc(m)+"\",\"password\":\""+esc(p)+"\"}","","POST");}
+AuthResult studio_login(const std::string&b,const std::string&u,const std::string&p){
+ // Send the identifier in both fields for compatibility with platform builds
+ // that still read email-only login payloads. The current backend prioritizes
+ // username and also matches either username or email in that field.
+ const std::string identity = json_quote(u);
+ const std::string body = "{\"username\":" + identity +
+                          ",\"email\":" + identity +
+                          ",\"password\":" + json_quote(p) + "}";
+ return call(b,"/altoriaplay-service/auth/login",body,"","POST");
+}
+AuthResult studio_register(const std::string&b,const std::string&u,const std::string&m,const std::string&p){
+ const std::string body = "{\"username\":" + json_quote(u) +
+                          ",\"email\":" + json_quote(m) +
+                          ",\"password\":" + json_quote(p) + "}";
+ return call(b,"/altoriaplay-service/auth/register",body,"","POST");
+}
 AuthResult studio_me(const std::string&b,const std::string&t){return call(b,"/altoriaplay-service/auth/me","",t,"GET");}
 AuthResult studio_logout(const std::string&b,const std::string&t){return call(b,"/altoriaplay-service/auth/logout","{}",t,"POST");}
 AuthResult studio_set_presence(const std::string&b,const std::string&t,int status){return call(b,"/altoriaplay-service/presence","{\"status\":"+std::to_string(status)+"}",t,"PUT");}

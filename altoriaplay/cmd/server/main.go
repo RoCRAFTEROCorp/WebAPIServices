@@ -165,11 +165,19 @@ func run() error {
 
 	// Development assets for Studio and game dependency management.
 	mux.Handle("GET /altoriaplay-service/assets", gate(f.Catalog, "catalog", handlers.ListDevelopmentAssets(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/assets/uploads", gate(f.Catalog, "catalog", handlers.CreateAssetUploadSession(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes)))
+	mux.Handle("GET /altoriaplay-service/assets/uploads/{upload_id}", gate(f.Catalog, "catalog", handlers.GetAssetUploadStatus(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/assets/uploads/{upload_id}/chunks/{index}", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.PutAssetUploadChunk(st, authMgr))))
+	mux.Handle("POST /altoriaplay-service/assets/uploads/{upload_id}/complete", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CompleteAssetUpload(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes))))
+	mux.Handle("DELETE /altoriaplay-service/assets/uploads/{upload_id}", gate(f.Catalog, "catalog", handlers.CancelAssetUpload(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/assets", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CreateDevelopmentAsset(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes))))
 	mux.Handle("GET /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.GetDevelopmentAsset(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.UpdateDevelopmentAsset(st, authMgr)))
 	mux.Handle("DELETE /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.DeleteDevelopmentAsset(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/assets/{id}/download", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadDevelopmentAsset(st, authMgr))))
+	mux.Handle("GET /altoriaplay-service/assets/{id}/versions", gate(f.Catalog, "catalog", handlers.ListDevelopmentAssetVersions(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/assets/{id}/versions", gate(f.Catalog, "catalog", handlers.CreateDevelopmentAssetVersion(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/assets/{id}/versions/{version_id}/download", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadDevelopmentAssetVersion(st, authMgr))))
 
 	// Forums.
 	mux.Handle("GET /altoriaplay-service/forums", gate(f.Forums, "forums", handlers.ListForums(st)))

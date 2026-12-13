@@ -120,7 +120,7 @@ func isInsert(q string) bool {
 	if !strings.HasPrefix(u, "INSERT INTO ") {
 		return false
 	}
-	for _, table := range []string{"USERS", "CATALOG_ITEMS", "USER_INVENTORY", "GAMES", "FRIEND_REQUESTS", "CHATS", "MESSAGES", "TRANSACTIONS", "FORUMS", "FORUM_POSTS", "FORUM_REPLIES", "GROUPS", "DEVELOPMENT_ASSETS"} {
+	for _, table := range []string{"USERS", "CATALOG_ITEMS", "USER_INVENTORY", "GAMES", "FRIEND_REQUESTS", "CHATS", "MESSAGES", "TRANSACTIONS", "FORUMS", "FORUM_POSTS", "FORUM_REPLIES", "GROUPS", "DEVELOPMENT_ASSETS", "DEVELOPMENT_ASSET_VERSIONS"} {
 		if strings.HasPrefix(u, "INSERT INTO "+table+"(") || strings.HasPrefix(u, "INSERT INTO "+table+" (") ||
 			strings.HasPrefix(u, "INSERT INTO \""+table+"\"(") || strings.HasPrefix(u, "INSERT INTO \""+table+"\" (") {
 			return true

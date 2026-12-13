@@ -6,11 +6,15 @@
 #include "network/auth.hpp"
 #include "network/platform_client.hpp"
 #include "scripting/luau_runtime.hpp"
+#include "engine/mesh.hpp"
+#include "server/dedicated_server.hpp"
+#include "platform/asset_versions.hpp"
 
 #include <QAction>
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QColor>
+#include <QCryptographicHash>
 #include <QKeyEvent>
 #include <QTimer>
 #include <QDateTime>
@@ -72,9 +76,17 @@
 #include <QNetworkAccessManager>
 #include <QCoreApplication>
 #include <QUrl>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QImage>
+#include <QSaveFile>
+#ifdef ALTORIA_HAS_QT_MULTIMEDIA
+#include <QSoundEffect>
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -82,6 +94,7 @@
 #include <map>
 #include <set>
 #include <utility>
+#include <unordered_map>
 
 namespace altoria::gui {
 namespace {
@@ -93,7 +106,7 @@ QString documentFilter() { return "Altoria Place (*.atpf);;Altoria XML (*.atxm);
 bool isServiceClass(const std::string& className) {
     static const std::set<std::string> services = {
         "Workspace", "Players", "Lighting", "ReplicatedStorage", "ServerScriptService",
-        "StarterGui", "SoundService", "ServerStorage", "StarterPlayer"
+        "StarterGui", "SoundService", "ServerStorage", "StarterPlayer", "RunService"
     };
     return services.count(className) != 0;
 }
@@ -173,7 +186,25 @@ public:
     }
 
     void setDocument(ATDocument* document) { document_ = document; update(); }
-    void setSelectedId(QString id) { selectedId_ = std::move(id); update(); }
+    void setSelectedId(QString id) {
+        selectedId_ = std::move(id);
+        selectedIds_.clear();
+        if (!selectedId_.isEmpty()) selectedIds_.insert(selectedId_.toStdString());
+        update();
+    }
+    void setSelectedIds(const std::set<std::string>& ids, const QString& primary = {}) {
+        selectedIds_ = ids;
+        selectedId_ = primary;
+        if (selectedId_.isEmpty() && !selectedIds_.empty()) selectedId_ = qstr(*selectedIds_.begin());
+        update();
+    }
+    void setSnapSettings(const engine::SnapSettings& settings) { snap_ = settings; }
+    void setTerrainBrush(bool enabled, const QString& mode = {}, float radius = 20.0f) {
+        if (brushStroke_ && onTerrainStrokeEnd) onTerrainStrokeEnd();
+        terrainBrushActive_ = enabled; terrainBrushMode_ = mode; terrainBrushRadius_ = std::clamp(radius, 0.5f, 512.0f);
+        brushStroke_ = false; brushCursorValid_ = false; setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor); update();
+    }
+    void setCameraTarget(const QVector3D& target) { cameraTarget_ = target; update(); }
     void setTool(Tool tool) {
         tool_ = tool;
         switch (tool_) {
@@ -185,8 +216,13 @@ public:
         update();
     }
     std::function<void(const std::string&)> onSelectionChanged;
+    std::function<void(const std::vector<std::string>&)> onMultiSelectionChanged;
     std::function<void()> onBeginEdit;
     std::function<void()> onDocumentChanged;
+    std::function<void(int, bool)> onPlayKeyChanged;
+    std::function<void(float, float)> onTerrainBrushPoint;
+    std::function<void()> onTerrainStrokeBegin;
+    std::function<void()> onTerrainStrokeEnd;
 
 protected:
     void initializeGL() override {
@@ -204,19 +240,58 @@ layout(location=1) in vec3 aNormal;
 uniform mat4 uMvp;
 uniform mat4 uModel;
 out vec3 vNormal;
+out vec3 vWorldPosition;
 void main() {
+    vec4 worldPosition = uModel * vec4(aPosition, 1.0);
     gl_Position = uMvp * vec4(aPosition, 1.0);
+    vWorldPosition = worldPosition.xyz;
     vNormal = mat3(transpose(inverse(uModel))) * aNormal;
 })GLSL";
         static const char* fragmentShader = R"GLSL(#version 330 core
 in vec3 vNormal;
+in vec3 vWorldPosition;
 uniform vec4 uColor;
 uniform int uUnlit;
+uniform float uMetallic;
+uniform float uRoughness;
+uniform vec3 uCameraPosition;
 out vec4 fragColor;
+const float PI = 3.14159265359;
+float distributionGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0);
+    float denominator = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denominator * denominator, 0.0001);
+}
+float geometrySchlickGGX(float ndv, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return ndv / max(ndv * (1.0 - k) + k, 0.0001);
+}
+vec3 fresnelSchlick(float cosTheta, vec3 f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
 void main() {
-    float diffuse = max(dot(normalize(vNormal), normalize(vec3(-0.45, 0.85, 0.35))), 0.0);
-    float light = uUnlit != 0 ? 1.0 : (0.32 + diffuse * 0.68);
-    fragColor = vec4(uColor.rgb * light, uColor.a);
+    vec3 albedo = max(uColor.rgb, vec3(0.0));
+    if (uUnlit != 0) { fragColor = vec4(albedo, uColor.a); return; }
+    vec3 N = normalize(vNormal);
+    vec3 L = normalize(vec3(-0.45, 0.85, 0.35));
+    vec3 V = normalize(uCameraPosition - vWorldPosition);
+    vec3 H = normalize(V + L);
+    float roughness = clamp(uRoughness, 0.04, 1.0);
+    float metallic = clamp(uMetallic, 0.0, 1.0);
+    float ndl = max(dot(N, L), 0.0);
+    float ndv = max(dot(N, V), 0.0);
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), f0);
+    float D = distributionGGX(N, H, roughness);
+    float G = geometrySchlickGGX(ndv, roughness) * geometrySchlickGGX(ndl, roughness);
+    vec3 specular = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 ambient = albedo * 0.18;
+    vec3 direct = (kD * albedo / PI + specular) * vec3(3.0) * ndl;
+    fragColor = vec4(ambient + direct, uColor.a);
 })GLSL";
         if (!program_.addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShader) ||
             !program_.addShaderFromSourceCode(QOpenGLShader::Fragment, fragmentShader) ||
@@ -266,6 +341,8 @@ void main() {
         const QMatrix4x4 projection = projectionMatrix();
         const QMatrix4x4 vp = projection * view;
         program_.bind();
+        const QVector3D cameraPosition = viewMatrix().inverted().column(3).toVector3D();
+        program_.setUniformValue("uCameraPosition", cameraPosition);
         program_.setUniformValue("uUnlit", 1);
         program_.setUniformValue("uModel", QMatrix4x4());
         program_.setUniformValue("uMvp", vp);
@@ -282,8 +359,19 @@ void main() {
                 program_.setUniformValue("uMvp", vp * model);
                 program_.setUniformValue("uUnlit", 0);
                 program_.setUniformValue("uColor", materialColor(instance));
-                glDrawArrays(GL_TRIANGLES, 0, 36);
-                if (qstr(instance.id) == selectedId_) {
+                program_.setUniformValue("uMetallic", numberProperty(instance, "metallic", 0.0f));
+                program_.setUniformValue("uRoughness", numberProperty(instance, "roughness", 0.72f));
+                if (instance.class_name == "Terrain" && drawTerrain(instance, vp)) {
+                    // Heightfield surfaces are rendered from their serialized grid.
+                } else if (instance.class_name == "MeshPart" && drawMeshPart(instance, vp)) {
+                    // Imported OBJ mesh was rendered from its source asset data.
+                } else {
+                    cubeVao_.bind();
+                    glDrawArrays(GL_TRIANGLES, 0, 36);
+                    cubeVao_.release();
+                }
+                if (selectedIds_.count(instance.id) != 0) {
+                    cubeVao_.bind();
                     program_.setUniformValue("uUnlit", 1);
                     program_.setUniformValue("uColor", QVector4D(1.0f, 0.82f, 0.40f, 1.0f));
                     glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
@@ -291,6 +379,7 @@ void main() {
                     glDrawArrays(GL_TRIANGLES, 0, 36);
                     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
                     glLineWidth(1.0f);
+                    cubeVao_.release();
                 }
             }
             cubeVao_.release();
@@ -306,6 +395,18 @@ void main() {
             tool_ == Tool::Scale ? "SCALE" : "SELECT";
         painter.drawText(QRect(14, 12, width() - 28, 22), Qt::AlignLeft | Qt::AlignVCenter,
             "3D VIEWPORT  •  " + toolName + "  •  Right-drag: orbit   Middle-drag: pan   Wheel: zoom");
+        if (terrainBrushActive_ && brushCursorValid_) {
+            QPolygonF ring;
+            for (int i = 0; i <= 48; ++i) {
+                const float angle = static_cast<float>(i) * 6.28318530718f / 48.0f;
+                const QVector3D world = brushCursorWorld_ + QVector3D(std::cos(angle) * terrainBrushRadius_, 0.03f,
+                                                                      std::sin(angle) * terrainBrushRadius_);
+                ring << worldToScreen(world);
+            }
+            painter.setPen(QPen(QColor("#ffe08a"), 1.5, Qt::DashLine));
+            painter.setBrush(QColor(255, 224, 138, 28));
+            painter.drawPolygon(ring);
+        }
         if (!selectedId_.isEmpty() && document_) {
             if (const Instance* selected = find_instance(*document_, selectedId_.toStdString())) {
                 const QPointF label = worldToScreen(QVector3D(selected->transform[12], selected->transform[13] + 1.0f,
@@ -321,17 +422,49 @@ void main() {
         if (event->button() == Qt::MiddleButton) { panning_ = true; lastMouse_ = event->position(); event->accept(); return; }
         if (event->button() != Qt::LeftButton || !document_) { QOpenGLWidget::mousePressEvent(event); return; }
         const QPointF point = event->position();
-        const Instance* nearest = nullptr;
-        qreal bestDistance = 36.0 * 36.0;
-        for (const auto& instance : document_->instances) {
-            if (!isRenderable(instance)) continue;
-            const QPointF center = worldToScreen(QVector3D(instance.transform[12], instance.transform[13], instance.transform[14]));
-            const qreal distance = QLineF(center, point).length();
-            if (distance * distance < bestDistance) { bestDistance = distance * distance; nearest = &instance; }
+        if (terrainBrushActive_) {
+            float localX = 0.0f, localZ = 0.0f;
+            if (terrainLocalPoint(point, localX, localZ)) {
+                brushStroke_ = true;
+                if (onTerrainStrokeBegin) onTerrainStrokeBegin();
+                applyTerrainBrushPoint(localX, localZ);
+            }
+            event->accept(); update(); return;
         }
-        selectedId_ = nearest ? qstr(nearest->id) : QString{};
-        if (onSelectionChanged) onSelectionChanged(nearest ? nearest->id : std::string{});
-        dragging_ = nearest && tool_ != Tool::Select;
+        const engine::Ray ray = screenRay(point);
+        if (tool_ == Tool::Move && selectedIds_.count(selectedId_.toStdString()) != 0) {
+            activeAxis_ = pickMoveAxis(ray);
+            if (activeAxis_ >= 0) {
+                dragging_ = true;
+                lastMouse_ = point;
+                if (onBeginEdit) onBeginEdit();
+                update();
+                event->accept();
+                return;
+            }
+        }
+        activeAxis_ = -1;
+        const auto hits = engine::ray_pick(ray, *document_);
+        const std::string hit = hits.empty() ? std::string{} : hits.front().instance_id;
+        const bool additive = (event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) != 0;
+        if (!additive) selectedIds_.clear();
+        if (!hit.empty()) {
+            if (additive && selectedIds_.count(hit)) {
+                selectedIds_.erase(hit);
+                selectedId_ = selectedIds_.empty() ? QString{} : qstr(*selectedIds_.begin());
+            } else {
+                selectedIds_.insert(hit);
+                selectedId_ = qstr(hit);
+            }
+        } else if (!additive) {
+            selectedId_.clear();
+        }
+        std::vector<std::string> selected(selectedIds_.begin(), selectedIds_.end());
+        if (onMultiSelectionChanged) onMultiSelectionChanged(selected);
+        if (onSelectionChanged) onSelectionChanged(hit);
+        dragging_ = !hit.empty() && tool_ != Tool::Select;
+        rotationAccumulated_ = 0.0f;
+        rotationApplied_ = 0.0f;
         lastMouse_ = point;
         if (dragging_ && onBeginEdit) onBeginEdit();
         update();
@@ -340,6 +473,16 @@ void main() {
     void mouseMoveEvent(QMouseEvent* event) override {
         const QPointF now = event->position();
         const QPointF delta = now - lastMouse_;
+        if (terrainBrushActive_ && !orbiting_ && !panning_) {
+            float localX = 0.0f, localZ = 0.0f;
+            brushCursorValid_ = terrainLocalPoint(now, localX, localZ);
+            if (brushCursorValid_) {
+                const Instance* terrain = findTerrain();
+                brushCursorWorld_ = QVector3D(terrain->transform[12] + localX, terrain->transform[13], terrain->transform[14] + localZ);
+                if (brushStroke_) applyTerrainBrushPoint(localX, localZ);
+            }
+            lastMouse_ = now; update(); event->accept(); return;
+        }
         if (orbiting_) {
             cameraYaw_ += static_cast<float>(delta.x()) * 0.008f;
             cameraElevation_ = std::clamp(cameraElevation_ - static_cast<float>(delta.y()) * 0.006f, 0.08f, 1.48f);
@@ -353,19 +496,52 @@ void main() {
             lastMouse_ = now; update(); return;
         }
         if (dragging_ && document_) {
+            const float unitsPerPixel = cameraDistance() / std::max(300.0f, static_cast<float>(height())) * 1.7f;
+            const QVector3D right(std::cos(cameraYaw_), 0, -std::sin(cameraYaw_));
+            QVector3D movement = right * static_cast<float>(delta.x() * unitsPerPixel) +
+                QVector3D(0, 1, 0) * static_cast<float>(-delta.y() * unitsPerPixel);
+            const QVector3D selectionOrigin = selectionPivot();
+            if (activeAxis_ >= 0 && !selectedIds_.empty()) {
+                {
+                    const QVector3D origin = selectionOrigin;
+                    const QVector3D axes[3] = {QVector3D(1,0,0), QVector3D(0,1,0), QVector3D(0,0,1)};
+                    const QPointF start = worldToScreen(origin);
+                    const QPointF end = worldToScreen(origin + axes[activeAxis_] * 3.0f);
+                    const QPointF screenAxis = end - start;
+                    const qreal length = std::hypot(screenAxis.x(), screenAxis.y());
+                    if (length > 1.0) {
+                        const qreal projectedPixels = (delta.x() * screenAxis.x() + delta.y() * screenAxis.y()) / length;
+                        movement = axes[activeAxis_] * static_cast<float>(projectedPixels * 3.0 / length);
+                    }
+                }
+            }
+            float radians = static_cast<float>(delta.x()) * 0.01f;
+            if (tool_ == Tool::Rotate && snap_.enabled) {
+                rotationAccumulated_ += radians;
+                const float step = std::max(0.001f, snap_.rotate_degrees * 0.017453292519943295f);
+                const float snapped = std::round(rotationAccumulated_ / step) * step;
+                radians = snapped - rotationApplied_;
+                rotationApplied_ = snapped;
+            }
+            const float factor = std::clamp(std::exp(static_cast<float>(-delta.y()) * 0.008f), 0.5f, 2.0f);
+            bool changed = false;
             for (auto& instance : document_->instances) {
-                if (qstr(instance.id) != selectedId_) continue;
+                if (!selectedIds_.count(instance.id)) continue;
                 if (tool_ == Tool::Move) {
-                    const float unitsPerPixel = cameraDistance() / std::max(300.0f, static_cast<float>(height())) * 1.7f;
-                    const QVector3D right(std::cos(cameraYaw_), 0, -std::sin(cameraYaw_));
-                    const QVector3D movement = right * static_cast<float>(delta.x() * unitsPerPixel) +
-                        QVector3D(0, 1, 0) * static_cast<float>(-delta.y() * unitsPerPixel);
                     instance.transform[12] += movement.x();
                     instance.transform[13] += movement.y();
                     instance.transform[14] += movement.z();
+                    if (snap_.enabled) {
+                        instance.transform[12] = engine::snap_value(instance.transform[12], snap_.move);
+                        instance.transform[13] = engine::snap_value(instance.transform[13], snap_.move);
+                        instance.transform[14] = engine::snap_value(instance.transform[14], snap_.move);
+                    }
                 } else if (tool_ == Tool::Rotate) {
-                    const float radians = static_cast<float>(delta.x()) * 0.01f;
                     const float c = std::cos(radians), sn = std::sin(radians);
+                    const float px = instance.transform[12] - selectionOrigin.x();
+                    const float pz = instance.transform[14] - selectionOrigin.z();
+                    instance.transform[12] = selectionOrigin.x() + px * c + pz * sn;
+                    instance.transform[14] = selectionOrigin.z() - px * sn + pz * c;
                     const float m0 = instance.transform[0], m2 = instance.transform[2];
                     const float m8 = instance.transform[8], m10 = instance.transform[10];
                     instance.transform[0] = m0 * c + m2 * sn;
@@ -373,24 +549,33 @@ void main() {
                     instance.transform[8] = m8 * c + m10 * sn;
                     instance.transform[10] = -m8 * sn + m10 * c;
                 } else if (tool_ == Tool::Scale) {
+                    instance.transform[12] = selectionOrigin.x() + (instance.transform[12] - selectionOrigin.x()) * factor;
+                    instance.transform[13] = selectionOrigin.y() + (instance.transform[13] - selectionOrigin.y()) * factor;
+                    instance.transform[14] = selectionOrigin.z() + (instance.transform[14] - selectionOrigin.z()) * factor;
                     QStringList size = parseVector(qstr(instance.properties.count("size") ? instance.properties.at("size") : "4,1,2"));
                     if (size.size() < 3) size = {"4", "1", "2"};
-                    const float factor = std::clamp(std::exp(static_cast<float>(-delta.y()) * 0.008f), 0.5f, 2.0f);
-                    for (QString& component : size)
-                        component = QString::number(std::clamp(component.toFloat() * factor, 0.1f, 1000.0f), 'f', 2);
-                    instance.properties["size"] = utf8(size[0] + "," + size[1] + "," + size[2]);
+                    QStringList next;
+                    for (const QString& component : size) {
+                        float value = std::clamp(component.toFloat() * factor, 0.1f, 1000.0f);
+                        if (snap_.enabled) value = std::max(0.1f, engine::snap_value(value, snap_.scale));
+                        next.push_back(QString::number(value, 'f', 2));
+                    }
+                    instance.properties["size"] = utf8(next[0] + "," + next[1] + "," + next[2]);
                 }
                 instance.properties_json.clear();
-                if (onDocumentChanged) onDocumentChanged();
-                break;
+                changed = true;
             }
+            if (changed && onDocumentChanged) onDocumentChanged();
             lastMouse_ = now; update(); return;
         }
         QOpenGLWidget::mouseMoveEvent(event);
     }
 
     void mouseReleaseEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton) dragging_ = false;
+        if (event->button() == Qt::LeftButton) {
+            dragging_ = false; activeAxis_ = -1;
+            if (brushStroke_) { brushStroke_ = false; if (onTerrainStrokeEnd) onTerrainStrokeEnd(); }
+        }
         if (event->button() == Qt::RightButton) orbiting_ = false;
         if (event->button() == Qt::MiddleButton) panning_ = false;
         QOpenGLWidget::mouseReleaseEvent(event);
@@ -406,11 +591,55 @@ void main() {
         else if (event->key() == Qt::Key_2) setTool(Tool::Move);
         else if (event->key() == Qt::Key_3) setTool(Tool::Rotate);
         else if (event->key() == Qt::Key_4) setTool(Tool::Scale);
-        else QOpenGLWidget::keyPressEvent(event);
+        else if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
+                 event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
+                 event->key() == Qt::Key_Space || event->key() == Qt::Key_H || event->key() == Qt::Key_R) {
+            if (!event->isAutoRepeat() && onPlayKeyChanged) onPlayKeyChanged(event->key(), true);
+            event->accept();
+        } else QOpenGLWidget::keyPressEvent(event);
+    }
+
+    void keyReleaseEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
+            event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
+            event->key() == Qt::Key_Space || event->key() == Qt::Key_H ||
+            event->key() == Qt::Key_R) {
+            if (onPlayKeyChanged) onPlayKeyChanged(event->key(), false);
+            event->accept();
+        } else QOpenGLWidget::keyReleaseEvent(event);
     }
 
 private:
+    const Instance* findTerrain() const {
+        if (!document_) return nullptr;
+        if (!selectedId_.isEmpty()) {
+            const Instance* selected = find_instance(*document_, selectedId_.toStdString());
+            if (selected && selected->class_name == "Terrain") return selected;
+        }
+        for (const auto& instance : document_->instances) if (instance.class_name == "Terrain") return &instance;
+        return nullptr;
+    }
+
+    bool terrainLocalPoint(const QPointF& point, float& localX, float& localZ) const {
+        const Instance* terrain = findTerrain();
+        if (!terrain) return false;
+        const engine::Ray ray = screenRay(point);
+        if (!std::isfinite(ray.direction.y) || std::abs(ray.direction.y) < 1e-6f) return false;
+        const float t = (terrain->transform[13] - ray.origin.y) / ray.direction.y;
+        if (!std::isfinite(t) || t < 0.0f) return false;
+        const float worldX = ray.origin.x + ray.direction.x * t;
+        const float worldZ = ray.origin.z + ray.direction.z * t;
+        localX = worldX - terrain->transform[12]; localZ = worldZ - terrain->transform[14];
+        return std::isfinite(localX) && std::isfinite(localZ);
+    }
+
+    void applyTerrainBrushPoint(float localX, float localZ) {
+        if (onTerrainBrushPoint) onTerrainBrushPoint(localX, localZ);
+    }
+
     static bool isRenderable(const Instance& instance) {
+        const auto hidden = instance.properties.find("render");
+        if (hidden != instance.properties.end() && hidden->second == "false") return false;
         return instance.class_name == "Part" || instance.class_name == "MeshPart" ||
                instance.class_name == "SpawnLocation" || instance.class_name == "Terrain";
     }
@@ -438,6 +667,151 @@ private:
             -1,-1,-1, 0,-1,0, 1,-1,1, 0,-1,0, -1,-1,1, 0,-1,0
         };
         return std::vector<float>(std::begin(cube), std::end(cube));
+    }
+
+    int pickMoveAxis(const engine::Ray& inputRay) const {
+        if (!document_ || selectedIds_.empty()) return -1;
+        const QVector3D origin = selectionPivot();
+        const engine::Ray ray = inputRay;
+        const QVector3D rayOrigin(ray.origin.x, ray.origin.y, ray.origin.z);
+        const QVector3D rayDirection(ray.direction.x, ray.direction.y, ray.direction.z);
+        const QVector3D axes[3] = {QVector3D(1,0,0), QVector3D(0,1,0), QVector3D(0,0,1)};
+        int bestAxis = -1;
+        float bestDistance = 0.32f;
+        for (int axis = 0; axis < 3; ++axis) {
+            const QVector3D segment = axes[axis] * 3.0f;
+            const QVector3D w = rayOrigin - origin;
+            const float a = QVector3D::dotProduct(rayDirection, rayDirection);
+            const float b = QVector3D::dotProduct(rayDirection, segment);
+            const float c = QVector3D::dotProduct(segment, segment);
+            const float d = QVector3D::dotProduct(rayDirection, w);
+            const float e = QVector3D::dotProduct(segment, w);
+            const float denominator = a * c - b * b;
+            if (std::abs(denominator) < 1e-6f) continue;
+            float rayT = (b * e - c * d) / denominator;
+            float segmentT = (a * e - b * d) / denominator;
+            rayT = std::max(0.0f, rayT);
+            segmentT = std::clamp(segmentT, 0.0f, 1.0f);
+            const QVector3D delta = (rayOrigin + rayDirection * rayT) - (origin + segment * segmentT);
+            const float distance = delta.length();
+            if (distance < bestDistance) { bestDistance = distance; bestAxis = axis; }
+        }
+        return bestAxis;
+    }
+
+    engine::Ray screenRay(const QPointF& point) const {
+        const float nx = 2.0f * static_cast<float>(point.x()) / std::max(1, width()) - 1.0f;
+        const float ny = 1.0f - 2.0f * static_cast<float>(point.y()) / std::max(1, height());
+        bool invertible = false;
+        const QMatrix4x4 inverse = (projectionMatrix() * viewMatrix()).inverted(&invertible);
+        if (!invertible) return {};
+        QVector4D nearPoint = inverse * QVector4D(nx, ny, -1.0f, 1.0f);
+        QVector4D farPoint = inverse * QVector4D(nx, ny, 1.0f, 1.0f);
+        if (std::abs(nearPoint.w()) < 1e-7f || std::abs(farPoint.w()) < 1e-7f) return {};
+        const QVector3D origin = nearPoint.toVector3DAffine();
+        const QVector3D direction = (farPoint.toVector3DAffine() - origin).normalized();
+        return {{origin.x(), origin.y(), origin.z()}, {direction.x(), direction.y(), direction.z()}};
+    }
+
+    static float numberProperty(const Instance& instance, const char* name, float fallback) {
+        const auto it = instance.properties.find(name);
+        if (it == instance.properties.end()) return fallback;
+        bool ok = false;
+        const float value = QString::fromStdString(it->second).toFloat(&ok);
+        return ok && std::isfinite(value) ? value : fallback;
+    }
+
+    bool drawTerrain(const Instance& instance, const QMatrix4x4& vp) {
+        engine::TerrainGrid terrain;
+        std::string error;
+        if (!engine::TerrainGrid::from_instance(instance, terrain, error)) return false;
+        std::map<std::string, std::vector<float>> materialBatches;
+        const float halfX = float(terrain.width() - 1) * terrain.cell_size() * 0.5f;
+        const float halfZ = float(terrain.depth() - 1) * terrain.cell_size() * 0.5f;
+        const float originX = instance.transform[12], originY = instance.transform[13], originZ = instance.transform[14];
+        auto point = [&](std::size_t x, std::size_t z) {
+            return QVector3D(originX + float(x) * terrain.cell_size() - halfX,
+                originY + terrain.height(x, z), originZ + float(z) * terrain.cell_size() - halfZ);
+        };
+        auto normal = [&](std::size_t x, std::size_t z) {
+            const std::size_t xl = x > 0 ? x - 1 : x;
+            const std::size_t xr = std::min(x + 1, terrain.width() - 1);
+            const std::size_t zd = z > 0 ? z - 1 : z;
+            const std::size_t zu = std::min(z + 1, terrain.depth() - 1);
+            const QVector3D dx = point(xr, z) - point(xl, z);
+            const QVector3D dz = point(x, zu) - point(x, zd);
+            return QVector3D::crossProduct(dz, dx).normalized();
+        };
+        auto addVertex = [](std::vector<float>& batch, const QVector3D& p, const QVector3D& n) {
+            batch.insert(batch.end(), {p.x(), p.y(), p.z(), n.x(), n.y(), n.z()});
+        };
+        for (std::size_t z = 0; z + 1 < terrain.depth(); ++z) {
+            for (std::size_t x = 0; x + 1 < terrain.width(); ++x) {
+                auto& vertices = materialBatches[terrain.material(x, z)];
+                const QVector3D p00 = point(x, z), p10 = point(x + 1, z);
+                const QVector3D p01 = point(x, z + 1), p11 = point(x + 1, z + 1);
+                addVertex(vertices, p00, normal(x, z)); addVertex(vertices, p01, normal(x, z + 1)); addVertex(vertices, p10, normal(x + 1, z));
+                addVertex(vertices, p10, normal(x + 1, z)); addVertex(vertices, p01, normal(x, z + 1)); addVertex(vertices, p11, normal(x + 1, z + 1));
+            }
+        }
+        lineVao_.bind(); lineBuffer_.bind();
+        program_.setUniformValue("uModel", QMatrix4x4());
+        program_.setUniformValue("uMvp", vp);
+        for (const auto& batch : materialBatches) {
+            const QString materialName = qstr(batch.first).toLower();
+            QColor color = materialName == "grass" ? QColor("#668c54") :
+                materialName == "sand" ? QColor("#c7b27a") :
+                materialName == "rock" ? QColor("#777d83") :
+                materialName == "snow" ? QColor("#e5edf2") :
+                materialName == "mud" ? QColor("#72543c") : QColor("#92979d");
+            program_.setUniformValue("uColor", QVector4D(color.redF(), color.greenF(), color.blueF(), 1.0f));
+            lineBuffer_.allocate(batch.second.data(), static_cast<int>(batch.second.size() * sizeof(float)));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(batch.second.size() / 6));
+        }
+        lineBuffer_.release(); lineVao_.release();
+        return true;
+    }
+
+    bool drawMeshPart(const Instance& instance, const QMatrix4x4& vp) {
+        const auto encoded = instance.properties.find("mesh_data_b64");
+        if (encoded == instance.properties.end() || encoded->second.empty()) return false;
+        auto sourceIt = meshSources_.find(instance.id);
+        if (sourceIt == meshSources_.end() || sourceIt->second != encoded->second) {
+            const QByteArray bytes = QByteArray::fromBase64(QByteArray::fromStdString(encoded->second));
+            engine::MeshData mesh;
+            std::string error;
+            const auto format = instance.properties.find("mesh_format");
+            const std::string formatName = format == instance.properties.end() ? "WavefrontOBJ" : format->second;
+            const std::string meshSource(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+            bool parsed = false;
+            if (formatName == "STL") parsed = engine::parse_stl(meshSource, mesh, error);
+            else if (formatName == "PLY") parsed = engine::parse_ply_ascii(meshSource, mesh, error);
+            else parsed = engine::parse_obj(meshSource, mesh, error);
+            if (!parsed) {
+                meshCache_.erase(instance.id);
+                meshSources_.erase(instance.id);
+                return false;
+            }
+            meshCache_[instance.id] = std::move(mesh);
+            meshSources_[instance.id] = encoded->second;
+        }
+        const auto found = meshCache_.find(instance.id);
+        if (found == meshCache_.end()) return false;
+        std::vector<float> vertices;
+        vertices.reserve(found->second.vertices.size() * 6);
+        for (const auto& vertex : found->second.vertices) {
+            vertices.insert(vertices.end(), {vertex.position[0], vertex.position[1], vertex.position[2],
+                vertex.normal[0], vertex.normal[1], vertex.normal[2]});
+        }
+        lineVao_.bind(); lineBuffer_.bind();
+        lineBuffer_.allocate(vertices.data(), static_cast<int>(vertices.size() * sizeof(float)));
+        const QMatrix4x4 model = modelMatrix(instance);
+        program_.setUniformValue("uModel", model);
+        program_.setUniformValue("uMvp", vp * model);
+        program_.setUniformValue("uColor", materialColor(instance));
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size() / 6));
+        lineBuffer_.release(); lineVao_.release();
+        return true;
     }
 
     QMatrix4x4 viewMatrix() const {
@@ -541,11 +915,26 @@ private:
 
     QMatrix4x4 vpUniformPlaceholder() const { return projectionMatrix() * viewMatrix(); }
 
+    QVector3D selectionPivot() const {
+        if (!document_ || selectedIds_.empty()) return {};
+        for (const auto& instance : document_->instances) {
+            if (!selectedIds_.count(instance.id)) continue;
+            const auto custom = instance.properties.find("custom_pivot");
+            if (custom == instance.properties.end()) continue;
+            const QStringList values = parseVector(qstr(custom->second));
+            if (values.size() >= 3) return {values[0].toFloat(), values[1].toFloat(), values[2].toFloat()};
+        }
+        QVector3D center; int count = 0;
+        for (const auto& instance : document_->instances) if (selectedIds_.count(instance.id)) {
+            center += QVector3D(instance.transform[12], instance.transform[13], instance.transform[14]); ++count;
+        }
+        return count > 0 ? center / static_cast<float>(count) : QVector3D{};
+    }
+
     void drawGizmo(const QMatrix4x4& vp) {
-        if (selectedId_.isEmpty() || !document_) return;
-        const Instance* selected = find_instance(*document_, selectedId_.toStdString());
-        if (!selected) return;
-        const float x = selected->transform[12], y = selected->transform[13], z = selected->transform[14];
+        if (selectedIds_.empty() || !document_) return;
+        const QVector3D origin = selectionPivot();
+        const float x = origin.x(), y = origin.y(), z = origin.z();
         const std::vector<float> xAxis = {x,y,z,0,0,0, x+3,y,z,0,0,0};
         const std::vector<float> yAxis = {x,y,z,0,0,0, x,y+3,z,0,0,0};
         const std::vector<float> zAxis = {x,y,z,0,0,0, x,y,z+3,0,0,0};
@@ -562,6 +951,19 @@ private:
     QString shaderError_;
     ATDocument* document_ = nullptr;
     QString selectedId_;
+    std::set<std::string> selectedIds_;
+    std::map<std::string, engine::MeshData> meshCache_;
+    std::map<std::string, std::string> meshSources_;
+    engine::SnapSettings snap_{};
+    bool terrainBrushActive_ = false;
+    bool brushStroke_ = false;
+    bool brushCursorValid_ = false;
+    QString terrainBrushMode_;
+    float terrainBrushRadius_ = 20.0f;
+    QVector3D brushCursorWorld_;
+    float rotationAccumulated_ = 0.0f;
+    float rotationApplied_ = 0.0f;
+    int activeAxis_ = -1;
     Tool tool_ = Tool::Select;
     bool dragging_ = false;
     bool orbiting_ = false;
@@ -575,6 +977,10 @@ private:
 
 StudioWindow::~StudioWindow() {
     if (playing_) stopPlay();
+    if (localServerProcess_ && localServerProcess_->state() != QProcess::NotRunning) {
+        localServerProcess_->terminate();
+        if (!localServerProcess_->waitForFinished(1500)) localServerProcess_->kill();
+    }
 }
 
 StudioWindow::StudioWindow(QWidget* parent) : QMainWindow(parent) {
@@ -585,6 +991,27 @@ StudioWindow::StudioWindow(QWidget* parent) : QMainWindow(parent) {
     connect(playTimer_, &QTimer::timeout, this, [this]() { stepPlay(); });
     buildUi();
     buildActions();
+    const QString recoveryDirectory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/recovery";
+    recoveryStore_ = std::make_unique<platform::ProjectRecoveryStore>(nativePath(recoveryDirectory));
+    ATDocument recoveredDocument;
+    std::string recoveryPath, recoveryError;
+    if (recoveryStore_->load("active-session", recoveredDocument, recoveryPath, recoveryError)) {
+        const auto answer = QMessageBox::question(this, "Recover previous session",
+            "AltoriaPlay Studio found an autosaved project from an earlier session. Recover it?",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (answer == QMessageBox::Yes) {
+            setDocument(std::move(recoveredDocument));
+            dirty_ = true;
+            autoSaveNow();
+            appendOutput("Recovered the most recent autosaved Studio session.");
+        } else {
+            recoveryStore_->clear("active-session", recoveryError);
+        }
+    }
+    autoSaveTimer_ = new QTimer(this);
+    autoSaveTimer_->setInterval(30000);
+    connect(autoSaveTimer_, &QTimer::timeout, this, [this]() { autoSaveNow(); });
+    autoSaveTimer_->start();
     refreshExplorer();
     if (auto* workspace = find_service(document_, "Workspace")) selectedId_ = qstr(workspace->id);
     refreshExplorer();
@@ -613,26 +1040,71 @@ void StudioWindow::buildUi() {
     viewport_ = new SceneViewport(this);
     viewport_->setDocument(&document_);
     setCentralWidget(viewport_);
+    viewport_->onMultiSelectionChanged = [this](const std::vector<std::string>& ids) {
+        selectedIds_.clear();
+        selectedIds_.insert(ids.begin(), ids.end());
+        if (selectedIds_.empty()) selectedId_.clear();
+        else if (!selectedIds_.count(selectedId_.toStdString())) selectedId_ = qstr(*selectedIds_.begin());
+    };
     viewport_->onSelectionChanged = [this](const std::string& id) {
-        selectedId_ = qstr(id);
+        if (!id.empty() && selectedIds_.count(id)) selectedId_ = qstr(id);
+        else selectedId_ = selectedIds_.empty() ? QString{} : qstr(*selectedIds_.begin());
         refreshExplorer();
-        refreshProperties();
+        selectionChanged();
     };
     viewport_->onBeginEdit = [this]() { pushUndoState(); };
     viewport_->onDocumentChanged = [this]() { dirty_ = true; refreshProperties(); updateWindowTitle(); };
+    viewport_->onTerrainStrokeBegin = [this]() {
+        if (playing_) return;
+        pushUndoState(); terrainStrokeChanged_ = false;
+    };
+    viewport_->onTerrainBrushPoint = [this](float localX, float localZ) {
+        if (!playing_) applyTerrainBrushPoint(localX, localZ);
+    };
+    viewport_->onTerrainStrokeEnd = [this]() {
+        if (terrainStrokeChanged_) {
+            dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
+            appendOutput(QString("Completed terrain %1 brush stroke.").arg(terrainBrushMode_));
+        } else if (!undoStack_.empty()) {
+            undoStack_.pop_back();
+        }
+        terrainStrokeChanged_ = false;
+    };
+    viewport_->onPlayKeyChanged = [this](int key, bool pressed) {
+        if (!playing_) return;
+        if (key == Qt::Key_H && pressed) {
+            for (auto& pair : playCharacters_) pair.second.take_damage(25.0f);
+            appendOutput("Debug damage applied to the playtest character (H: 25 damage).");
+            return;
+        }
+        if (key == Qt::Key_R && pressed) {
+            for (auto& pair : playCharacters_) pair.second.respawn(0.0f, 3.2f, 0.0f);
+            appendOutput("Playtest character respawned at the default spawn point.");
+            return;
+        }
+        if (pressed) pressedPlayKeys_.insert(key);
+        else pressedPlayKeys_.erase(key);
+    };
 
     explorerDock_ = new QDockWidget("Explorer", this);
     explorerDock_->setObjectName("ExplorerDock");
     explorer_ = new QTreeWidget(explorerDock_);
     explorer_->setHeaderLabel("DataModel");
     explorer_->setIndentation(18);
+    explorer_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     explorerDock_->setWidget(explorer_);
     addDockWidget(Qt::LeftDockWidgetArea, explorerDock_);
-    connect(explorer_, &QTreeWidget::currentItemChanged, this,
-        [this](QTreeWidgetItem* current, QTreeWidgetItem*) {
-            selectedId_ = current ? current->data(0, Qt::UserRole).toString() : QString{};
-            selectionChanged();
-        });
+    connect(explorer_, &QTreeWidget::itemSelectionChanged, this, [this]() {
+        selectedIds_.clear();
+        for (QTreeWidgetItem* item : explorer_->selectedItems()) {
+            const QString id = item->data(0, Qt::UserRole).toString();
+            if (!id.isEmpty()) selectedIds_.insert(id.toStdString());
+        }
+        QTreeWidgetItem* current = explorer_->currentItem();
+        selectedId_ = current ? current->data(0, Qt::UserRole).toString() : QString{};
+        if (viewport_) viewport_->setSelectedIds(selectedIds_, selectedId_);
+        selectionChanged();
+    });
 
     propertiesDock_ = new QDockWidget("Properties", this);
     propertiesDock_->setObjectName("PropertiesDock");
@@ -714,7 +1186,10 @@ void StudioWindow::buildActions() {
     auto* saveAsAction = file->addAction("Save As..."); saveAsAction->setShortcut(QKeySequence::SaveAs);
     file->addSeparator();
     file->addAction("Import Model...", this, [this]() { importModel(); });
+    file->addAction("Import Wavefront OBJ Mesh...", this, [this]() { importMesh(); });
     file->addAction("Export Selected as ATML...", this, [this]() { exportSelectedModel(); });
+    file->addAction("Manage Local Project Branches...", this, [this]() { manageProjectBranches(); });
+    file->addAction("Capture Viewport Thumbnail...", this, [this]() { captureProjectThumbnail(); });
     file->addAction("Browse Local Versions...", this, [this]() {
         if (filePath_.isEmpty()) { QMessageBox::information(this, "Local Versions", "Save this place first to create a local version history."); return; }
         const QString history = QFileInfo(filePath_).absolutePath() + "/.altoria_versions";
@@ -741,19 +1216,148 @@ void StudioWindow::buildActions() {
     edit->addAction("Delete Selected", this, [this]() { deleteSelected(); }, QKeySequence::Delete);
 
     auto* model = menuBar()->addMenu("&Model");
+    const auto currentSelection = [this]() {
+        engine::SelectionSet selection;
+        for (const auto& id : selectedIds_) selection.add(id);
+        if (selection.ids().empty() && !selectedId_.isEmpty()) selection.add(utf8(selectedId_));
+        return selection;
+    };
+    const auto finishModelEdit = [this]() {
+        dirty_ = true;
+        refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
+    };
+    model->addAction("Duplicate Selection", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        auto selection = currentSelection(); engine::SelectionSet duplicated; std::string error;
+        if (selection.ids().empty()) { appendOutput("Select one or more instances to duplicate."); return; }
+        pushUndoState();
+        if (!engine::duplicate_selection(document_, selection, {2.0f, 0.0f, 2.0f}, duplicated, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        selectedIds_.clear(); for (const auto& id : duplicated.ids()) selectedIds_.insert(id);
+        selectedId_ = duplicated.ids().empty() ? QString{} : qstr(duplicated.ids().front());
+        finishModelEdit(); appendOutput(QString("Duplicated %1 selected hierarchy root(s).").arg(duplicated.ids().size()));
+    }, QKeySequence("Ctrl+D"));
+    model->addAction("Group Selection", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        bool ok = false; const QString name = QInputDialog::getText(this, "Group Selection", "Model name:", QLineEdit::Normal, "Model", &ok);
+        if (!ok) return;
+        const auto selection = currentSelection(); std::string id, error;
+        pushUndoState();
+        if (!engine::group_selection(document_, selection, utf8(name.trimmed()), id, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        selectedId_ = qstr(id); selectedIds_ = {id}; finishModelEdit(); appendOutput("Grouped selection into a Model.");
+    }, QKeySequence("Ctrl+G"));
+    model->addAction("Ungroup Selected Models", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        auto selection = currentSelection(); engine::SelectionSet children; std::string error; pushUndoState();
+        if (!engine::ungroup_selection(document_, selection, children, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        selectedIds_.clear(); for (const auto& id : children.ids()) selectedIds_.insert(id);
+        selectedId_ = children.ids().empty() ? QString{} : qstr(children.ids().front());
+        finishModelEdit(); appendOutput(QString("Ungrouped into %1 child instance(s).").arg(children.ids().size()));
+    });
+    auto* alignMenu = model->addMenu("Align Selection");
+    for (const char axis : {'x','y','z'}) {
+        auto* axisMenu = alignMenu->addMenu(QString("Axis %1").arg(QChar::fromLatin1(axis)));
+        for (const auto mode : {engine::AlignmentMode::Minimum, engine::AlignmentMode::Center, engine::AlignmentMode::Maximum}) {
+            const QString label = mode == engine::AlignmentMode::Minimum ? "Minimum edges" :
+                mode == engine::AlignmentMode::Center ? "Centers" : "Maximum edges";
+            axisMenu->addAction(label, this, [this, currentSelection, finishModelEdit, axis, mode]() {
+                if (playing_) return;
+                const auto selection = currentSelection(); std::string error; pushUndoState();
+                if (!engine::align_selection(document_, selection, axis, mode, error)) {
+                    undoStack_.pop_back(); appendOutput(qstr(error)); return;
+                }
+                finishModelEdit(); appendOutput(QString("Aligned selection on %1.").arg(QChar::fromLatin1(axis)));
+            });
+        }
+    }
+    model->addAction("Set Pivot to Selection Center", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        const auto selection = currentSelection(); QVector3D center; int count = 0;
+        for (const auto& instance : document_.instances) if (selection.contains(instance.id)) {
+            center += QVector3D(instance.transform[12], instance.transform[13], instance.transform[14]); ++count;
+        }
+        if (count == 0) return; center /= static_cast<float>(count); std::string error; pushUndoState();
+        if (!engine::set_selection_pivot(document_, selection, {center.x(), center.y(), center.z()}, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        finishModelEdit(); appendOutput("Stored a custom world-space pivot for the selection.");
+    });
+    model->addAction("Reset Selected Pivot", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return; const auto selection = currentSelection(); pushUndoState();
+        if (!engine::reset_selection_pivot(document_, selection)) { undoStack_.pop_back(); return; }
+        finishModelEdit(); appendOutput("Reset custom selection pivots.");
+    });
+    model->addSeparator();
     model->addAction("Rotate Selected 15°", this, [this]() { rotateSelected(); });
     model->addAction("Scale Selected 10%", this, [this]() { scaleSelected(); });
     model->addSeparator();
-    model->addAction("Create Base Terrain", this, [this]() { createTerrain(); });
+    model->addAction("Create Sculptable Terrain", this, [this]() { createTerrain(); });
+    model->addAction("Raise Terrain Brush", this, [this]() { sculptTerrain("raise"); });
+    model->addAction("Lower Terrain Brush", this, [this]() { sculptTerrain("lower"); });
+    model->addAction("Flatten Terrain Brush", this, [this]() { sculptTerrain("flatten"); });
+    model->addAction("Smooth Terrain Brush", this, [this]() { sculptTerrain("smooth"); });
+    model->addAction("Paint Terrain Material...", this, [this]() { paintTerrain(); });
+    model->addSeparator();
+    model->addAction("Interactive Raise Brush...", this, [this]() { startTerrainBrush("raise"); });
+    model->addAction("Interactive Lower Brush...", this, [this]() { startTerrainBrush("lower"); });
+    model->addAction("Interactive Flatten Brush...", this, [this]() { startTerrainBrush("flatten"); });
+    model->addAction("Interactive Smooth Brush...", this, [this]() { startTerrainBrush("smooth"); });
+    model->addAction("Interactive Paint Brush...", this, [this]() { startTerrainBrush("paint"); });
+    model->addAction("Stop Terrain Brush", this, [this]() {
+        if (viewport_) viewport_->setTerrainBrush(false);
+        terrainBrushMode_.clear(); statusBar()->showMessage("Terrain brush disabled.", 2500);
+    });
+    model->addSeparator();
+    auto* snapping = model->addAction("Enable Transform Snapping");
+    snapping->setCheckable(true); snapping->setChecked(snapSettings_.enabled);
+    connect(snapping, &QAction::toggled, this, [this](bool enabled) {
+        snapSettings_.enabled = enabled;
+        if (viewport_) viewport_->setSnapSettings(snapSettings_);
+        statusBar()->showMessage(enabled ? "Transform snapping enabled." : "Transform snapping disabled.", 2500);
+    });
+    model->addAction("Set Move Snap Increment...", this, [this]() {
+        bool ok = false; const double value = QInputDialog::getDouble(this, "Move Snap", "Grid increment:", snapSettings_.move, 0.01, 1000.0, 2, &ok);
+        if (ok) { snapSettings_.move = static_cast<float>(value); viewport_->setSnapSettings(snapSettings_); }
+    });
+    model->addAction("Set Rotate Snap Increment...", this, [this]() {
+        bool ok = false; const double value = QInputDialog::getDouble(this, "Rotate Snap", "Degrees:", snapSettings_.rotate_degrees, 1.0, 180.0, 1, &ok);
+        if (ok) { snapSettings_.rotate_degrees = static_cast<float>(value); viewport_->setSnapSettings(snapSettings_); }
+    });
+    model->addAction("Set Scale Snap Increment...", this, [this]() {
+        bool ok = false; const double value = QInputDialog::getDouble(this, "Scale Snap", "Size increment:", snapSettings_.scale, 0.01, 100.0, 2, &ok);
+        if (ok) { snapSettings_.scale = static_cast<float>(value); viewport_->setSnapSettings(snapSettings_); }
+    });
+    model->addSeparator();
     model->addAction("Set Material Color...", this, [this]() { chooseMaterial(); });
+
+    auto* avatar = menuBar()->addMenu("&Avatar");
+    avatar->addAction("Insert Basic R15 Avatar", this, [this]() { insertBasicAvatar(); });
+    avatar->addAction("Insert My Current AltoriaPlay Avatar...", this, [this]() { fetchMyAvatar(false); });
+
+    auto* audio = menuBar()->addMenu("&Audio");
+    audio->addAction("Insert WAV Sound...", this, [this]() { importSound(); });
+    audio->addAction("Preview Selected Sound", this, [this]() { previewSelectedSound(); });
+    audio->addAction("Stop Audio Preview", this, [this]() {
+#ifdef ALTORIA_HAS_QT_MULTIMEDIA
+        if (previewSound_) previewSound_->stop();
+#endif
+    });
 
     auto* test = menuBar()->addMenu("&Test");
     test->addAction("Play", this, [this]() { startPlay(); }, QKeySequence("F6"));
+    test->addAction("Spawn My Avatar in Playtest...", this, [this]() { fetchMyAvatar(true); });
     test->addAction("Stop", this, [this]() { stopPlay(); }, QKeySequence("Shift+F6"));
+    test->addAction("Start / Stop Local Dedicated Server...", this, [this]() { runLocalDedicatedServer(); });
     test->addAction("Run Selected Luau Script", this, [this]() { runSelectedScript(); }, QKeySequence("F5"));
 
     auto* publish = menuBar()->addMenu("&Publish");
     publish->addAction("Sign in to AltoriaPlay...", this, [this]() { loginToPlatform(); });
+    publish->addAction("Sign out of AltoriaPlay", this, [this]() { logoutFromPlatform(); });
     publish->addAction("Create Online Game...", this, [this]() { createOnlineGame(); });
     publish->addAction("Open Published Game...", this, [this]() { browseOnlineGames(); });
     publish->addAction("Manage My Games...", this, [this]() { manageOnlineGames(); });
@@ -860,6 +1464,7 @@ bool StudioWindow::saveProject() {
         return false;
     }
     dirty_ = false;
+    if (recoveryStore_) { std::string recoveryError; recoveryStore_->clear("active-session", recoveryError); }
     updateWindowTitle();
     statusBar()->showMessage("Saved " + filePath_, 4000);
     return true;
@@ -882,6 +1487,7 @@ bool StudioWindow::saveProjectAs() {
     }
     filePath_ = path;
     dirty_ = false;
+    if (recoveryStore_) { std::string recoveryError; recoveryStore_->clear("active-session", recoveryError); }
     updateWindowTitle();
     statusBar()->showMessage("Saved " + filePath_, 4000);
     return true;
@@ -953,6 +1559,49 @@ void StudioWindow::importModel() {
     appendOutput("Imported model " + QFileInfo(path).fileName());
 }
 
+void StudioWindow::importMesh() {
+    if (playing_) return;
+    const QString path = QFileDialog::getOpenFileName(this, "Import 3D Mesh", {},
+        "Supported Meshes (*.obj *.stl *.ply);;Wavefront OBJ (*.obj);;STL (*.stl);;PLY ASCII (*.ply);;All files (*.*)");
+    if (path.isEmpty()) return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Mesh Import", file.errorString()); return; }
+    const QByteArray bytes = file.readAll();
+    const QString extension = QFileInfo(path).suffix().toLower();
+    engine::MeshData mesh;
+    std::string error;
+    const std::string source(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+    bool parsed = false;
+    QString formatLabel;
+    if (extension == "stl") { parsed = engine::parse_stl(source, mesh, error); formatLabel = "STL"; }
+    else if (extension == "ply") { parsed = engine::parse_ply_ascii(source, mesh, error); formatLabel = "PLY"; }
+    else { parsed = engine::parse_obj(source, mesh, error); formatLabel = "WavefrontOBJ"; }
+    if (!parsed) {
+        QMessageBox::critical(this, "Mesh Import", qstr(error)); return;
+    }
+    pushUndoState();
+    Instance meshPart;
+    meshPart.id = generate_instance_id();
+    meshPart.class_name = "MeshPart";
+    meshPart.name = QFileInfo(path).completeBaseName().toStdString();
+    if (meshPart.name.empty()) meshPart.name = "ImportedMesh";
+    if (auto* workspace = find_service(document_, "Workspace")) meshPart.parent_id = workspace->id;
+    meshPart.properties["mesh_format"] = utf8(formatLabel);
+    meshPart.properties["mesh_data_b64"] = bytes.toBase64().toStdString();
+    meshPart.properties["mesh_vertex_count"] = std::to_string(mesh.vertices.size());
+    meshPart.properties["mesh_triangle_count"] = std::to_string(mesh.indices.size() / 3);
+    meshPart.properties["size"] = "2,2,2";
+    meshPart.properties["anchored"] = "true";
+    meshPart.properties["material"] = "Custom";
+    meshPart.properties["color"] = "#9AAFC5";
+    document_.instances.push_back(std::move(meshPart));
+    selectedId_ = qstr(document_.instances.back().id);
+    selectedIds_ = {document_.instances.back().id};
+    dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
+    appendOutput(QString("Imported %1 mesh '%2': %3 vertices, %4 triangles.")
+        .arg(formatLabel, QFileInfo(path).fileName()).arg(mesh.vertices.size()).arg(mesh.indices.size() / 3));
+}
+
 void StudioWindow::exportSelectedModel() {
     const Instance* selected = selectedInstance();
     if (!selected) { QMessageBox::information(this, "Export Model", "Select a model or part in Explorer first."); return; }
@@ -992,6 +1641,7 @@ void StudioWindow::addPart() {
     pushUndoState();
     editor_.add_part(document_, 0.0f, 0.5f, 0.0f);
     selectedId_ = qstr(document_.instances.back().id);
+    selectedIds_ = {selectedId_.toStdString()};
     dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
 }
 
@@ -1001,7 +1651,8 @@ void StudioWindow::addFolder() {
     if (parent.empty()) { if (auto* workspace = find_service(document_, "Workspace")) parent = workspace->id; }
     editor_.add_folder(document_, parent);
     selectedId_ = qstr(document_.instances.back().id);
-    dirty_ = true; refreshExplorer(); refreshProperties(); updateWindowTitle();
+    selectedIds_ = {selectedId_.toStdString()};
+    dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
 }
 
 void StudioWindow::addScript(bool localScript) {
@@ -1016,47 +1667,365 @@ void StudioWindow::addScript(bool localScript) {
         (selected->class_name == "Folder" || selected->class_name == "Model" || isServiceClass(selected->class_name))) parent = selected->id;
     editor_.add_script(document_, parent, localScript);
     selectedId_ = qstr(document_.instances.back().id);
-    dirty_ = true; refreshExplorer(); refreshProperties(); updateWindowTitle();
+    selectedIds_ = {selectedId_.toStdString()};
+    dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
+    selectionChanged();
     scriptDock_->raise();
 }
 
-void StudioWindow::deleteSelected() {
-    auto* selected = selectedInstance();
-    if (!selected) return;
-    if (selected->parent_id.empty() && isServiceClass(selected->class_name)) {
-        QMessageBox::information(this, "Delete Instance", "Core DataModel services cannot be deleted.");
+
+void StudioWindow::insertBasicAvatar() {
+    QJsonObject appearance;
+    appearance.insert("user_id", 0);
+    appearance.insert("body_colors", QJsonObject{
+        {"head", "#F2C9A5"}, {"torso", "#F2C9A5"},
+        {"left_arm", "#F2C9A5"}, {"right_arm", "#F2C9A5"},
+        {"left_leg", "#334B78"}, {"right_leg", "#334B78"}
+    });
+    appearance.insert("items", QJsonArray{});
+    insertAvatarFromAppearance(appearance, false);
+}
+
+void StudioWindow::fetchMyAvatar(bool runtimeSpawn) {
+    if (!ensurePlatformClient()) return;
+    if (runtimeSpawn && !playing_) {
+        QMessageBox::information(this, "Playtest Avatar", "Start Play before spawning your account avatar into the runtime.");
         return;
     }
-    const QString name = qstr(selected->name);
+    auto* reply = platform_->getMyAvatar();
+    connect(reply, &QNetworkReply::finished, this, [this, reply, runtimeSpawn]() {
+        const QByteArray body = reply->readAll();
+        const QString error = replyError(reply, body);
+        reply->deleteLater();
+        if (!error.isEmpty()) {
+            appendOutput("Avatar request failed: " + error);
+            QMessageBox::warning(this, "Avatar", "Could not fetch your current AltoriaPlay avatar:\n" + error);
+            return;
+        }
+        const QJsonValue data = apiResponseData(body);
+        if (!data.isObject()) {
+            QMessageBox::warning(this, "Avatar", "The avatar service returned an invalid response.");
+            return;
+        }
+        insertAvatarFromAppearance(data.toObject(), runtimeSpawn);
+    });
+    statusBar()->showMessage("Fetching your current AltoriaPlay avatar…", 4000);
+}
+
+void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, bool runtimeSpawn) {
+    if (runtimeSpawn && !playing_) return;
+    if (!runtimeSpawn) pushUndoState();
+
+    Instance* workspace = find_service(document_, "Workspace");
+    if (!workspace) {
+        QMessageBox::warning(this, "Avatar", "Workspace service is missing from this place.");
+        return;
+    }
+
+    if (runtimeSpawn) {
+        std::vector<std::string> oldAvatars;
+        for (const auto& candidate : document_.instances) {
+            const auto source = candidate.properties.find("avatar_source");
+            if (candidate.class_name == "Model" && source != candidate.properties.end())
+                oldAvatars.push_back(candidate.id);
+        }
+        for (const auto& oldId : oldAvatars) remove_instance_tree(document_, oldId);
+    }
+    const qint64 userId = static_cast<qint64>(appearance.value("user_id").toDouble(0));
+    const QString modelName = userId > 0 ? QString("PlayerAvatar_%1").arg(userId) : QString("BasicR15Avatar");
+    Instance model;
+    model.id = generate_instance_id();
+    model.class_name = "Model";
+    model.name = utf8(modelName);
+    model.properties["rig_type"] = "R15";
+    model.properties["avatar_source"] = userId > 0 ? "AltoriaPlayAccount" : "StudioDefault";
+    std::string error;
+    if (!add_instance(document_, model, workspace->id, error)) {
+        QMessageBox::warning(this, "Avatar", qstr(error));
+        return;
+    }
+    const std::string modelId = model.id;
+    if (runtimeSpawn) {
+        const qint64 appearanceUserId = static_cast<qint64>(appearance.value("user_id").toDouble(0));
+        for (auto& candidate : document_.instances) {
+            if (candidate.class_name == "Player" && candidate.properties.count("local_player") &&
+                candidate.properties["local_player"] == "true") {
+                candidate.properties["character_id"] = modelId;
+                candidate.properties["user_id"] = std::to_string(appearanceUserId);
+                const QString displayName = appearance.value("display_name").toString().trimmed();
+                if (!displayName.isEmpty()) candidate.properties["display_name"] = utf8(displayName);
+                candidate.properties_json.clear();
+                break;
+            }
+        }
+    }
+
+    QJsonObject colors = appearance.value("body_colors").toObject();
+    const auto colorFor = [&colors](const QString& key, const QString& fallback) {
+        const QString value = colors.value(key).toString(fallback).trimmed();
+        return QColor(value).isValid() ? value : fallback;
+    };
+    const QString headColor = colorFor("head", "#F2C9A5");
+    const QString torsoColor = colorFor("torso", "#F2C9A5");
+    const QString leftArmColor = colorFor("left_arm", torsoColor);
+    const QString rightArmColor = colorFor("right_arm", torsoColor);
+    const QString leftLegColor = colorFor("left_leg", "#334B78");
+    const QString rightLegColor = colorFor("right_leg", "#334B78");
+
+    Instance humanoid;
+    humanoid.class_name = "Humanoid";
+    humanoid.name = "Humanoid";
+    humanoid.properties["health"] = "100";
+    humanoid.properties["max_health"] = "100";
+    humanoid.properties["walk_speed"] = "16";
+    humanoid.properties["jump_power"] = "50";
+    humanoid.properties["rig_type"] = "R15";
+    humanoid.properties["display_name"] = appearance.value("display_name").toString().toStdString();
+    humanoid.properties["avatar_user_id"] = std::to_string(userId);
+    humanoid.properties["appearance_items_json"] =
+        QString::fromUtf8(QJsonDocument(appearance.value("items").toArray()).toJson(QJsonDocument::Compact)).toStdString();
+    if (!add_instance(document_, std::move(humanoid), modelId, error)) {
+        remove_instance_tree(document_, modelId);
+        QMessageBox::warning(this, "Avatar", qstr(error));
+        return;
+    }
+
+    struct BodyPart { const char* name; float x, y, z, sx, sy, sz; const char* color; };
+    const BodyPart parts[] = {
+        {"HumanoidRootPart", 0, 3.2f, 0, 1.0f, 2.0f, 0.6f, "#000000"},
+        {"Head", 0, 5.65f, 0, 1.0f, 1.0f, 1.0f, nullptr},
+        {"UpperTorso", 0, 4.35f, 0, 1.35f, 1.25f, 0.65f, nullptr},
+        {"LowerTorso", 0, 3.45f, 0, 1.15f, 0.65f, 0.6f, nullptr},
+        {"LeftUpperArm", -0.95f, 4.45f, 0, 0.48f, 0.8f, 0.5f, nullptr},
+        {"LeftLowerArm", -0.95f, 3.65f, 0, 0.42f, 0.8f, 0.45f, nullptr},
+        {"LeftHand", -0.95f, 3.15f, 0, 0.44f, 0.3f, 0.45f, nullptr},
+        {"RightUpperArm", 0.95f, 4.45f, 0, 0.48f, 0.8f, 0.5f, nullptr},
+        {"RightLowerArm", 0.95f, 3.65f, 0, 0.42f, 0.8f, 0.45f, nullptr},
+        {"RightHand", 0.95f, 3.15f, 0, 0.44f, 0.3f, 0.45f, nullptr},
+        {"LeftUpperLeg", -0.34f, 2.55f, 0, 0.55f, 0.95f, 0.58f, nullptr},
+        {"LeftLowerLeg", -0.34f, 1.6f, 0, 0.48f, 0.9f, 0.52f, nullptr},
+        {"LeftFoot", -0.34f, 0.95f, 0.16f, 0.5f, 0.35f, 0.85f, nullptr},
+        {"RightUpperLeg", 0.34f, 2.55f, 0, 0.55f, 0.95f, 0.58f, nullptr},
+        {"RightLowerLeg", 0.34f, 1.6f, 0, 0.48f, 0.9f, 0.52f, nullptr},
+        {"RightFoot", 0.34f, 0.95f, 0.16f, 0.5f, 0.35f, 0.85f, nullptr}
+    };
+    for (const BodyPart& part : parts) {
+        Instance limb;
+        limb.class_name = "Part";
+        limb.name = part.name;
+        limb.transform[12] = part.x;
+        limb.transform[13] = part.y;
+        limb.transform[14] = part.z;
+        limb.properties["size"] = std::to_string(part.sx) + "," + std::to_string(part.sy) + "," + std::to_string(part.sz);
+        limb.properties["anchored"] = "true";
+        limb.properties["can_collide"] = "false";
+        limb.properties["material"] = "Fabric";
+        limb.properties["body_part"] = part.name;
+        if (std::string(part.name) == "HumanoidRootPart") {
+            limb.properties["render"] = "false";
+        } else if (std::string(part.name) == "Head") {
+            limb.properties["color"] = utf8(headColor);
+        } else if (std::string(part.name).find("Arm") != std::string::npos ||
+                   std::string(part.name).find("Hand") != std::string::npos) {
+            const bool left = std::string(part.name).rfind("Left", 0) == 0;
+            limb.properties["color"] = utf8(left ? leftArmColor : rightArmColor);
+        } else if (std::string(part.name).find("Leg") != std::string::npos ||
+                   std::string(part.name).find("Foot") != std::string::npos) {
+            const bool left = std::string(part.name).rfind("Left", 0) == 0;
+            limb.properties["color"] = utf8(left ? leftLegColor : rightLegColor);
+        } else {
+            limb.properties["color"] = utf8(torsoColor);
+        }
+        if (!add_instance(document_, std::move(limb), modelId, error)) {
+            remove_instance_tree(document_, modelId);
+            QMessageBox::warning(this, "Avatar", qstr(error));
+            return;
+        }
+    }
+
+    auto& restPose = playCharacterRestPose_[modelId];
+    for (const auto& bodyPart : document_.instances) {
+        if (bodyPart.parent_id != modelId) continue;
+        const auto partName = bodyPart.properties.find("body_part");
+        if (partName == bodyPart.properties.end()) continue;
+        restPose[partName->second] = {bodyPart.transform[12], bodyPart.transform[13], bodyPart.transform[14]};
+    }
+
+    // R15 articulation metadata. Motor6D records reference the named body parts;
+    // the viewport uses the same rig to drive a procedural preview during play.
+    engine::add_r15_joints(document_, modelId);
+
+    Instance animations;
+    animations.id = generate_instance_id();
+    animations.class_name = "Folder";
+    animations.name = "Animations";
+    if (add_instance(document_, animations, modelId, error)) {
+        for (const std::string clipName : {"Idle", "Walk", "Jump", "Fall"}) {
+            Instance clip;
+            clip.class_name = "Animation";
+            clip.name = clipName;
+            clip.properties["animation_type"] = "R15ProceduralPreview";
+            clip.properties["looped"] = clipName == "Idle" || clipName == "Walk";
+            clip.properties["duration"] = clipName == "Idle" ? "2.0" : "1.0";
+            add_instance(document_, std::move(clip), animations.id, error);
+        }
+    }
+
+    // The avatar endpoint returns catalog metadata, not mesh payloads. Keep the
+    // accessory hierarchy editable and visibly represented with placeholder handles.
+    const QJsonArray equippedItems = appearance.value("items").toArray();
+    for (const QJsonValue& value : equippedItems) {
+        const QJsonObject item = value.toObject();
+        const qint64 catalogId = static_cast<qint64>(item.value("catalog_item_id").toDouble(0));
+        const QString itemName = item.value("name").toString().trimmed();
+        Instance accessory;
+        accessory.class_name = "Accessory";
+        accessory.name = utf8(itemName.isEmpty() ? QString("Accessory_%1").arg(catalogId) : itemName);
+        accessory.properties["catalog_item_id"] = std::to_string(catalogId);
+        accessory.properties["asset_type"] = item.value("asset_type").toString().toStdString();
+        accessory.properties["creator_id"] = QString::number(item.value("creator_id").toVariant().toLongLong()).toStdString();
+        if (!add_instance(document_, accessory, modelId, error)) continue;
+        Instance handle;
+        handle.class_name = "MeshPart";
+        handle.name = "Handle";
+        handle.transform[13] = 5.9f;
+        handle.properties["size"] = "0.55,0.55,0.55";
+        handle.properties["anchored"] = "true";
+        handle.properties["can_collide"] = "false";
+        handle.properties["material"] = "Metal";
+        handle.properties["color"] = "#C5A46D";
+        handle.properties["accessory_placeholder"] = "true";
+        handle.properties["catalog_item_id"] = std::to_string(catalogId);
+        add_instance(document_, std::move(handle), accessory.id, error);
+    }
+
+    if (runtimeSpawn) {
+        engine::CharacterController controller;
+        float walkSpeed = 16.0f, jumpPower = 50.0f, maxHealth = 100.0f;
+        for (const auto& instance : document_.instances) {
+            if (instance.class_name != "Humanoid" || instance.parent_id != modelId) continue;
+            const auto number = [&instance](const char* key, float fallback) {
+                const auto it = instance.properties.find(key);
+                if (it == instance.properties.end()) return fallback;
+                char* end = nullptr; const float value = std::strtof(it->second.c_str(), &end);
+                return end && *end == '\0' && std::isfinite(value) ? value : fallback;
+            };
+            walkSpeed = number("walk_speed", walkSpeed);
+            jumpPower = number("jump_power", jumpPower);
+            maxHealth = number("max_health", maxHealth);
+            break;
+        }
+        controller.configure(walkSpeed, jumpPower, maxHealth);
+        controller.set_position(0.0f, 3.2f, 0.0f);
+        playCharacters_[modelId] = controller;
+        playAnimationClock_[modelId] = 0.0f;
+    }
+
+    if (runtimeSpawn) {
+        std::string characterAddedId;
+        for (const auto& candidate : document_.instances) {
+            if (candidate.class_name != "Player" || candidate.parent_id.empty() ||
+                !candidate.properties.count("local_player") || candidate.properties.at("local_player") != "true") continue;
+            for (const auto& child : document_.instances) {
+                if (child.parent_id == candidate.id && child.class_name == "BindableEvent" && child.name == "CharacterAdded") {
+                    characterAddedId = child.id;
+                    break;
+                }
+            }
+            break;
+        }
+        if (!characterAddedId.empty()) {
+            if (serverLuauSession_ && serverLuauSession_->running()) {
+                const ScriptResult signal = serverLuauSession_->fire_event_instance(characterAddedId, modelId);
+                if (!signal.output.empty()) appendOutput(signal.output);
+            }
+            if (clientLuauSession_ && clientLuauSession_->running()) {
+                const ScriptResult signal = clientLuauSession_->fire_event_instance(characterAddedId, modelId);
+                if (!signal.output.empty()) appendOutput(signal.output);
+            }
+        }
+    }
+
+    selectedId_ = qstr(modelId);
+    selectedIds_ = {modelId};
+    if (!runtimeSpawn) dirty_ = true;
+    refreshExplorer();
+    refreshProperties();
+    refreshViewport();
+    updateWindowTitle();
+    const int itemCount = appearance.value("items").toArray().size();
+    appendOutput(QString("%1 %2 (R15) with 15 Motor6D joints, procedural animation clips, Humanoid and %3 accessory placeholder(s).")
+        .arg(QString::fromLatin1(runtimeSpawn ? "Spawned runtime avatar" : "Inserted avatar"))
+        .arg(modelName).arg(itemCount));
+    statusBar()->showMessage(runtimeSpawn ? "Your avatar was spawned in the playtest." : "Avatar inserted into Workspace.", 5000);
+}
+
+void StudioWindow::deleteSelected() {
+    if (selectedIds_.empty() && !selectedId_.isEmpty()) selectedIds_.insert(selectedId_.toStdString());
+    if (selectedIds_.empty()) return;
+    for (const auto& id : selectedIds_) {
+        const Instance* selected = find_instance(document_, id);
+        if (selected && selected->parent_id.empty() && isServiceClass(selected->class_name)) {
+            QMessageBox::information(this, "Delete Instance", "Core DataModel services cannot be deleted.");
+            return;
+        }
+    }
     pushUndoState();
-    if (!remove_instance_tree(document_, selectedId_.toStdString())) return;
-    selectedId_.clear(); dirty_ = true;
+    // Remove only selected roots; descendants are deleted recursively by the DataModel.
+    std::vector<std::string> roots;
+    for (const auto& id : selectedIds_) {
+        const Instance* selected = find_instance(document_, id);
+        if (!selected) continue;
+        bool hasSelectedAncestor = false;
+        for (std::string parent = selected->parent_id; !parent.empty();) {
+            if (selectedIds_.count(parent)) { hasSelectedAncestor = true; break; }
+            const Instance* ancestor = find_instance(document_, parent);
+            parent = ancestor ? ancestor->parent_id : std::string{};
+        }
+        if (!hasSelectedAncestor) roots.push_back(id);
+    }
+    for (const auto& id : roots) remove_instance_tree(document_, id);
+    selectedIds_.clear(); selectedId_.clear(); dirty_ = true;
     refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
-    appendOutput("Deleted " + name + " and its descendants.");
+    appendOutput(QString("Deleted %1 selected instance(s) and their descendants.").arg(roots.size()));
 }
 
 void StudioWindow::rotateSelected() {
-    auto* selected = selectedInstance(); if (!selected) return;
+    if (selectedIds_.empty() && !selectedId_.isEmpty()) selectedIds_.insert(selectedId_.toStdString());
+    if (selectedIds_.empty()) return;
     pushUndoState();
     const float radians = 15.0f * 3.14159265358979323846f / 180.0f;
     const float c = std::cos(radians), s = std::sin(radians);
-    const float m0 = selected->transform[0], m2 = selected->transform[2];
-    const float m8 = selected->transform[8], m10 = selected->transform[10];
-    selected->transform[0] = m0 * c + m2 * s;
-    selected->transform[2] = -m0 * s + m2 * c;
-    selected->transform[8] = m8 * c + m10 * s;
-    selected->transform[10] = -m8 * s + m10 * c;
-    selected->properties_json.clear(); dirty_ = true; refreshViewport(); updateWindowTitle();
+    for (auto& selected : document_.instances) {
+        if (!selectedIds_.count(selected.id)) continue;
+        const float m0 = selected.transform[0], m2 = selected.transform[2];
+        const float m8 = selected.transform[8], m10 = selected.transform[10];
+        selected.transform[0] = m0 * c + m2 * s;
+        selected.transform[2] = -m0 * s + m2 * c;
+        selected.transform[8] = m8 * c + m10 * s;
+        selected.transform[10] = -m8 * s + m10 * c;
+        selected.properties_json.clear();
+    }
+    dirty_ = true; refreshViewport(); updateWindowTitle();
 }
 
 void StudioWindow::scaleSelected() {
-    auto* selected = selectedInstance(); if (!selected) return;
+    if (selectedIds_.empty() && !selectedId_.isEmpty()) selectedIds_.insert(selectedId_.toStdString());
+    if (selectedIds_.empty()) return;
     pushUndoState();
-    QStringList size = parseVector(qstr(selected->properties["size"]));
-    if (size.size() < 3) size = {"4", "1", "2"};
-    for (QString& component : size) component = QString::number(std::clamp(component.toFloat() * 1.1f, 0.1f, 1000.0f), 'f', 2);
-    selected->properties["size"] = size[0] + "," + size[1] + "," + size[2];
-    selected->properties_json.clear(); dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
+    for (auto& selected : document_.instances) {
+        if (!selectedIds_.count(selected.id)) continue;
+        QStringList size = parseVector(qstr(selected.properties["size"]));
+        if (size.size() < 3) size = {"4", "1", "2"};
+        for (QString& component : size) {
+            float value = std::clamp(component.toFloat() * 1.1f, 0.1f, 1000.0f);
+            if (snapSettings_.enabled) value = std::max(0.1f, engine::snap_value(value, snapSettings_.scale));
+            component = QString::number(value, 'f', 2);
+        }
+        selected.properties["size"] = utf8(size[0] + "," + size[1] + "," + size[2]);
+        selected.properties_json.clear();
+    }
+    dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
 }
 
 void StudioWindow::pushUndoState() {
@@ -1073,7 +2042,9 @@ void StudioWindow::undo() {
     redoStack_.push_back(document_);
     document_ = std::move(undoStack_.back());
     undoStack_.pop_back();
-    if (!find_instance(document_, selectedId_.toStdString())) selectedId_.clear();
+    std::erase_if(selectedIds_, [this](const std::string& id) { return !find_instance(document_, id); });
+    if (!find_instance(document_, selectedId_.toStdString()))
+        selectedId_ = selectedIds_.empty() ? QString{} : qstr(*selectedIds_.begin());
     applyingHistory_ = false;
     dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); selectionChanged(); updateWindowTitle();
     appendOutput("Undo completed.");
@@ -1086,10 +2057,118 @@ void StudioWindow::redo() {
     undoStack_.push_back(document_);
     document_ = std::move(redoStack_.back());
     redoStack_.pop_back();
-    if (!find_instance(document_, selectedId_.toStdString())) selectedId_.clear();
+    std::erase_if(selectedIds_, [this](const std::string& id) { return !find_instance(document_, id); });
+    if (!find_instance(document_, selectedId_.toStdString()))
+        selectedId_ = selectedIds_.empty() ? QString{} : qstr(*selectedIds_.begin());
     applyingHistory_ = false;
     dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); selectionChanged(); updateWindowTitle();
     appendOutput("Redo completed.");
+}
+
+void StudioWindow::manageProjectBranches() {
+    if (filePath_.isEmpty()) {
+        QMessageBox::information(this, "Project Branches", "Save this project locally before creating branches.");
+        return;
+    }
+    platform::ProjectBranchStore store(nativePath(filePath_));
+    std::string error;
+    const auto branches = store.list(error);
+    if (!error.empty()) { QMessageBox::critical(this, "Project Branches", qstr(error)); return; }
+    QStringList names;
+    for (const auto& branch : branches)
+        names.push_back(QString("%1 (%2 snapshots)").arg(qstr(branch.name)).arg(branch.snapshots));
+    QStringList actions = {"Create Branch", "Commit Current State", "Checkout Branch", "Delete Branch"};
+    bool ok = false;
+    const QString action = QInputDialog::getItem(this, "Project Branches", "Action:", actions, 0, false, &ok);
+    if (!ok) return;
+    if (action == "Create Branch") {
+        const QString name = QInputDialog::getText(this, "Create Branch", "Branch name:", QLineEdit::Normal, "feature-work", &ok);
+        if (!ok || name.trimmed().isEmpty()) return;
+        if (!store.create(utf8(name.trimmed()), document_, error)) QMessageBox::critical(this, "Project Branches", qstr(error));
+        else appendOutput("Created local branch " + name.trimmed());
+        return;
+    }
+    if (names.isEmpty()) { QMessageBox::information(this, "Project Branches", "No local branches exist yet."); return; }
+    const QString selected = QInputDialog::getItem(this, "Project Branches", "Branch:", names, 0, false, &ok);
+    if (!ok) return;
+    const int index = names.indexOf(selected);
+    if (index < 0) return;
+    const std::string name = branches[static_cast<std::size_t>(index)].name;
+    if (action == "Commit Current State") {
+        if (!store.commit(name, document_, error)) QMessageBox::critical(this, "Project Branches", qstr(error));
+        else appendOutput("Committed snapshot to local branch " + qstr(name));
+    } else if (action == "Checkout Branch") {
+        if (dirty_ && QMessageBox::question(this, "Checkout Branch", "Discard current unsaved changes and checkout this branch?") != QMessageBox::Yes) return;
+        ATDocument branchDocument;
+        if (!store.checkout(name, branchDocument, error)) QMessageBox::critical(this, "Project Branches", qstr(error));
+        else setDocument(std::move(branchDocument), filePath_);
+    } else if (action == "Delete Branch") {
+        if (QMessageBox::question(this, "Delete Branch", "Delete local branch '" + qstr(name) + "'?") != QMessageBox::Yes) return;
+        if (!store.remove(name, error)) QMessageBox::critical(this, "Project Branches", qstr(error));
+        else appendOutput("Deleted local branch " + qstr(name));
+    }
+}
+
+void StudioWindow::captureProjectThumbnail() {
+    if (!viewport_) return;
+    QString suggestion = filePath_.isEmpty() ? QDir::currentPath() + "/AltoriaThumbnail.png" :
+        QFileInfo(filePath_).absolutePath() + "/" + QFileInfo(filePath_).completeBaseName() + ".png";
+    const QString path = QFileDialog::getSaveFileName(this, "Capture Viewport Thumbnail", suggestion, "PNG Image (*.png)");
+    if (path.isEmpty()) return;
+    const QImage image = viewport_->grabFramebuffer();
+    if (image.isNull() || !image.save(path, "PNG")) {
+        QMessageBox::critical(this, "Thumbnail", "The viewport image could not be saved.");
+        return;
+    }
+    appendOutput("Saved viewport thumbnail to " + path);
+}
+
+void StudioWindow::runLocalDedicatedServer() {
+    if (localServerProcess_ && localServerProcess_->state() != QProcess::NotRunning) {
+        localServerProcess_->terminate();
+        if (!localServerProcess_->waitForFinished(3000)) localServerProcess_->kill();
+        appendOutput("Stopped the local dedicated server process.");
+        return;
+    }
+    if (dirty_ && QMessageBox::question(this, "Dedicated Server", "Save the current place before starting the server?") == QMessageBox::Yes) {
+        if (!saveProject()) return;
+    }
+    QString placePath = filePath_;
+    if (placePath.isEmpty() || dirty_) {
+        auto* temporary = new QTemporaryFile(QDir::tempPath() + "/AltoriaPlayServer-XXXXXX.atpf", this);
+        temporary->setAutoRemove(false);
+        if (!temporary->open()) { QMessageBox::critical(this, "Dedicated Server", "Could not create a temporary ATPF file."); temporary->deleteLater(); return; }
+        placePath = temporary->fileName();
+        temporary->close();
+        QString error;
+        if (!writeDocumentFile(placePath, document_, error)) {
+            QMessageBox::critical(this, "Dedicated Server", error); QFile::remove(placePath); temporary->deleteLater(); return;
+        }
+        temporary->deleteLater();
+    }
+    const QString executable = QCoreApplication::applicationDirPath() + "/altoria-game-server.exe";
+    if (!QFileInfo::exists(executable)) {
+        QMessageBox::warning(this, "Dedicated Server", "altoria-game-server.exe was not found beside Studio. Build/package the altoria-game-server target first.");
+        return;
+    }
+    bool ok = false;
+    const int port = QInputDialog::getInt(this, "Dedicated Server", "TCP/ENet port:", 27015, 1, 65535, 1, &ok);
+    if (!ok) return;
+    localServerProcess_ = new QProcess(this);
+    connect(localServerProcess_, &QProcess::readyReadStandardOutput, this, [this]() {
+        appendOutput(QString::fromUtf8(localServerProcess_->readAllStandardOutput()).trimmed());
+    });
+    connect(localServerProcess_, &QProcess::readyReadStandardError, this, [this]() {
+        appendOutput(QString::fromUtf8(localServerProcess_->readAllStandardError()).trimmed());
+    });
+    connect(localServerProcess_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this](int code, QProcess::ExitStatus) { appendOutput(QString("Dedicated server exited with code %1.").arg(code)); });
+    localServerProcess_->start(executable, {"--place", placePath, "--port", QString::number(port)});
+    if (!localServerProcess_->waitForStarted(3000)) {
+        QMessageBox::critical(this, "Dedicated Server", "The dedicated server process could not be started: " + localServerProcess_->errorString());
+        localServerProcess_->deleteLater(); localServerProcess_ = nullptr; return;
+    }
+    appendOutput(QString("Started local dedicated server on port %1 for %2.").arg(port).arg(placePath));
 }
 
 void StudioWindow::createTerrain() {
@@ -1097,18 +2176,221 @@ void StudioWindow::createTerrain() {
     pushUndoState();
     Instance terrain;
     terrain.id = generate_instance_id();
-    terrain.class_name = "Part";
-    terrain.name = "BaseTerrain";
+    terrain.class_name = "Terrain";
+    terrain.name = "Terrain";
     if (auto* workspace = find_service(document_, "Workspace")) terrain.parent_id = workspace->id;
     terrain.transform[13] = -1.0f;
-    terrain.properties["size"] = "128,2,128";
-    terrain.properties["anchored"] = "true";
-    terrain.properties["color"] = "#55784f";
-    terrain.properties["material"] = "Grass";
+    engine::TerrainGrid grid;
+    if (!grid.create(33, 33, 4.0f, 0.0f)) {
+        appendOutput("Could not allocate the terrain heightfield.");
+        return;
+    }
+    grid.apply_to(terrain);
     document_.instances.push_back(std::move(terrain));
     selectedId_ = qstr(document_.instances.back().id);
+    selectedIds_ = {document_.instances.back().id};
     dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
-    appendOutput("Created a 128 × 2 × 128 anchored terrain baseplate.");
+    appendOutput("Created a 33 × 33 editable terrain heightfield. Use Model > Terrain Brush tools to sculpt and paint.");
+}
+
+void StudioWindow::sculptTerrain(const QString& mode) {
+    if (playing_) return;
+    auto it = std::find_if(document_.instances.begin(), document_.instances.end(), [this](const Instance& instance) {
+        return instance.class_name == "Terrain" && (selectedId_.isEmpty() || instance.id == selectedId_.toStdString());
+    });
+    if (it == document_.instances.end()) it = std::find_if(document_.instances.begin(), document_.instances.end(),
+        [](const Instance& instance) { return instance.class_name == "Terrain"; });
+    if (it == document_.instances.end()) {
+        QMessageBox::information(this, "Terrain", "Create a sculptable terrain first.");
+        return;
+    }
+    bool ok = false;
+    const double radius = QInputDialog::getDouble(this, "Terrain Brush", "Brush radius:", 20.0, 1.0, 256.0, 1, &ok);
+    if (!ok) return;
+    const double strength = QInputDialog::getDouble(this, "Terrain Brush", "Brush strength:", 1.5, 0.05, 100.0, 2, &ok);
+    if (!ok) return;
+    const double centerX = QInputDialog::getDouble(this, "Terrain Brush", "Center X (terrain-local):", 0.0, -10000.0, 10000.0, 2, &ok);
+    if (!ok) return;
+    const double centerZ = QInputDialog::getDouble(this, "Terrain Brush", "Center Z (terrain-local):", 0.0, -10000.0, 10000.0, 2, &ok);
+    if (!ok) return;
+    engine::TerrainGrid grid;
+    std::string error;
+    if (!engine::TerrainGrid::from_instance(*it, grid, error)) {
+        QMessageBox::critical(this, "Terrain", qstr(error)); return;
+    }
+    pushUndoState();
+    if (!grid.sculpt(static_cast<float>(centerX), static_cast<float>(centerZ),
+                     static_cast<float>(radius), static_cast<float>(strength), utf8(mode), 0.0f)) {
+        appendOutput("Terrain brush did not change any cells."); return;
+    }
+    grid.apply_to(*it); dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
+    appendOutput(QString("Applied terrain %1 brush at local X=%2, Z=%3.").arg(mode).arg(centerX).arg(centerZ));
+}
+
+void StudioWindow::paintTerrain() {
+    if (playing_) return;
+    auto it = std::find_if(document_.instances.begin(), document_.instances.end(), [this](const Instance& instance) {
+        return instance.class_name == "Terrain" && (selectedId_.isEmpty() || instance.id == selectedId_.toStdString());
+    });
+    if (it == document_.instances.end()) it = std::find_if(document_.instances.begin(), document_.instances.end(),
+        [](const Instance& instance) { return instance.class_name == "Terrain"; });
+    if (it == document_.instances.end()) { QMessageBox::information(this, "Terrain", "Create a sculptable terrain first."); return; }
+    bool ok = false;
+    const QString material = QInputDialog::getItem(this, "Paint Terrain", "Material:",
+        QStringList{"Grass", "Rock", "Sand", "Snow", "Mud", "Water"}, 0, false, &ok);
+    if (!ok) return;
+    const double radius = QInputDialog::getDouble(this, "Paint Terrain", "Brush radius:", 20.0, 1.0, 256.0, 1, &ok);
+    if (!ok) return;
+    const double centerX = QInputDialog::getDouble(this, "Paint Terrain", "Center X (terrain-local):", 0.0, -10000.0, 10000.0, 2, &ok);
+    if (!ok) return;
+    const double centerZ = QInputDialog::getDouble(this, "Paint Terrain", "Center Z (terrain-local):", 0.0, -10000.0, 10000.0, 2, &ok);
+    if (!ok) return;
+    engine::TerrainGrid grid; std::string error;
+    if (!engine::TerrainGrid::from_instance(*it, grid, error)) { QMessageBox::critical(this, "Terrain", qstr(error)); return; }
+    pushUndoState();
+    grid.paint(static_cast<float>(centerX), static_cast<float>(centerZ), static_cast<float>(radius), utf8(material));
+    grid.apply_to(*it); dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
+    appendOutput(QString("Painted terrain material %1 at local X=%2, Z=%3.").arg(material).arg(centerX).arg(centerZ));
+}
+
+void StudioWindow::startTerrainBrush(const QString& mode) {
+    if (playing_ || !viewport_) return;
+    const auto terrain = std::find_if(document_.instances.begin(), document_.instances.end(), [this](const Instance& instance) {
+        return instance.class_name == "Terrain" && (selectedId_.isEmpty() || instance.id == selectedId_.toStdString());
+    });
+    const auto fallback = std::find_if(document_.instances.begin(), document_.instances.end(), [](const Instance& instance) {
+        return instance.class_name == "Terrain";
+    });
+    if (terrain == document_.instances.end() && fallback == document_.instances.end()) {
+        QMessageBox::information(this, "Terrain Brush", "Create a sculptable terrain first."); return;
+    }
+    bool ok = false;
+    const double radius = QInputDialog::getDouble(this, "Interactive Terrain Brush", "Brush radius:", terrainBrushRadius_, 0.5, 512.0, 1, &ok);
+    if (!ok) return;
+    double strength = terrainBrushStrength_;
+    if (mode != "paint") {
+        strength = QInputDialog::getDouble(this, "Interactive Terrain Brush", "Brush strength:", terrainBrushStrength_, 0.01, 100.0, 2, &ok);
+        if (!ok) return;
+    } else {
+        const QString material = QInputDialog::getItem(this, "Interactive Terrain Brush", "Material:",
+            QStringList{"Grass", "Rock", "Sand", "Snow", "Mud", "Water"}, 0, false, &ok);
+        if (!ok) return;
+        terrainBrushMaterial_ = material;
+    }
+    terrainBrushMode_ = mode; terrainBrushRadius_ = static_cast<float>(radius); terrainBrushStrength_ = static_cast<float>(strength);
+    viewport_->setTerrainBrush(true, mode, terrainBrushRadius_);
+    statusBar()->showMessage(QString("Terrain %1 brush active — left-drag to paint/sculpt; choose Model > Stop Terrain Brush to exit.").arg(mode));
+}
+
+void StudioWindow::applyTerrainBrushPoint(float localX, float localZ) {
+    if (playing_ || terrainBrushMode_.isEmpty() || !std::isfinite(localX) || !std::isfinite(localZ)) return;
+    auto it = std::find_if(document_.instances.begin(), document_.instances.end(), [this](const Instance& instance) {
+        return instance.class_name == "Terrain" && (selectedId_.isEmpty() || instance.id == selectedId_.toStdString());
+    });
+    if (it == document_.instances.end()) it = std::find_if(document_.instances.begin(), document_.instances.end(),
+        [](const Instance& instance) { return instance.class_name == "Terrain"; });
+    if (it == document_.instances.end()) return;
+    engine::TerrainGrid grid; std::string error;
+    if (!engine::TerrainGrid::from_instance(*it, grid, error)) { appendOutput(qstr(error)); return; }
+    bool changed = false;
+    if (terrainBrushMode_ == "paint") {
+        changed = grid.paint(localX, localZ, terrainBrushRadius_, utf8(terrainBrushMaterial_));
+    } else {
+        changed = grid.sculpt(localX, localZ, terrainBrushRadius_, terrainBrushStrength_, utf8(terrainBrushMode_), 0.0f);
+    }
+    if (!changed) return;
+    grid.apply_to(*it); terrainStrokeChanged_ = true; dirty_ = true;
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::importSound() {
+#ifndef ALTORIA_HAS_QT_MULTIMEDIA
+    QMessageBox::information(this, "Audio Preview", "This Qt installation does not include Qt Multimedia. Install the Qt Multimedia component and rebuild Studio to enable WAV preview.");
+#else
+    const QString source = QFileDialog::getOpenFileName(this, "Insert WAV Sound", {}, "Wave audio (*.wav)");
+    if (source.isEmpty()) return;
+    const QFileInfo sourceInfo(source);
+    QString storedPath = sourceInfo.absoluteFilePath();
+    if (!filePath_.isEmpty()) {
+        const QString assetDirectory = QFileInfo(filePath_).absolutePath() + "/.altoria_assets/audio";
+        if (!QDir().mkpath(assetDirectory)) {
+            QMessageBox::warning(this, "Insert Sound", "Could not create the project's audio asset directory.");
+            return;
+        }
+        const QString destination = assetDirectory + "/" + sourceInfo.fileName();
+        if (QFileInfo::exists(destination) && !QFile::remove(destination)) {
+            QMessageBox::warning(this, "Insert Sound", "Could not replace the existing audio asset.");
+            return;
+        }
+        if (!QFile::copy(source, destination)) {
+            QMessageBox::warning(this, "Insert Sound", "Could not copy the audio file into the project.");
+            return;
+        }
+        storedPath = QDir(QFileInfo(filePath_).absolutePath()).relativeFilePath(destination);
+    }
+    pushUndoState();
+    Instance sound;
+    sound.class_name = "Sound";
+    sound.name = utf8(sourceInfo.completeBaseName());
+    sound.properties["sound_file"] = utf8(storedPath);
+    sound.properties["volume"] = "0.8";
+    sound.properties["looped"] = "false";
+    auto* service = find_service(document_, "SoundService");
+    std::string error;
+    if (!service || !add_instance(document_, sound, service->id, error)) {
+        QMessageBox::warning(this, "Insert Sound", qstr(error.empty() ? "SoundService is unavailable." : error));
+        return;
+    }
+    selectedId_ = qstr(document_.instances.back().id);
+    selectedIds_ = {selectedId_.toStdString()};
+    if (!previewSound_) previewSound_ = new QSoundEffect(this);
+    previewSound_->setSource(QUrl::fromLocalFile(QFileInfo(storedPath).isAbsolute()
+        ? storedPath : QFileInfo(filePath_).absolutePath() + "/" + storedPath));
+    previewSound_->setVolume(0.8f);
+    previewSound_->play();
+    dirty_ = true;
+    refreshExplorer(); selectionChanged(); updateWindowTitle();
+    appendOutput(QString("Inserted WAV sound asset: %1").arg(storedPath));
+#endif
+}
+
+void StudioWindow::previewSelectedSound() {
+#ifndef ALTORIA_HAS_QT_MULTIMEDIA
+    QMessageBox::information(this, "Audio Preview", "Install Qt Multimedia in your Qt 6.12.1 MSVC kit and rebuild to enable audio preview.");
+#else
+    const auto* sound = selectedInstance();
+    if (!sound || sound->class_name != "Sound") {
+        QMessageBox::information(this, "Audio Preview", "Select a Sound instance in Explorer first.");
+        return;
+    }
+    const auto pathIt = sound->properties.find("sound_file");
+    if (pathIt == sound->properties.end() || pathIt->second.empty()) {
+        QMessageBox::warning(this, "Audio Preview", "The selected Sound has no sound_file asset path.");
+        return;
+    }
+    QString path = qstr(pathIt->second);
+    if (QFileInfo(path).isRelative()) path = QFileInfo(filePath_).absolutePath() + "/" + path;
+    if (!QFileInfo::exists(path)) {
+        QMessageBox::warning(this, "Audio Preview", "Audio file was not found: " + path);
+        return;
+    }
+    if (!previewSound_) previewSound_ = new QSoundEffect(this);
+    bool ok = false;
+    float volume = 0.8f;
+    const auto volumeIt = sound->properties.find("volume");
+    if (volumeIt != sound->properties.end()) {
+        const float candidate = QString::fromStdString(volumeIt->second).toFloat(&ok);
+        if (ok && std::isfinite(candidate)) volume = std::clamp(candidate, 0.0f, 1.0f);
+    }
+    const auto loopIt = sound->properties.find("looped");
+    const bool looped = loopIt != sound->properties.end() && loopIt->second == "true";
+    previewSound_->stop();
+    previewSound_->setSource(QUrl::fromLocalFile(path));
+    previewSound_->setLoopCount(looped ? QSoundEffect::Infinite : 1);
+    previewSound_->setVolume(volume);
+    previewSound_->play();
+    appendOutput("Previewing sound: " + path);
+#endif
 }
 
 void StudioWindow::chooseMaterial() {
@@ -1132,37 +2414,54 @@ void StudioWindow::startPlay() {
     playSnapshot_ = document_;
     playWasDirty_ = dirty_;
 
-    std::vector<std::pair<std::string, std::string>> startupScripts;
+    struct StartupScript { std::string name; std::string source; bool local = false; };
+    std::vector<StartupScript> startupScripts;
     for (const auto& instance : document_.instances) {
         if (instance.class_name != "Script" && instance.class_name != "LocalScript") continue;
         const auto source = instance.properties.find("source");
         if (source != instance.properties.end() && !source->second.empty())
-            startupScripts.emplace_back(instance.name, source->second);
+            startupScripts.push_back({instance.name, source->second, instance.class_name == "LocalScript"});
     }
-    if (!startupScripts.empty()) {
-        const LuauRuntime runtime;
-        for (const auto& script : startupScripts) {
-            const ScriptResult result = runtime.execute(script.second, document_, 2000);
-            appendOutput(QString("--- Play: %1 ---\n%2").arg(qstr(script.first), qstr(result.output)));
-            if (!result.ok && !LuauRuntime::available()) {
-                appendOutput("Luau is not embedded in this build; startup scripts were skipped.");
-                break;
+    // Older ATPF documents may predate RunService. Add its runtime signals for
+    // this session only; Stop restores the captured edit document.
+    if (!find_service(document_, "RunService")) {
+        Instance service;
+        service.class_name = "RunService"; service.name = "RunService";
+        service.properties["service"] = "true";
+        std::string error;
+        if (!add_instance(document_, service, {}, error)) appendOutput("Could not create RunService: " + qstr(error));
+    }
+    if (auto* runService = find_service(document_, "RunService")) {
+        const std::string runServiceId = runService->id;
+        for (const char* signalName : {"Heartbeat", "Stepped", "RenderStepped"}) {
+            const bool exists = std::any_of(document_.instances.begin(), document_.instances.end(), [&](const Instance& item) {
+                return item.parent_id == runServiceId && item.name == signalName && item.class_name == "BindableEvent";
+            });
+            if (!exists) {
+                Instance signal; signal.class_name = "BindableEvent"; signal.name = signalName;
+                signal.properties["engine_signal"] = "true";
+                std::string error;
+                if (!add_instance(document_, signal, runServiceId, error)) appendOutput("Could not create RunService signal: " + qstr(error));
             }
-            if (!result.ok) appendOutput(QString("Startup script '%1' reported an error.").arg(qstr(script.first)));
         }
-        refreshExplorer(); refreshProperties(); refreshViewport();
     }
 
     if (!physicsWorld_) physicsWorld_ = create_physics_world();
     if (!physicsWorld_ || !physicsWorld_->init(PhysicsConfig{})) {
         QMessageBox::critical(this, "Play", "Could not initialize the physics world.");
-        physicsWorld_.reset(); document_ = std::move(playSnapshot_); dirty_ = playWasDirty_;
+        physicsWorld_.reset();
+        serverLuauSession_.reset(); clientLuauSession_.reset();
+        document_ = std::move(playSnapshot_); dirty_ = playWasDirty_;
         refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
         return;
     }
     playBodies_.clear();
+    playCharacters_.clear(); playAnimationClock_.clear(); playCharacterRestPose_.clear();
     for (const auto& instance : document_.instances) {
         if (instance.class_name != "Part" && instance.class_name != "MeshPart" && instance.class_name != "SpawnLocation") continue;
+        // The current R15 placeholder rig is a visual assembly; do not let its
+        // individual body-part proxies fall independently in the box physics world.
+        if (instance.properties.count("body_part")) continue;
         RigidBodyDesc body;
         const auto anchoredIt = instance.properties.find("anchored");
         const bool anchored = anchoredIt != instance.properties.end() && anchoredIt->second == "true";
@@ -1182,14 +2481,78 @@ void StudioWindow::startPlay() {
         if (id != kInvalidBody) playBodies_.emplace_back(instance.id, id);
     }
     playing_ = true;
+    pressedPlayKeys_.clear();
+    playVerticalVelocity_.clear();
+
+    // Provide the Play session with a local Player before Luau VMs are built,
+    // so client scripts can inspect Players.LocalPlayer.Character at startup.
+    if (Instance* playersService = find_service(document_, "Players")) {
+        const std::string playersServiceId = playersService->id;
+        Instance player;
+        player.class_name = "Player";
+        player.name = "LocalPlayer";
+        player.properties["local_player"] = "true";
+        player.properties["user_id"] = "0";
+        player.properties["display_name"] = "Player";
+        std::string playerError;
+        if (add_instance(document_, player, playersServiceId, playerError)) {
+            Instance characterAdded;
+            characterAdded.class_name = "BindableEvent";
+            characterAdded.name = "CharacterAdded";
+            characterAdded.properties["engine_signal"] = "true";
+            if (!add_instance(document_, characterAdded, player.id, playerError))
+                appendOutput("Could not create Player.CharacterAdded: " + qstr(playerError));
+        } else {
+            appendOutput("Could not create local Player: " + qstr(playerError));
+        }
+    }
+
+    QJsonObject defaultAppearance;
+    defaultAppearance.insert("user_id", 0);
+    defaultAppearance.insert("display_name", "Player");
+    defaultAppearance.insert("body_colors", QJsonObject{
+        {"head", "#F2C9A5"}, {"torso", "#F2C9A5"},
+        {"left_arm", "#F2C9A5"}, {"right_arm", "#F2C9A5"},
+        {"left_leg", "#334B78"}, {"right_leg", "#334B78"}
+    });
+    defaultAppearance.insert("items", QJsonArray{});
+    insertAvatarFromAppearance(defaultAppearance, true);
+
+    if (LuauRuntime::available()) {
+        serverLuauSession_ = std::make_unique<LuauPlaySession>();
+        clientLuauSession_ = std::make_unique<LuauPlaySession>();
+        std::string error;
+        if (!serverLuauSession_->begin(document_, LuauScriptContext::Server, 4, error)) {
+            appendOutput("Server Luau VM could not start: " + qstr(error));
+            serverLuauSession_.reset();
+        }
+        if (!clientLuauSession_->begin(document_, LuauScriptContext::Client, 4, error)) {
+            appendOutput("Client Luau VM could not start: " + qstr(error));
+            clientLuauSession_.reset();
+        }
+        for (const auto& script : startupScripts) {
+            LuauPlaySession* session = script.local ? clientLuauSession_.get() : serverLuauSession_.get();
+            if (!session) continue;
+            const ScriptResult result = session->start_script(script.name, script.source);
+            appendOutput(QString("--- Play %1: %2 ---\n%3")
+                .arg(script.local ? "Client" : "Server", qstr(script.name), qstr(result.output)));
+            if (!result.ok) appendOutput(QString("Startup script '%1' reported a Luau error.").arg(qstr(script.name)));
+        }
+        refreshExplorer(); refreshProperties(); refreshViewport();
+    } else if (!startupScripts.empty()) {
+        appendOutput("Luau is not embedded in this build; Script and LocalScript execution is disabled.");
+    }
+    if (!qstr(altoria::load_studio_token()).isEmpty()) fetchMyAvatar(true);
     playTimer_->start();
-    statusBar()->showMessage(QString("Playing — physics backend: %1").arg(physicsWorld_->backend_name()));
-    appendOutput(QString("Play started (%1 physics bodies). Changes are discarded when Stop is pressed.").arg(playBodies_.size()));
+    if (viewport_) viewport_->setFocus();
+    statusBar()->showMessage(QString("Playing — physics backend: %1 — WASD to move, Space to jump").arg(physicsWorld_->backend_name()));
+    appendOutput(QString("Play started (%1 physics bodies). WASD moves the R15 test character; Space jumps. Changes are discarded when Stop is pressed.").arg(playBodies_.size()));
 }
 
 void StudioWindow::stepPlay() {
     if (!playing_ || !physicsWorld_) return;
-    physicsWorld_->step(1.0f / 60.0f);
+    constexpr float dt = 1.0f / 60.0f;
+    physicsWorld_->step(dt);
     for (const auto& entry : playBodies_) {
         Instance* instance = find_instance(document_, entry.first);
         if (!instance) continue;
@@ -1197,6 +2560,116 @@ void StudioWindow::stepPlay() {
         instance->transform[12] = transform.position.x;
         instance->transform[13] = transform.position.y;
         instance->transform[14] = transform.position.z;
+    }
+
+    constexpr float groundRootY = 3.2f;
+    for (const auto& humanoid : document_.instances) {
+        if (humanoid.class_name != "Humanoid" || humanoid.parent_id.empty()) continue;
+        auto controllerIt = playCharacters_.find(humanoid.parent_id);
+        if (controllerIt == playCharacters_.end()) continue;
+        auto& controller = controllerIt->second;
+        engine::CharacterInput input;
+        if (pressedPlayKeys_.count(Qt::Key_A)) input.move_x -= 1.0f;
+        if (pressedPlayKeys_.count(Qt::Key_D)) input.move_x += 1.0f;
+        if (pressedPlayKeys_.count(Qt::Key_W)) input.move_z -= 1.0f;
+        if (pressedPlayKeys_.count(Qt::Key_S)) input.move_z += 1.0f;
+        input.jump = pressedPlayKeys_.count(Qt::Key_Space) != 0;
+        const auto before = controller.motion();
+        controller.step(dt, input, groundRootY);
+        const auto& motion = controller.motion();
+        auto health = document_.instances.end();
+        for (auto it = document_.instances.begin(); it != document_.instances.end(); ++it) {
+            if (it->class_name == "Humanoid" && it->parent_id == humanoid.parent_id) { health = it; break; }
+        }
+        if (health != document_.instances.end()) {
+            health->properties["health"] = QString::number(controller.health(), 'f', 1).toStdString();
+            const char* state = motion.state == engine::HumanoidState::Idle ? "Idle" :
+                motion.state == engine::HumanoidState::Running ? "Running" :
+                motion.state == engine::HumanoidState::Jumping ? "Jumping" :
+                motion.state == engine::HumanoidState::Falling ? "Falling" : "Dead";
+            health->properties["state"] = state;
+        }
+        const float dx = motion.x - before.x;
+        const float dy = motion.y - before.y;
+        const float dz = motion.z - before.z;
+        const float phase = (playAnimationClock_[humanoid.parent_id] += dt *
+            (motion.state == engine::HumanoidState::Running ? 8.0f : 2.0f));
+        const float swing = motion.state == engine::HumanoidState::Running ? std::sin(phase) * 0.36f :
+            (motion.state == engine::HumanoidState::Jumping ? 0.24f : 0.0f);
+        for (auto& bodyPart : document_.instances) {
+            if (bodyPart.parent_id != humanoid.parent_id || bodyPart.class_name != "Part") continue;
+            const auto partName = bodyPart.properties.find("body_part");
+            if (partName == bodyPart.properties.end()) continue;
+            const auto baseModel = playCharacterRestPose_.find(humanoid.parent_id);
+            if (baseModel == playCharacterRestPose_.end()) continue;
+            const auto base = baseModel->second.find(partName->second);
+            if (base == baseModel->second.end()) continue;
+            float zOffset = 0.0f;
+            float yOffset = 0.0f;
+            if (partName->second == "LeftUpperArm" || partName->second == "LeftLowerArm") zOffset = swing;
+            else if (partName->second == "RightUpperArm" || partName->second == "RightLowerArm") zOffset = -swing;
+            else if (partName->second == "LeftUpperLeg" || partName->second == "LeftLowerLeg") zOffset = -swing * 0.7f;
+            else if (partName->second == "RightUpperLeg" || partName->second == "RightLowerLeg") zOffset = swing * 0.7f;
+            if (motion.state == engine::HumanoidState::Jumping) yOffset = 0.08f;
+            bodyPart.transform[12] = motion.x + base->second[0];
+            bodyPart.transform[13] = motion.y + (base->second[1] - groundRootY) + yOffset;
+            bodyPart.transform[14] = motion.z + base->second[2] + zOffset;
+            if (motion.state == engine::HumanoidState::Dead) bodyPart.properties["color"] = "#777777";
+        }
+        // Motor6D.Transform carries the same procedural pose for scripts/tools that inspect the rig.
+        for (auto& joint : document_.instances) {
+            if (joint.class_name != "Motor6D" || joint.parent_id != humanoid.parent_id) continue;
+            float angle = 0.0f;
+            if (joint.name.find("LeftShoulder") != std::string::npos || joint.name.find("LeftHip") != std::string::npos) angle = swing;
+            if (joint.name.find("RightShoulder") != std::string::npos || joint.name.find("RightHip") != std::string::npos) angle = -swing;
+            joint.properties["transform"] = "0,0," + std::to_string(angle);
+        }
+        for (auto& accessory : document_.instances) {
+            if (accessory.class_name == "MeshPart" && accessory.parent_id.size() > 0) {
+                const auto placeholder = accessory.properties.find("accessory_placeholder");
+                if (placeholder != accessory.properties.end() && placeholder->second == "true") {
+                    accessory.transform[12] = motion.x;
+                    accessory.transform[13] = motion.y + 2.7f;
+                    accessory.transform[14] = motion.z;
+                }
+            }
+        }
+        Instance* rootPart = nullptr;
+        for (auto& candidate : document_.instances) {
+            if (candidate.parent_id == humanoid.parent_id && candidate.name == "HumanoidRootPart") { rootPart = &candidate; break; }
+        }
+        if (rootPart) {
+            rootPart->transform[12] = motion.x;
+            rootPart->transform[13] = motion.y;
+            rootPart->transform[14] = motion.z;
+        }
+        if (viewport_) viewport_->setCameraTarget(QVector3D(motion.x, motion.y + 1.0f, motion.z));
+    }
+    auto drainSession = [this](const char* label, const ScriptResult& result) {
+        if (!result.output.empty()) appendOutput(QString("[%1] %2").arg(QString::fromLatin1(label), qstr(result.output)));
+    };
+    if (serverLuauSession_ && serverLuauSession_->running()) {
+        drainSession("Server Luau", serverLuauSession_->step(dt));
+    }
+    if (clientLuauSession_ && clientLuauSession_->running()) {
+        drainSession("Client Luau", clientLuauSession_->step(dt));
+    }
+    if (auto* runService = find_service(document_, "RunService")) {
+        const std::string serviceId = runService->id;
+        std::map<std::string, std::string> signalIds;
+        for (const auto& signal : document_.instances) {
+            if (signal.parent_id == serviceId && signal.class_name == "BindableEvent")
+                signalIds[signal.name] = signal.id;
+        }
+        const auto fire = [&](LuauPlaySession* session, const char* signalName) {
+            const auto signal = signalIds.find(signalName);
+            if (session && signal != signalIds.end())
+                drainSession("RunService", session->fire_event(signal->second, dt));
+        };
+        fire(serverLuauSession_.get(), "Heartbeat");
+        fire(serverLuauSession_.get(), "Stepped");
+        fire(clientLuauSession_.get(), "Heartbeat");
+        fire(clientLuauSession_.get(), "RenderStepped");
     }
     refreshViewport();
 }
@@ -1207,12 +2680,26 @@ void StudioWindow::stopPlay() {
     if (physicsWorld_) physicsWorld_->shutdown();
     physicsWorld_.reset();
     playBodies_.clear();
+    pressedPlayKeys_.clear();
+    playVerticalVelocity_.clear();
+    playCharacters_.clear(); playAnimationClock_.clear(); playCharacterRestPose_.clear();
+    serverLuauSession_.reset(); clientLuauSession_.reset();
     document_ = std::move(playSnapshot_);
     playing_ = false;
     dirty_ = playWasDirty_;
     refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
     statusBar()->showMessage("Simulation stopped — editor document restored.", 4000);
     appendOutput("Play stopped. Runtime transforms were discarded; the edit-time place was restored.");
+}
+
+void StudioWindow::autoSaveNow() {
+    if (!recoveryStore_ || !dirty_ || playing_) return;
+    std::string storedPath, error;
+    if (!recoveryStore_->save("active-session", document_, storedPath, error)) {
+        appendOutput("Autosave failed: " + qstr(error));
+        return;
+    }
+    statusBar()->showMessage("Autosaved recovery snapshot.", 2500);
 }
 
 void StudioWindow::saveLocalVersion() {
@@ -1228,6 +2715,10 @@ void StudioWindow::saveLocalVersion() {
 
 void StudioWindow::refreshExplorer() {
     if (!explorer_) return;
+    if (!selectedId_.isEmpty() && !selectedIds_.count(selectedId_.toStdString())) {
+        if (selectedIds_.empty()) selectedIds_.insert(selectedId_.toStdString());
+        else selectedId_ = qstr(*selectedIds_.begin());
+    }
     const QSignalBlocker blocker(explorer_);
     explorer_->clear();
     auto* root = new QTreeWidgetItem(explorer_, {"DataModel"});
@@ -1253,6 +2744,7 @@ void StudioWindow::refreshExplorer() {
         if (it->second->text(0).isEmpty()) continue;
         it->second->setExpanded(true);
         if (qstr(it->first) == selectedId_) explorer_->setCurrentItem(it->second);
+        if (selectedIds_.count(it->first) != 0) it->second->setSelected(true);
     }
 }
 
@@ -1261,7 +2753,11 @@ void StudioWindow::refreshProperties() {
     const QSignalBlocker blocker(properties_);
     const auto* instance = selectedInstance();
     properties_->clearContents();
-    properties_->setRowCount(instance ? 6 : 0);
+    const bool isHumanoid = instance && instance->class_name == "Humanoid";
+    const bool isSound = instance && instance->class_name == "Sound";
+    const bool hasPbr = instance && (instance->class_name == "Part" || instance->class_name == "MeshPart" ||
+        instance->class_name == "Terrain" || instance->class_name == "SpawnLocation");
+    properties_->setRowCount(instance ? (isHumanoid ? 12 : (isSound || hasPbr ? 8 : 6)) : 0);
     if (!instance) return;
 
     QStringList size = parseVector(qstr(instance->properties.count("size") ? instance->properties.at("size") : "4,1,2"));
@@ -1271,9 +2767,25 @@ void StudioWindow::refreshProperties() {
     const QString sizeText = size[0] + ", " + size[1] + ", " + size[2];
     const QString anchored = qstr(instance->properties.count("anchored") ? instance->properties.at("anchored") : "false");
     const QString material = qstr(instance->properties.count("material") ? instance->properties.at("material") : "Plastic");
-    const QString values[] = {qstr(instance->name), qstr(instance->class_name), position, sizeText, anchored, material};
-    const QString labels[] = {"Name", "ClassName", "Position", "Size", "Anchored", "Material"};
-    for (int row = 0; row < 6; ++row) {
+    QStringList labels = {"Name", "ClassName", "Position", "Size", "Anchored", "Material"};
+    QStringList values = {qstr(instance->name), qstr(instance->class_name), position, sizeText, anchored, material};
+    const auto propertyValue = [instance](const char* key, const char* fallback) {
+        const auto it = instance->properties.find(key);
+        return it == instance->properties.end() ? QString::fromLatin1(fallback) : qstr(it->second);
+    };
+    if (isHumanoid) {
+        labels << "Health" << "MaxHealth" << "WalkSpeed" << "JumpPower" << "Metallic" << "Roughness";
+        values << propertyValue("health", "100") << propertyValue("max_health", "100")
+               << propertyValue("walk_speed", "16") << propertyValue("jump_power", "50")
+               << propertyValue("metallic", "0.0") << propertyValue("roughness", "0.65");
+    } else if (isSound) {
+        labels << "Volume" << "Looped";
+        values << propertyValue("volume", "0.8") << propertyValue("looped", "false");
+    } else if (hasPbr) {
+        labels << "Metallic" << "Roughness";
+        values << propertyValue("metallic", "0.0") << propertyValue("roughness", "0.65");
+    }
+    for (int row = 0; row < labels.size(); ++row) {
         auto* name = new QTableWidgetItem(labels[row]);
         name->setFlags(name->flags() & ~Qt::ItemIsEditable);
         auto* value = new QTableWidgetItem(values[row]);
@@ -1286,7 +2798,8 @@ void StudioWindow::refreshProperties() {
 void StudioWindow::refreshViewport() {
     if (!viewport_) return;
     viewport_->setDocument(&document_);
-    viewport_->setSelectedId(selectedId_);
+    viewport_->setSelectedIds(selectedIds_, selectedId_);
+    viewport_->setSnapSettings(snapSettings_);
     viewport_->update();
 }
 
@@ -1332,6 +2845,30 @@ void StudioWindow::propertyChanged(int row, int column) {
         static const QSet<QString> materials = {"Plastic", "Wood", "Metal", "Grass", "Concrete", "Glass", "Neon", "Fabric", "Custom"};
         if (!materials.contains(value.trimmed())) { refreshProperties(); return; }
         instance->properties["material"] = utf8(value.trimmed());
+    } else if (row >= 6 && row <= 9 && instance->class_name == "Humanoid") {
+        bool ok = false;
+        const double number = value.trimmed().toDouble(&ok);
+        if (!ok || !std::isfinite(number) || number < 0.0 || number > 100000.0) { refreshProperties(); return; }
+        static const char* keys[] = {"health", "max_health", "walk_speed", "jump_power"};
+        instance->properties[keys[row - 6]] = utf8(QString::number(number));
+    } else if (instance->class_name == "Sound" && row == 6) {
+        bool ok = false;
+        const double number = value.trimmed().toDouble(&ok);
+        if (!ok || !std::isfinite(number) || number < 0.0 || number > 1.0) { refreshProperties(); return; }
+        instance->properties["volume"] = utf8(QString::number(number));
+    } else if (instance->class_name == "Sound" && row == 7) {
+        const QString normalized = value.trimmed().toLower();
+        if (normalized != "true" && normalized != "false") { refreshProperties(); return; }
+        instance->properties["looped"] = utf8(normalized);
+    } else if ((instance->class_name == "Humanoid" && row >= 10 && row <= 11) ||
+               ((instance->class_name == "Part" || instance->class_name == "MeshPart" ||
+                 instance->class_name == "Terrain" || instance->class_name == "SpawnLocation") && row >= 6 && row <= 7)) {
+        bool ok = false;
+        const double number = value.trimmed().toDouble(&ok);
+        if (!ok || !std::isfinite(number)) { refreshProperties(); return; }
+        const bool metallic = (instance->class_name == "Humanoid" ? row == 10 : row == 6);
+        if (number < 0.0 || number > 1.0) { refreshProperties(); return; }
+        instance->properties[metallic ? "metallic" : "roughness"] = utf8(QString::number(number));
     }
     instance->properties_json.clear();
     dirty_ = true;
@@ -1364,13 +2901,33 @@ void StudioWindow::appendOutput(const QString& text) {
 }
 
 bool StudioWindow::ensurePlatformClient() {
-    QString token = qstr(altoria::load_studio_token());
-    if (token.isEmpty()) {
-        loginToPlatform();
-        token = qstr(altoria::load_studio_token());
+    if (platform_ && platform_->isAuthenticated()) return true;
+
+    apiBase_ = apiBaseUrl();
+    std::string tokenValue = altoria::load_studio_token();
+    if (!tokenValue.empty()) {
+        const auto session = altoria::studio_me(utf8(apiBase_), tokenValue);
+        if (session.ok) {
+            platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(tokenValue));
+            return true;
+        }
+        if (session.http_status == 401) {
+            std::string clearError;
+            if (!altoria::clear_studio_token(clearError))
+                appendOutput("The saved AltoriaPlay session expired, and its local credential could not be cleared: " + qstr(clearError));
+            tokenValue.clear();
+        } else {
+            QMessageBox::warning(this, "AltoriaPlay connection unavailable",
+                QString("Studio could not validate the saved session.\nHTTP %1\nAPI: %2\n%3")
+                    .arg(session.http_status).arg(apiBase_, qstr(session.body)));
+            return false;
+        }
     }
-    if (token.isEmpty()) return false;
-    if (!platform_) platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, token);
+
+    loginToPlatform();
+    tokenValue = altoria::load_studio_token();
+    if (tokenValue.empty()) return false;
+    platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(tokenValue));
     return true;
 }
 
@@ -1380,29 +2937,84 @@ QString StudioWindow::apiBaseUrl() const {
 }
 
 void StudioWindow::loginToPlatform() {
-    const QString username = QInputDialog::getText(this, "AltoriaPlay Sign In", "Username or email:");
-    if (username.isEmpty()) return;
-    const QString password = QInputDialog::getText(this, "AltoriaPlay Sign In", "Password:", QLineEdit::Password);
+    const QString enteredIdentity = QInputDialog::getText(
+        this, "AltoriaPlay Sign In", "Username or email:", QLineEdit::Normal).trimmed();
+    if (enteredIdentity.isEmpty()) return;
+    // Do not trim the password: leading/trailing spaces may be part of it.
+    const QString password = QInputDialog::getText(
+        this, "AltoriaPlay Sign In", "Password:", QLineEdit::Password);
     if (password.isEmpty()) return;
+
     apiBase_ = apiBaseUrl();
     std::string securityError;
     if (!altoria::secure_api_base(utf8(apiBase_), securityError)) {
         QMessageBox::critical(this, "Invalid API URL", qstr(securityError));
         return;
     }
-    const auto result = altoria::studio_login(utf8(apiBase_), utf8(username), utf8(password));
+
+    const auto result = altoria::studio_login(utf8(apiBase_), utf8(enteredIdentity), utf8(password));
     if (!result.ok || result.token.empty()) {
-        QMessageBox::critical(this, "Sign in failed", QString("HTTP %1\n%2").arg(result.http_status).arg(qstr(result.body)));
+        const QString explanation = result.http_status == 401
+            ? "The API rejected this username/email and password. Verify that Studio is using the same API host as your working curl request."
+            : "Studio could not complete authentication with the API.";
+        QMessageBox::critical(this, "Sign in failed",
+            QString("%1\nHTTP %2\nAPI: %3\n%4")
+                .arg(explanation).arg(result.http_status).arg(apiBase_, qstr(result.body)));
         return;
     }
+
+    // Confirm that the returned bearer token is valid before persisting it. This
+    // also distinguishes a login response-contract mismatch from bad credentials.
+    const auto verified = altoria::studio_me(utf8(apiBase_), result.token);
+    if (!verified.ok) {
+        QMessageBox::critical(this, "Session verification failed",
+            QString("The login endpoint returned a token, but /auth/me did not accept it.\nHTTP %1\nAPI: %2\n%3")
+                .arg(verified.http_status).arg(apiBase_, qstr(verified.body)));
+        return;
+    }
+
     std::string saveError;
     if (!altoria::save_studio_token(result.token, saveError)) {
         QMessageBox::critical(this, "Could not save session", qstr(saveError));
         return;
     }
     platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(result.token));
-    appendOutput("Signed in to AltoriaPlay.");
+
+    // The API keeps the legacy presence route for Studio compatibility. Login
+    // remains successful even if presence tracking is temporarily unavailable.
+    const auto presence = altoria::studio_set_presence(utf8(apiBase_), result.token, 2);
+    appendOutput(presence.ok
+        ? "Signed in to AltoriaPlay; Studio presence updated."
+        : "Signed in to AltoriaPlay, but Studio presence could not be updated: " + qstr(presence.body));
     statusBar()->showMessage("Signed in to AltoriaPlay", 4000);
+}
+
+void StudioWindow::logoutFromPlatform() {
+    const std::string token = altoria::load_studio_token();
+    if (token.empty()) {
+        platform_.reset();
+        QMessageBox::information(this, "AltoriaPlay", "There is no saved Studio session.");
+        return;
+    }
+
+    const auto result = altoria::studio_logout(utf8(apiBaseUrl()), token);
+    if (!result.ok && result.http_status != 401) {
+        const auto choice = QMessageBox::question(
+            this, "Sign out", 
+            QString("The API could not revoke the current session.\nHTTP %1\n%2\n\nClear the session from this computer anyway? The server-side token may remain active until it expires.")
+                .arg(result.http_status).arg(qstr(result.body)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (choice != QMessageBox::Yes) return;
+    }
+
+    std::string clearError;
+    if (!altoria::clear_studio_token(clearError)) {
+        QMessageBox::critical(this, "Sign out failed", qstr(clearError));
+        return;
+    }
+    platform_.reset();
+    appendOutput(result.ok ? "Signed out of AltoriaPlay." : "Cleared the local AltoriaPlay session; the remote token may still be active.");
+    statusBar()->showMessage("Signed out of AltoriaPlay", 4000);
 }
 
 void StudioWindow::createOnlineGame() {
@@ -1951,6 +3563,9 @@ void StudioWindow::manageDevelopmentAssets() {
             .arg(entry.name, entry.type, entry.format, entry.visibility).arg(entry.id));
         auto* editButton = actionBox.addButton("Edit metadata", QMessageBox::AcceptRole);
         auto* downloadButton = actionBox.addButton("Download", QMessageBox::ActionRole);
+        auto* localVersionsButton = actionBox.addButton("Local versions", QMessageBox::ActionRole);
+        auto* cloudVersionsButton = actionBox.addButton("Cloud versions", QMessageBox::ActionRole);
+        auto* createCloudVersionButton = actionBox.addButton("Upload new version...", QMessageBox::ActionRole);
         auto* deleteButton = actionBox.addButton("Delete", QMessageBox::DestructiveRole);
         actionBox.addButton(QMessageBox::Close);
         actionBox.exec();
@@ -1983,6 +3598,66 @@ void StudioWindow::manageDevelopmentAssets() {
                 else { appendOutput(QString("Deleted development asset #%1 (%2).").arg(entry.id).arg(entry.name));
                        QMessageBox::information(this, "Asset Deleted", "The development asset was deleted."); }
             });
+        } else if (actionBox.clickedButton() == localVersionsButton) {
+            manageLocalAssetVersions(entry.id);
+        } else if (actionBox.clickedButton() == createCloudVersionButton) {
+            const QString filePath = QFileDialog::getOpenFileName(this, "Choose replacement asset payload", {},
+                QString("*.") + (entry.format.isEmpty() ? "*" : entry.format.toLower()) + ";;All files (*.*)");
+            if (filePath.isEmpty()) return;
+            QFile source(filePath);
+            if (!source.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Upload New Version", "Could not read the selected asset file."); return; }
+            const QByteArray payload = source.readAll();
+            if (payload.isEmpty()) { QMessageBox::warning(this, "Upload New Version", "The selected asset file is empty."); return; }
+            uploadDevelopmentAssetBytes(entry.name, entry.description, entry.type, entry.format,
+                                        entry.visibility, payload, entry.id);
+        } else if (actionBox.clickedButton() == cloudVersionsButton) {
+            QNetworkReply* versionsReply = platform_->listDevelopmentAssetVersions(entry.id);
+            connect(versionsReply, &QNetworkReply::finished, this, [this, versionsReply, entry]() {
+                const QByteArray body = versionsReply->readAll();
+                const QString error = replyError(versionsReply, body);
+                versionsReply->deleteLater();
+                if (!error.isEmpty()) { QMessageBox::critical(this, "Cloud Asset Versions", error); return; }
+                const QJsonValue value = apiResponseData(body);
+                if (!value.isArray() || value.toArray().isEmpty()) {
+                    QMessageBox::information(this, "Cloud Asset Versions", "No cloud versions were returned for this asset."); return;
+                }
+                const QJsonArray rows = value.toArray();
+                QStringList labels;
+                QList<qint64> ids;
+                for (const QJsonValue& row : rows) {
+                    const QJsonObject version = row.toObject();
+                    const qint64 id = version.value("id").toVariant().toLongLong();
+                    const int number = version.value("version_number").toInt();
+                    if (id <= 0) continue;
+                    ids.push_back(id);
+                    labels.push_back(QString("Version %1 · %2 bytes · %3")
+                        .arg(number).arg(version.value("bytes").toVariant().toLongLong())
+                        .arg(version.value("comment").toString()));
+                }
+                if (labels.isEmpty()) { QMessageBox::information(this, "Cloud Asset Versions", "No valid versions found."); return; }
+                bool accepted = false;
+                const QString selectedVersion = QInputDialog::getItem(this, "Cloud Asset Versions", "Choose a version to download:", labels, 0, false, &accepted);
+                if (!accepted) return;
+                const int index = labels.indexOf(selectedVersion);
+                if (index < 0 || index >= ids.size()) return;
+                const qint64 selectedVersionId = ids[index];
+                QNetworkReply* versionDownload = platform_->downloadDevelopmentAssetVersion(entry.id, selectedVersionId);
+                connect(versionDownload, &QNetworkReply::finished, this, [this, versionDownload, entry, selectedVersionId]() {
+                    const QByteArray data = versionDownload->readAll();
+                    const QString downloadError = replyError(versionDownload, data);
+                    versionDownload->deleteLater();
+                    if (!downloadError.isEmpty()) { QMessageBox::critical(this, "Version download failed", downloadError); return; }
+                    const QString suffix = entry.format.isEmpty() ? "bin" : entry.format.toLower();
+                    const QString path = QFileDialog::getSaveFileName(this, "Save Cloud Asset Version",
+                        entry.name + "-version-" + QString::number(selectedVersionId) + "." + suffix, "All files (*.*)");
+                    if (path.isEmpty()) return;
+                    QSaveFile file(path);
+                    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+                        QMessageBox::critical(this, "Version download failed", "Could not atomically save the selected version."); return;
+                    }
+                    appendOutput(QString("Downloaded cloud version %1 for development asset #%2 to %3.").arg(selectedVersionId).arg(entry.id).arg(path));
+                });
+            });
         } else if (actionBox.clickedButton() == downloadButton) {
             QNetworkReply* download = platform_->downloadDevelopmentAsset(entry.id);
             connect(download, &QNetworkReply::finished, this, [this, download, entry]() {
@@ -1994,13 +3669,161 @@ void StudioWindow::manageDevelopmentAssets() {
                 const QString path = QFileDialog::getSaveFileName(this, "Save Development Asset", entry.name + "." + suffix,
                     "All files (*.*)");
                 if (path.isEmpty()) return;
-                QFile file(path);
-                if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size()) {
-                    QMessageBox::critical(this, "Asset download failed", "Could not write the asset to disk."); return;
+                QString appDataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+                if (appDataRoot.isEmpty()) appDataRoot = QDir::homePath() + "/.altoriaplay";
+                const QString versionRoot = appDataRoot + "/asset_versions";
+                platform::AssetVersionStore versions(nativePath(versionRoot));
+                if (QFileInfo::exists(path)) {
+                    std::string stored, versionError;
+                    if (!versions.snapshot(entry.id, nativePath(path), stored, versionError)) {
+                        QMessageBox::critical(this, "Asset download failed",
+                            "Could not preserve the previous local file: " + qstr(versionError));
+                        return;
+                    }
+                    appendOutput("Saved previous asset file as local version: " + qstr(stored));
+                }
+                QSaveFile file(path);
+                if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+                    QMessageBox::critical(this, "Asset download failed", "Could not atomically write the asset to disk."); return;
                 }
                 appendOutput(QString("Downloaded development asset #%1 to %2.").arg(entry.id).arg(path));
             });
         }
+    });
+}
+
+void StudioWindow::manageLocalAssetVersions(qint64 assetId) {
+    QString appDataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (appDataRoot.isEmpty()) appDataRoot = QDir::homePath() + "/.altoriaplay";
+    const QString versionRoot = appDataRoot + "/asset_versions";
+    platform::AssetVersionStore store(nativePath(versionRoot));
+    std::string error;
+    const auto versions = store.list(assetId, error);
+    if (!error.empty()) { QMessageBox::critical(this, "Local Asset Versions", qstr(error)); return; }
+    if (versions.empty()) {
+        QMessageBox::information(this, "Local Asset Versions",
+            "No local snapshots exist for this asset yet. A snapshot is created automatically before an existing downloaded file is replaced.");
+        return;
+    }
+    QStringList labels;
+    for (const auto& version : versions)
+        labels.push_back(QString("%1  (%2 bytes)").arg(qstr(version.file_name)).arg(static_cast<qulonglong>(version.size_bytes)));
+    bool ok = false;
+    const QString selected = QInputDialog::getItem(this, "Local Asset Versions", "Choose a local version to restore:", labels, 0, false, &ok);
+    if (!ok) return;
+    const int index = labels.indexOf(selected);
+    if (index < 0) return;
+    const auto& version = versions[static_cast<std::size_t>(index)];
+    const QString suggestion = qstr(version.file_name);
+    const QString destination = QFileDialog::getSaveFileName(this, "Restore Asset Version", suggestion, "All files (*.*)");
+    if (destination.isEmpty()) return;
+    if (!store.restore(assetId, version.stored_path, nativePath(destination), error)) {
+        QMessageBox::critical(this, "Restore Asset Version", qstr(error)); return;
+    }
+    appendOutput(QString("Restored local version of asset #%1 to %2.").arg(assetId).arg(destination));
+    QMessageBox::information(this, "Asset Version Restored", "The selected local asset snapshot was restored.");
+}
+
+void StudioWindow::uploadDevelopmentAssetBytes(const QString& name, const QString& description,
+                                                   const QString& assetType, const QString& format,
+                                                   const QString& visibility, const QByteArray& bytes,
+                                                   qint64 targetAssetId) {
+    if (!ensurePlatformClient()) return;
+    if (bytes.isEmpty()) { QMessageBox::warning(this, "Asset Upload", "The asset payload is empty."); return; }
+    constexpr qint64 preferredChunkSize = 1024 * 1024;
+    const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    statusBar()->showMessage(targetAssetId > 0 ? "Creating resumable asset-version upload..." : "Creating resumable asset upload session...");
+    QNetworkReply* sessionReply = platform_->createAssetUploadSession(name, description, assetType, format,
+        visibility, bytes.size(), preferredChunkSize, QString::fromLatin1(digest), targetAssetId);
+    connect(sessionReply, &QNetworkReply::finished, this, [this, sessionReply, bytes, name, targetAssetId]() {
+        const QByteArray body = sessionReply->readAll();
+        const QString sessionError = replyError(sessionReply, body);
+        sessionReply->deleteLater();
+        if (!sessionError.isEmpty()) { statusBar()->clearMessage(); QMessageBox::critical(this, "Asset upload failed", sessionError); return; }
+        const QJsonObject session = apiResponseData(body).toObject();
+        const QString uploadId = session.value("upload_id").toString();
+        const qint64 chunkSize = session.value("chunk_size").toVariant().toLongLong();
+        if (uploadId.isEmpty() || chunkSize < 64 * 1024) {
+            statusBar()->clearMessage(); QMessageBox::critical(this, "Asset upload failed", "The platform returned an invalid upload session."); return;
+        }
+        auto payload = std::make_shared<QByteArray>(bytes);
+        auto nextIndex = std::make_shared<qint64>(0);
+        const qint64 chunkCount = (payload->size() + chunkSize - 1) / chunkSize;
+        auto sender = std::make_shared<std::function<void()>>();
+        auto cancelSession = std::make_shared<std::function<void()>>();
+        *cancelSession = [this, uploadId]() {
+            QNetworkReply* cancelReply = platform_->cancelAssetUpload(uploadId);
+            connect(cancelReply, &QNetworkReply::finished, cancelReply, &QObject::deleteLater);
+        };
+        *sender = [this, payload, nextIndex, sender, cancelSession, uploadId, chunkSize, chunkCount, name, targetAssetId]() {
+            if (*nextIndex >= chunkCount) {
+                statusBar()->showMessage("Finalizing asset upload...");
+                QNetworkReply* finishReply = platform_->completeAssetUpload(uploadId);
+                connect(finishReply, &QNetworkReply::finished, this, [this, finishReply, sender, cancelSession, payload, name, targetAssetId]() {
+                    const QByteArray finishBody = finishReply->readAll();
+                    const QString finishError = replyError(finishReply, finishBody);
+                    finishReply->deleteLater();
+                    *sender = {};
+                    *cancelSession = {};
+                    payload->clear();
+                    statusBar()->clearMessage();
+                    if (!finishError.isEmpty()) { QMessageBox::critical(this, "Asset upload failed", finishError); return; }
+                    const QJsonObject result = apiResponseData(finishBody).toObject();
+                    const qint64 id = result.value("id").toVariant().toLongLong();
+                    const qint64 version = result.value("version").toVariant().toLongLong();
+                    appendOutput(targetAssetId > 0
+                        ? QString("Uploaded version %1 of development asset #%2.").arg(version).arg(id)
+                        : QString("Uploaded development asset #%1 using resumable chunks.").arg(id));
+                    QMessageBox::information(this, targetAssetId > 0 ? "Asset Version Uploaded" : "Asset Uploaded",
+                        targetAssetId > 0
+                            ? QString("New immutable version %1 was uploaded for asset #%2.").arg(version).arg(id)
+                            : QString("%1 was uploaded and version 1 was created. Asset ID: %2").arg(name).arg(id));
+                });
+                return;
+            }
+            const qsizetype offset = static_cast<qsizetype>(*nextIndex * chunkSize);
+            const QByteArray chunk = payload->mid(offset, static_cast<qsizetype>(chunkSize));
+            QNetworkReply* chunkReply = platform_->uploadAssetChunk(uploadId, *nextIndex, chunk);
+            connect(chunkReply, &QNetworkReply::finished, this, [this, chunkReply, sender, cancelSession, payload, nextIndex, uploadId, chunkCount]() {
+                const QByteArray responseBody = chunkReply->readAll();
+                const QString error = replyError(chunkReply, responseBody);
+                chunkReply->deleteLater();
+                if (!error.isEmpty()) {
+                    const QMessageBox::StandardButton choice = QMessageBox::question(this, "Asset Upload Interrupted",
+                        error + "\n\nRetry this upload session? The Studio will query the server for received chunks first.",
+                        QMessageBox::Retry | QMessageBox::Cancel, QMessageBox::Retry);
+                    if (choice == QMessageBox::Retry) {
+                        QNetworkReply* statusReply = platform_->getAssetUploadStatus(uploadId);
+                        connect(statusReply, &QNetworkReply::finished, this, [this, statusReply, sender, payload, nextIndex, chunkCount, cancelSession]() {
+                            const QByteArray statusBody = statusReply->readAll();
+                            const QString statusError = replyError(statusReply, statusBody);
+                            statusReply->deleteLater();
+                            if (!statusError.isEmpty()) {
+                                QMessageBox::critical(this, "Asset Upload Resume", statusError);
+                                *sender = {}; *cancelSession = {}; payload->clear(); statusBar()->clearMessage(); return;
+                            }
+                            const QJsonArray received = apiResponseData(statusBody).toObject().value("received_chunks").toArray();
+                            QSet<qint64> receivedIndices;
+                            for (const QJsonValue& item : received) receivedIndices.insert(item.toVariant().toLongLong());
+                            qint64 firstMissing = 0;
+                            while (firstMissing < chunkCount && receivedIndices.contains(firstMissing)) ++firstMissing;
+                            *nextIndex = firstMissing;
+                            statusBar()->showMessage(QString("Resuming asset upload at chunk %1 of %2...").arg(firstMissing + 1).arg(chunkCount));
+                            (*sender)();
+                        });
+                    } else {
+                        (*cancelSession)();
+                        *sender = {}; *cancelSession = {}; payload->clear(); statusBar()->clearMessage();
+                        QMessageBox::information(this, "Asset Upload", "The upload session was cancelled.");
+                    }
+                    return;
+                }
+                ++(*nextIndex);
+                statusBar()->showMessage(QString("Uploading asset: %1 / %2 chunks").arg(*nextIndex).arg(chunkCount));
+                (*sender)();
+            });
+        };
+        (*sender)();
     });
 }
 
@@ -2048,16 +3871,8 @@ void StudioWindow::uploadSelectedModelAsset() {
     if (!ok) return;
     const QString visibility = QInputDialog::getItem(this, "Upload Development Asset", "Visibility:", {"private", "public"}, 0, false, &ok);
     if (!ok) return;
-    QNetworkReply* upload = platform_->createDevelopmentAsset(name.trimmed(), description, "atml", "atml", visibility, bytes);
-    connect(upload, &QNetworkReply::finished, this, [this, upload]() {
-        const QByteArray body = upload->readAll();
-        const QString uploadError = replyError(upload, body);
-        upload->deleteLater();
-        if (!uploadError.isEmpty()) { QMessageBox::critical(this, "Asset upload failed", uploadError); return; }
-        const qint64 id = apiResponseData(body).toObject().value("id").toVariant().toLongLong();
-        appendOutput(QString("Uploaded development asset #%1.").arg(id));
-        QMessageBox::information(this, "Asset Uploaded", QString("ATML model stored as a development asset. Asset ID: %1").arg(id));
-    });
+    uploadDevelopmentAssetBytes(name.trimmed(), description, "model", "atml", visibility, bytes);
+
 }
 
 void StudioWindow::publishSelectedModel() {
@@ -2155,9 +3970,11 @@ void StudioWindow::setDocument(ATDocument document, const QString& path) {
     document_ = std::move(document);
     filePath_ = path;
     selectedId_.clear();
-    if (auto* workspace = find_service(document_, "Workspace")) selectedId_ = qstr(workspace->id);
+    selectedIds_.clear();
+    if (auto* workspace = find_service(document_, "Workspace")) { selectedId_ = qstr(workspace->id); selectedIds_.insert(workspace->id); }
     platform_.reset();
     dirty_ = false;
+    if (recoveryStore_) { std::string recoveryError; recoveryStore_->clear("active-session", recoveryError); }
     refreshExplorer(); refreshProperties(); refreshViewport(); selectionChanged(); updateWindowTitle();
     statusBar()->showMessage(path.isEmpty() ? "Opened a platform place (not yet saved locally)." : "Project loaded.", 5000);
 }
