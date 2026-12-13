@@ -15,20 +15,25 @@ import (
 const (
 	MagicATPF     = "ATPF"
 	MagicATPM     = "ATPM"
+	MagicATML     = "ATML"
 	FormatVer     = 1
 	MaxATPFBytes  = 200 << 20
 	MaxAssetBytes = 50 << 20
 )
 
 type ATDocument struct {
-	Name          string         `json:"name"`
-	EngineVersion string         `json:"engine_version"`
-	World         map[string]any `json:"world,omitempty"`
-	Instances     []Instance     `json:"instances"`
-	Assets        []Asset        `json:"assets,omitempty"`
+	Name           string         `json:"name"`
+	Description    string         `json:"description,omitempty"`
+	PlatformGameID uint64         `json:"platform_game_id,omitempty"`
+	EngineVersion  string         `json:"engine_version"`
+	World          map[string]any `json:"world,omitempty"`
+	Instances      []Instance     `json:"instances"`
+	Assets         []Asset        `json:"assets,omitempty"`
 }
 
 type Instance struct {
+	ID         string         `json:"id,omitempty"`
+	ParentID   string         `json:"parent_id,omitempty"`
 	Class      string         `json:"class"`
 	Name       string         `json:"name"`
 	Transform  []float64      `json:"transform"`
@@ -105,17 +110,89 @@ func ValidateATPF(raw []byte) error {
 	if len(doc.Assets) > 10_000 {
 		return errors.New("ATPF contains too many assets (maximum 10000)")
 	}
-	for i, inst := range doc.Instances {
+	return validateInstances(doc.Instances, "ATPF")
+}
+
+// ValidateATML applies the model-specific size bound and the same DataModel
+// structural checks used by places.
+func ValidateATML(raw []byte) error {
+	doc, err := DecodeATML(raw)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(doc.Name) == "" || len(doc.Name) > 128 {
+		return errors.New("ATML model name must contain 1-128 characters")
+	}
+	if len(doc.Instances) > 100_000 {
+		return errors.New("ATML contains too many instances (maximum 100000)")
+	}
+	return validateInstances(doc.Instances, "ATML")
+}
+
+func validateInstances(instances []Instance, formatName string) error {
+	ids := make(map[string]int, len(instances))
+	for i, inst := range instances {
 		if strings.TrimSpace(inst.Class) == "" || len(inst.Class) > 128 || strings.TrimSpace(inst.Name) == "" || len(inst.Name) > 128 {
-			return fmt.Errorf("ATPF instance %d must have a class and name of 1-128 characters", i)
+			return fmt.Errorf("%s instance %d must have a class and name of 1-128 characters", formatName, i)
+		}
+		if len(inst.ID) > 128 || len(inst.ParentID) > 128 {
+			return fmt.Errorf("%s instance %d has an identifier longer than 128 characters", formatName, i)
+		}
+		if inst.ID != "" {
+			if _, exists := ids[inst.ID]; exists {
+				return fmt.Errorf("%s contains duplicate instance id %q", formatName, inst.ID)
+			}
+			ids[inst.ID] = i
 		}
 		if len(inst.Transform) != 16 {
-			return fmt.Errorf("ATPF instance %d transform must contain exactly 16 numbers", i)
+			return fmt.Errorf("%s instance %d transform must contain exactly 16 numbers", formatName, i)
 		}
 		for _, value := range inst.Transform {
 			if math.IsNaN(value) || math.IsInf(value, 0) {
-				return fmt.Errorf("ATPF instance %d transform contains a non-finite number", i)
+				return fmt.Errorf("%s instance %d transform contains a non-finite number", formatName, i)
 			}
+		}
+	}
+	for i, inst := range instances {
+		if inst.ParentID == "" {
+			continue
+		}
+		if inst.ID == "" {
+			return fmt.Errorf("%s instance %d has a parent_id but no id", formatName, i)
+		}
+		if inst.ParentID == inst.ID {
+			return fmt.Errorf("%s instance %d cannot be its own parent", formatName, i)
+		}
+		if _, exists := ids[inst.ParentID]; !exists {
+			return fmt.Errorf("%s instance %d references missing parent %q", formatName, i, inst.ParentID)
+		}
+	}
+	// Detect parent loops iteratively: an uploaded place may be deeply nested,
+	// so validation must not recurse on attacker-controlled hierarchy depth.
+	state := make([]uint8, len(instances))
+	for start := range instances {
+		if state[start] == 2 {
+			continue
+		}
+		path := make([]int, 0, 16)
+		current := start
+		for {
+			if state[current] == 1 {
+				return fmt.Errorf("%s contains a parent cycle", formatName)
+			}
+			if state[current] == 2 {
+				break
+			}
+			state[current] = 1
+			path = append(path, current)
+			parentID := instances[current].ParentID
+			if parentID == "" {
+				break
+			}
+			current = ids[parentID]
+		}
+		for _, index := range path {
+			state[index] = 2
 		}
 	}
 	return nil
@@ -164,6 +241,51 @@ func DecodeATPM(raw []byte) (*ATDocument, error) {
 	return &doc, nil
 }
 
+// EncodeATML stores a model document using the same bounded container layout as
+// ATPM, but with a distinct magic value so files are self-identifying.
+func EncodeATML(doc *ATDocument) ([]byte, error) {
+	if doc == nil {
+		return nil, errors.New("ATML document is nil")
+	}
+	j, err := json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	if len(j) > MaxAssetBytes-12 {
+		return nil, errors.New("ATML document exceeds size limit")
+	}
+	var buf bytes.Buffer
+	buf.Grow(12 + len(j))
+	buf.WriteString(MagicATML)
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(FormatVer)); err != nil {
+		return nil, err
+	}
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(len(j))); err != nil {
+		return nil, err
+	}
+	buf.Write(j)
+	return buf.Bytes(), nil
+}
+
+func DecodeATML(raw []byte) (*ATDocument, error) {
+	if len(raw) < 12 || len(raw) > MaxAssetBytes || string(raw[:4]) != MagicATML {
+		return nil, errors.New("not a valid ATML file or file exceeds size limit")
+	}
+	ver := binary.LittleEndian.Uint32(raw[4:8])
+	if ver != FormatVer {
+		return nil, fmt.Errorf("unsupported ATML version %d", ver)
+	}
+	jlen := uint64(binary.LittleEndian.Uint32(raw[8:12]))
+	if jlen != uint64(len(raw)-12) {
+		return nil, errors.New("ATML payload length does not match file size")
+	}
+	var doc ATDocument
+	if err := json.Unmarshal(raw[12:12+int(jlen)], &doc); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
 type atxmRoot struct {
 	XMLName xml.Name `xml:"altoria"`
 	Format  string   `xml:"format,attr"`
@@ -187,7 +309,11 @@ func EncodeATXM(doc *ATDocument) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(xml.Header), out...), nil
+	out = append([]byte(xml.Header), out...)
+	if len(out) > MaxAssetBytes {
+		return nil, errors.New("ATXM encoded document exceeds size limit")
+	}
+	return out, nil
 }
 
 func DecodeATXM(raw []byte) (*ATDocument, error) {
@@ -235,6 +361,10 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 	switch kind {
 	case "model", "mesh", "atpm":
 		if _, err := DecodeATPM(raw); err != nil {
+			return nil, err
+		}
+	case "atml":
+		if err := ValidateATML(raw); err != nil {
 			return nil, err
 		}
 	case "xml", "atxm":

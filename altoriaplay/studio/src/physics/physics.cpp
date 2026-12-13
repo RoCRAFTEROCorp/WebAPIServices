@@ -102,95 +102,60 @@ private:
             }
         }
 
-        // 3. dynamic↔dynamic collisions
+        // Broadly phase all body pairs: anchored parts now collide with moving parts
+        // as well as dynamic bodies colliding with each other. The built-in backend
+        // uses axis-aligned bounds; Jolt provides oriented/continuous collision.
         for (auto& [idA, a] : bodies_) {
             (void)idA;
-            if (a.is_static) continue;
             for (auto& [idB, b] : bodies_) {
-                if (a.id >= b.id) continue;
-                if (b.is_static) continue;
-                if (a.desc.shape == ShapeType::Sphere && b.desc.shape == ShapeType::Sphere) {
-                    resolve_sphere_sphere(a, b);
-                } else if (a.desc.shape == ShapeType::Box && b.desc.shape == ShapeType::Box) {
-                    resolve_box_box(a, b);
-                }
+                if (a.id >= b.id || (a.is_static && b.is_static)) continue;
+                resolve_aabb(a, b, collision_extents(a), collision_extents(b));
             }
         }
     }
 
-    static void resolve_sphere_sphere(Body& a, Body& b) {
-        const float dx = b.position.x - a.position.x;
-        const float dy = b.position.y - a.position.y;
-        const float dz = b.position.z - a.position.z;
-        const float dist2 = dx*dx + dy*dy + dz*dz;
-        const float rsum  = a.desc.radius + b.desc.radius;
-        if (dist2 >= rsum * rsum || dist2 <= 1e-6f) return;
-
-        const float dist = std::sqrt(dist2);
-        const Vec3  n    {dx / dist, dy / dist, dz / dist};
-        const float overlap = rsum - dist;
-
-        const float total_inv = a.inv_mass + b.inv_mass;
-        if (total_inv <= 0) return;
-
-        // position correction
-        const float corr_a = overlap * (a.inv_mass / total_inv);
-        const float corr_b = overlap * (b.inv_mass / total_inv);
-        a.position.x -= n.x * corr_a; a.position.y -= n.y * corr_a; a.position.z -= n.z * corr_a;
-        b.position.x += n.x * corr_b; b.position.y += n.y * corr_b; b.position.z += n.z * corr_b;
-
-        // velocity impulse
-        const float rel_v = (b.velocity.x - a.velocity.x) * n.x
-                          + (b.velocity.y - a.velocity.y) * n.y
-                          + (b.velocity.z - a.velocity.z) * n.z;
-        if (rel_v > 0) return;                       // separating
-        const float e = std::min(a.desc.restitution, b.desc.restitution);
-        const float j = -(1.0f + e) * rel_v / total_inv;
-        a.velocity.x -= j * n.x * a.inv_mass; a.velocity.y -= j * n.y * a.inv_mass; a.velocity.z -= j * n.z * a.inv_mass;
-        b.velocity.x += j * n.x * b.inv_mass; b.velocity.y += j * n.y * b.inv_mass; b.velocity.z += j * n.z * b.inv_mass;
+    static Vec3 collision_extents(const Body& body) {
+        if (body.desc.shape == ShapeType::Sphere) {
+            const float radius = std::max(0.01f, body.desc.radius);
+            return {radius, radius, radius};
+        }
+        return {std::max(0.01f, body.desc.half_extents.x),
+                std::max(0.01f, body.desc.half_extents.y),
+                std::max(0.01f, body.desc.half_extents.z)};
     }
 
-    static void resolve_box_box(Body& a, Body& b) {
+    static void resolve_aabb(Body& a, Body& b, const Vec3& ea, const Vec3& eb) {
         const float dx = b.position.x - a.position.x;
         const float dy = b.position.y - a.position.y;
         const float dz = b.position.z - a.position.z;
-        const float ox = a.desc.half_extents.x + b.desc.half_extents.x - std::fabs(dx);
-        const float oy = a.desc.half_extents.y + b.desc.half_extents.y - std::fabs(dy);
-        const float oz = a.desc.half_extents.z + b.desc.half_extents.z - std::fabs(dz);
+        const float ox = ea.x + eb.x - std::fabs(dx);
+        const float oy = ea.y + eb.y - std::fabs(dy);
+        const float oz = ea.z + eb.z - std::fabs(dz);
         if (ox <= 0 || oy <= 0 || oz <= 0) return;
 
-        float  min_pen; int axis;
-        if      (ox < oy && ox < oz) { min_pen = ox; axis = 0; }
-        else if (oy < oz)            { min_pen = oy; axis = 1; }
-        else                         { min_pen = oz; axis = 2; }
-
+        float penetration = ox;
+        int axis = 0;
+        if (oy < penetration) { penetration = oy; axis = 1; }
+        if (oz < penetration) { penetration = oz; axis = 2; }
         const float total_inv = a.inv_mass + b.inv_mass;
         if (total_inv <= 0) return;
 
-        float sign = 1.0f;
-        if (axis == 0) sign = dx < 0 ? -1.0f : 1.0f;
-        if (axis == 1) sign = dy < 0 ? -1.0f : 1.0f;
-        if (axis == 2) sign = dz < 0 ? -1.0f : 1.0f;
+        const float delta = axis == 0 ? dx : axis == 1 ? dy : dz;
+        const float normalSign = delta < 0 ? -1.0f : 1.0f;
+        const float correctionA = penetration * (a.inv_mass / total_inv);
+        const float correctionB = penetration * (b.inv_mass / total_inv);
+        if (axis == 0) { a.position.x -= normalSign * correctionA; b.position.x += normalSign * correctionB; }
+        if (axis == 1) { a.position.y -= normalSign * correctionA; b.position.y += normalSign * correctionB; }
+        if (axis == 2) { a.position.z -= normalSign * correctionA; b.position.z += normalSign * correctionB; }
 
-        // position correction on least-penetration axis
-        const float corr_a = sign * min_pen * (a.inv_mass / total_inv);
-        const float corr_b = sign * min_pen * (b.inv_mass / total_inv);
-        if (axis == 0) { a.position.x -= corr_a; b.position.x += corr_b; }
-        if (axis == 1) { a.position.y -= corr_a; b.position.y += corr_b; }
-        if (axis == 2) { a.position.z -= corr_a; b.position.z += corr_b; }
-
-        // velocity impulse if approaching
-        float rel_v = 0.0f;
-        if (axis == 0) rel_v = b.velocity.x - a.velocity.x;
-        if (axis == 1) rel_v = b.velocity.y - a.velocity.y;
-        if (axis == 2) rel_v = b.velocity.z - a.velocity.z;
-        if (sign * rel_v > 0) return;                // separating
-
-        const float e = std::min(a.desc.restitution, b.desc.restitution);
-        const float j = -(1.0f + e) * rel_v / total_inv;
-        if (axis == 0) { a.velocity.x -= j * a.inv_mass; b.velocity.x += j * b.inv_mass; }
-        if (axis == 1) { a.velocity.y -= j * a.inv_mass; b.velocity.y += j * b.inv_mass; }
-        if (axis == 2) { a.velocity.z -= j * a.inv_mass; b.velocity.z += j * b.inv_mass; }
+        float relativeVelocity = axis == 0 ? b.velocity.x - a.velocity.x :
+                                 axis == 1 ? b.velocity.y - a.velocity.y : b.velocity.z - a.velocity.z;
+        if (normalSign * relativeVelocity > 0) return;
+        const float restitution = std::min(a.desc.restitution, b.desc.restitution);
+        const float impulse = -(1.0f + restitution) * relativeVelocity * normalSign / total_inv;
+        if (axis == 0) { a.velocity.x -= impulse * normalSign * a.inv_mass; b.velocity.x += impulse * normalSign * b.inv_mass; }
+        if (axis == 1) { a.velocity.y -= impulse * normalSign * a.inv_mass; b.velocity.y += impulse * normalSign * b.inv_mass; }
+        if (axis == 2) { a.velocity.z -= impulse * normalSign * a.inv_mass; b.velocity.z += impulse * normalSign * b.inv_mass; }
     }
 
     PhysicsConfig cfg_{};

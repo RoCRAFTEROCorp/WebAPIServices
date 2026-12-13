@@ -39,6 +39,37 @@ func ListCatalog(st *store.Store) http.HandlerFunc {
 	}
 }
 
+// ListOwnedCatalogItems exposes the authenticated creator's published and
+// unpublished catalog drafts for the Studio asset manager.
+func ListOwnedCatalogItems(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		rows, err := st.DB.Query(`SELECT id,name,description,price_bricks,asset_type,creator_id,published,created_at FROM catalog_items WHERE creator_id=? ORDER BY created_at DESC LIMIT 500`, uid)
+		if err != nil {
+			errJSON(w, 500, "owned catalog items lookup failed")
+			return
+		}
+		defer rows.Close()
+		out := make([]store.CatalogItem, 0)
+		for rows.Next() {
+			var item store.CatalogItem
+			if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.PriceBricks, &item.AssetType, &item.CreatorID, &item.Published, &item.CreatedAt); err != nil {
+				errJSON(w, 500, "owned catalog item data could not be read")
+				return
+			}
+			out = append(out, item)
+		}
+		if err := rows.Err(); err != nil {
+			errJSON(w, 500, "owned catalog item data could not be read")
+			return
+		}
+		ok(w, out)
+	}
+}
+
 func GetCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
@@ -85,7 +116,7 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 	}
 	allowed := make(map[string]bool, len(allowedTypes))
 	if len(allowedTypes) == 0 {
-		allowedTypes = []string{"model", "mesh", "xml", "game", "atpf", "atpm", "atxm"}
+		allowedTypes = []string{"model", "mesh", "xml", "game", "atpf", "atpm", "atml", "atxm"}
 	}
 	for _, kind := range allowedTypes {
 		allowed[strings.ToLower(strings.TrimSpace(kind))] = true
@@ -113,6 +144,8 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 			body.AssetType = "model"
 		case "atpm":
 			body.AssetType = "atpm"
+		case "atml":
+			body.AssetType = "atml"
 		case "mesh":
 			body.AssetType = "mesh"
 		case "xml":
@@ -325,5 +358,102 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		ok(w, map[string]any{"purchased": id, "charged": price, "creator_earned": (price/100)*sharePct + ((price%100)*sharePct)/100})
+	}
+}
+
+// UpdateCatalogItem lets the owner edit the descriptive metadata and price of a catalog entry.
+func UpdateCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid catalog item id")
+			return
+		}
+		var body struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			PriceBricks *int64 `json:"price_bricks"`
+		}
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "invalid JSON body")
+			return
+		}
+		body.Name = strings.TrimSpace(body.Name)
+		if len(body.Name) > 100 || len(body.Description) > 4000 || (body.PriceBricks != nil && *body.PriceBricks < 0) {
+			errJSON(w, 400, "invalid catalog metadata or price")
+			return
+		}
+		var price any
+		if body.PriceBricks != nil {
+			price = *body.PriceBricks
+		}
+		result, err := st.DB.Exec(`UPDATE catalog_items SET name=COALESCE(NULLIF(?,''),name),description=COALESCE(NULLIF(?,''),description),price_bricks=COALESCE(?,price_bricks) WHERE id=? AND creator_id=?`, body.Name, body.Description, price, id, uid)
+		if err != nil {
+			errJSON(w, 500, "catalog item update failed")
+			return
+		}
+		count, _ := result.RowsAffected()
+		if count == 0 {
+			errJSON(w, 404, "catalog item not found or not owned")
+			return
+		}
+		ok(w, map[string]any{"updated": true, "item_id": id})
+	}
+}
+
+// DeleteCatalogItem removes an owned catalog item only when it has no inventory or avatar references.
+func DeleteCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid catalog item id")
+			return
+		}
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 503, "catalog item deletion temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+		var inventoryRefs, avatarRefs int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM user_inventory WHERE catalog_item_id=?`, id).Scan(&inventoryRefs); err != nil {
+			errJSON(w, 500, "catalog dependency lookup failed")
+			return
+		}
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM user_avatar_items WHERE catalog_item_id=?`, id).Scan(&avatarRefs); err != nil {
+			errJSON(w, 500, "catalog dependency lookup failed")
+			return
+		}
+		if inventoryRefs > 0 || avatarRefs > 0 {
+			errJSON(w, 409, "catalog item is referenced by inventory or avatar items and cannot be deleted")
+			return
+		}
+		result, err := tx.Exec(`DELETE FROM catalog_items WHERE id=? AND creator_id=?`, id, uid)
+		if err != nil {
+			errJSON(w, 500, "catalog item deletion failed")
+			return
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			errJSON(w, 500, "catalog item deletion result could not be verified")
+			return
+		}
+		if count == 0 {
+			errJSON(w, 404, "catalog item not found or not owned")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "catalog item deletion could not be committed")
+			return
+		}
+		ok(w, map[string]any{"deleted": true, "item_id": id})
 	}
 }
