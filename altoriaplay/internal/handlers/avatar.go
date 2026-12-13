@@ -493,7 +493,7 @@ func normalizeBodyColorPatch(colors *map[string]string) (map[string]string, erro
 	return out, nil
 }
 
-func loadBodyColorsTx(tx *sql.Tx, uid int64, defaults map[string]string) (map[string]string, error) {
+func loadBodyColorsTx(tx *store.Tx, uid int64, defaults map[string]string) (map[string]string, error) {
 	colors := cloneBodyColors(defaults)
 	var encoded string
 	err := tx.QueryRow(`SELECT body_colors_json FROM user_avatars WHERE user_id=?`, uid).Scan(&encoded)
@@ -529,13 +529,13 @@ func cloneBodyColors(source map[string]string) map[string]string {
 	return out
 }
 
-func touchAvatarTx(tx *sql.Tx, uid int64) error {
+func touchAvatarTx(tx *store.Tx, uid int64) error {
 	_, err := tx.Exec(`INSERT INTO user_avatars(user_id,body_colors_json,updated_at) VALUES(?,'{}',?)
 		ON CONFLICT(user_id) DO UPDATE SET updated_at=excluded.updated_at`, uid, time.Now().Unix())
 	return err
 }
 
-func verifyOwnedWearable(tx *sql.Tx, uid, itemID int64) error {
+func verifyOwnedWearable(tx *store.Tx, uid, itemID int64) error {
 	var assetType string
 	err := tx.QueryRow(`SELECT c.asset_type FROM catalog_items c
 		WHERE c.id=? AND EXISTS(SELECT 1 FROM user_inventory ui WHERE ui.user_id=? AND ui.catalog_item_id=c.id)

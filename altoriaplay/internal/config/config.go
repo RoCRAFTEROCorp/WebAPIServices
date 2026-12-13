@@ -211,6 +211,9 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("DB_PATH"); v != "" {
 		cfg.Database.DSN = v
 	}
+	if v := os.Getenv("DB_DSN"); v != "" {
+		cfg.Database.DSN = v
+	}
 	if v := os.Getenv("DB_DRIVER"); v != "" {
 		cfg.Database.Driver = v
 	}
@@ -277,14 +280,25 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Database.Driver) == "" {
 		c.Database.Driver = "sqlite"
 	}
+	c.Database.Driver = strings.ToLower(strings.TrimSpace(c.Database.Driver))
+	if c.Database.Driver == "sqlite3" {
+		c.Database.Driver = "sqlite"
+	}
+	if c.Database.Driver != "sqlite" && c.Database.Driver != "postgres" && c.Database.Driver != "postgresql" && c.Database.Driver != "mysql" {
+		return fmt.Errorf("database.driver must be sqlite, postgres, or mysql")
+	}
 	if strings.TrimSpace(c.Database.DSN) == "" {
-		c.Database.DSN = "./altoria.db"
+		if c.Database.Driver == "sqlite" {
+			c.Database.DSN = "./altoria.db"
+		} else {
+			return fmt.Errorf("database.dsn is required for %s", c.Database.Driver)
+		}
 	}
 	if c.Database.MaxOpenConns <= 0 {
 		c.Database.MaxOpenConns = 1
 	}
-	if c.Database.MaxOpenConns > 1 {
-		return fmt.Errorf("database.max_open_conns must be 1 for the current SQLite deployment")
+	if c.Database.Driver == "sqlite" && c.Database.MaxOpenConns > 1 {
+		return fmt.Errorf("database.max_open_conns must be 1 for SQLite")
 	}
 	if strings.TrimSpace(c.Auth.Mode) == "" {
 		c.Auth.Mode = "opaque_db"

@@ -1,5 +1,6 @@
 #include "physics/physics.hpp"
 #include "network/network.hpp"
+#include "publish/publisher.hpp"
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <cerrno>
 
 // ... existing includes ...
 
@@ -113,9 +115,54 @@ void run_network_client(const std::string& host, uint16_t port) {
     client->shutdown();
 }
 
+
+int run_publish(const std::string& api_base, const std::string& game_id_text,
+                const std::string& file_path, bool status_only) {
+    char* end = nullptr;
+    errno = 0;
+    const long long game_id = std::strtoll(game_id_text.c_str(), &end, 10);
+    if (errno != 0 || end == game_id_text.c_str() || *end != '\0' || game_id <= 0) {
+        std::fprintf(stderr, "invalid game id\n");
+        return 2;
+    }
+    const char* token = std::getenv("ALTORIA_TOKEN");
+    if (!token || !*token) {
+        std::fprintf(stderr, "set ALTORIA_TOKEN to a valid AltoriaPlay access token\n");
+        return 2;
+    }
+    altoria::PublishConfig cfg;
+    cfg.api_base = api_base;
+    cfg.game_id = static_cast<int64_t>(game_id);
+    cfg.token = token;
+    const auto result = status_only
+        ? altoria::get_game_publish_status(cfg)
+        : altoria::publish_game_from_file(cfg, file_path);
+    if (!result.body.empty()) std::printf("%s\n", result.body.c_str());
+    if (!result.ok) {
+        std::fprintf(stderr, "AltoriaPlay API returned HTTP %d\n", result.http_status);
+        return 1;
+    }
+    std::printf("%s\n", status_only ? "Publish status retrieved." : "Game published successfully.");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--publish") {
+        if (argc != 5) {
+            std::fprintf(stderr, "usage: altoria-studio --publish <api-base> <game-id> <file.atpf>\n");
+            return 2;
+        }
+        return run_publish(argv[2], argv[3], argv[4], false);
+    }
+    if (argc > 1 && std::string(argv[1]) == "--publish-status") {
+        if (argc != 4) {
+            std::fprintf(stderr, "usage: altoria-studio --publish-status <api-base> <game-id>\n");
+            return 2;
+        }
+        return run_publish(argv[2], argv[3], "", true);
+    }
     if (argc > 1 && std::string(argv[1]) == "--server") {
         const auto port = argc > 2 ? static_cast<uint16_t>(std::strtoul(argv[2], nullptr, 10)) : 27015;
         run_network_server(port);

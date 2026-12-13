@@ -1488,3 +1488,59 @@ without written permission.
 ```
 
 ---
+
+
+## Database drivers
+
+The `/altoriaplay-service/` backend can be configured to use SQLite (default),
+PostgreSQL, or MySQL. Set `database.driver` and `database.dsn` in `config.json`:
+
+```json
+{
+  "database": {
+    "driver": "sqlite",
+    "dsn": "./altoria.db",
+    "max_open_conns": 1
+  }
+}
+```
+
+PostgreSQL example:
+
+```json
+{
+  "database": {
+    "driver": "postgres",
+    "dsn": "postgres://altoria:CHANGE_ME@127.0.0.1:5432/altoriaplay?sslmode=disable",
+    "max_open_conns": 20
+  }
+}
+```
+
+MySQL example:
+
+```json
+{
+  "database": {
+    "driver": "mysql",
+    "dsn": "altoria:CHANGE_ME@tcp(127.0.0.1:3306)/altoriaplay?parseTime=true&charset=utf8mb4",
+    "max_open_conns": 20
+  }
+}
+```
+
+Create the database and least-privilege application user before starting the service.
+The service applies its schema and additive migrations at startup. SQLite remains
+single-connection by design; PostgreSQL and MySQL may use a connection pool.
+Use TLS for database connections outside a trusted local network and keep DSNs
+out of source control in production (for example, supply them through a protected
+configuration file or deployment secret).
+
+### Studio publishing API
+
+Studio publishes ATPF files with `POST /altoriaplay-service/games/{id}/publish`
+using a Bearer token and `Content-Type: application/atpf`. Successful responses
+include the game ID, byte count, SHA-256 digest, and publication timestamp.
+Studio can reconcile a timed-out request with the authenticated
+`GET /altoriaplay-service/games/{id}/publish/status` endpoint; the status route
+only exposes publication metadata to the owning user.

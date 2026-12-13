@@ -178,7 +178,7 @@ func CreateGroupWithStorage(st *store.Store, am *auth.Manager, defaultConfig map
 	}
 }
 
-func seedGroupRoles(tx *sql.Tx, groupID int64) error {
+func seedGroupRoles(tx *store.Tx, groupID int64) error {
 	roles := []struct {
 		name, permissions string
 		position          int

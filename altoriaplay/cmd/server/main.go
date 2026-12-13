@@ -142,6 +142,7 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.GetGame(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/games/{id}/publish", withSemaphore(uploadSlots, gate(f.Games, "games", handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))))
+	mux.Handle("GET /altoriaplay-service/games/{id}/publish/status", gate(f.Games, "games", handlers.GetGamePublishStatus(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st, authMgr))))
 
 	// Forums.

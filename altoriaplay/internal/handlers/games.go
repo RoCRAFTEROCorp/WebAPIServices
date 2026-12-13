@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -248,6 +250,10 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 			errJSON(w, http.StatusNotFound, "game not found or not owned by you")
 			return
 		}
+		if r.ContentLength > uploadLimit {
+			errJSON(w, http.StatusRequestEntityTooLarge, "ATPF exceeds allowed size")
+			return
+		}
 		contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
 		var raw []byte
 		switch contentType {
@@ -296,7 +302,10 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 			errJSON(w, 400, "invalid .ATPF: "+err.Error())
 			return
 		}
-		res, err := st.DB.Exec(`UPDATE games SET atpf_blob=?,published=1,updated_at=? WHERE id=? AND owner_id=?`, raw, time.Now().Unix(), id, uid)
+		publishedAt := time.Now().Unix()
+		digest := sha256.Sum256(raw)
+		checksum := hex.EncodeToString(digest[:])
+		res, err := st.DB.Exec(`UPDATE games SET atpf_blob=?,published=1,updated_at=? WHERE id=? AND owner_id=?`, raw, publishedAt, id, uid)
 		if err != nil {
 			errJSON(w, 500, "publish failed")
 			return
@@ -310,7 +319,13 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 			errJSON(w, 404, "not found or not owned")
 			return
 		}
-		ok(w, map[string]any{"published": true, "bytes": len(raw)})
+		ok(w, map[string]any{
+			"published":  true,
+			"game_id":    id,
+			"bytes":      len(raw),
+			"sha256":     checksum,
+			"updated_at": publishedAt,
+		})
 	}
 }
 
@@ -354,5 +369,42 @@ func DownloadGame(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 		w.Header().Set("Content-Disposition", `attachment; filename="place.atpf"`)
 		w.Header().Set("Content-Length", itoa(int64(len(blob))))
 		_, _ = w.Write(blob)
+	}
+}
+
+// GetGamePublishStatus allows Studio to reconcile a publish request after a
+// network timeout without blindly uploading the same project again.
+func GetGamePublishStatus(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		id, err := pathInt(r, "id")
+		if err != nil {
+			errJSON(w, http.StatusBadRequest, "invalid game id")
+			return
+		}
+		var ownerID int64
+		var blob []byte
+		var published bool
+		var updatedAt int64
+		err = st.DB.QueryRow(`SELECT owner_id,atpf_blob,published,updated_at FROM games WHERE id=?`, id).Scan(&ownerID, &blob, &published, &updatedAt)
+		if err == sql.ErrNoRows || (err == nil && ownerID != uid) {
+			errJSON(w, http.StatusNotFound, "game not found or not owned by you")
+			return
+		}
+		if err != nil {
+			errJSON(w, http.StatusInternalServerError, "publish status lookup failed")
+			return
+		}
+		payload := map[string]any{"game_id": id, "published": published, "bytes": len(blob), "updated_at": updatedAt}
+		if published && len(blob) > 0 {
+			sum := sha256.Sum256(blob)
+			payload["sha256"] = hex.EncodeToString(sum[:])
+		} else {
+			payload["sha256"] = ""
+		}
+		ok(w, payload)
 	}
 }

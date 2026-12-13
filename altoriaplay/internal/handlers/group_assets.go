@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"strings"
 
 	"altoriaplay/internal/config"
+	"altoriaplay/internal/store"
 )
 
 func saveGroupImage(cfg config.GroupAssetsConfig, groupID int64, kind string, src multipart.File) (string, error) {
@@ -76,7 +76,7 @@ func removeGroupImage(cfg config.GroupAssetsConfig, imageURL string) {
 	_ = os.Remove(filepath.Join(cfg.StorageDir, clean))
 }
 
-func loadGroupImageURLs(db *sql.DB, groupID int64) (string, string, error) {
+func loadGroupImageURLs(db *store.DB, groupID int64) (string, string, error) {
 	var iconURL, coverURL string
 	err := db.QueryRow(`SELECT icon_url,cover_url FROM groups WHERE id=?`, groupID).Scan(&iconURL, &coverURL)
 	return iconURL, coverURL, err

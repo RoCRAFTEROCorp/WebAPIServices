@@ -245,3 +245,22 @@ func TestValidateGroupAssetSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateSupportedDatabaseDrivers(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres", "postgresql", "mysql"} {
+		cfg := Defaults()
+		cfg.Database.Driver = driver
+		if driver != "sqlite" {
+			cfg.Database.DSN = "test-dsn"
+			cfg.Database.MaxOpenConns = 8
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("driver %q should validate: %v", driver, err)
+		}
+	}
+	cfg := Defaults()
+	cfg.Database.Driver = "oracle"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported database driver to be rejected")
+	}
+}

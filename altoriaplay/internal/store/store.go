@@ -1,14 +1,11 @@
 package store
 
 import (
-	"database/sql"
 	"fmt"
 	"strings"
-
-	_ "modernc.org/sqlite"
 )
 
-type Store struct{ DB *sql.DB }
+type Store struct{ DB *DB }
 
 type AdminSyncConfig struct {
 	Usernames     []string
@@ -33,31 +30,10 @@ type BrandConfig struct {
 }
 
 func OpenWithConfig(c DatabaseConfig) (*Store, error) {
-	driver := strings.TrimSpace(c.Driver)
-	if driver == "" || driver == "sqlite3" {
-		driver = "sqlite"
-	}
-	if driver != "sqlite" {
-		return nil, fmt.Errorf("unsupported database driver %q; this build supports sqlite", driver)
-	}
-	dsn := strings.TrimSpace(c.DSN)
-	if dsn == "" {
-		dsn = "./altoria.db"
-	}
-	db, err := sql.Open(driver, dsn)
+	db, err := openDB(c)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	if c.MaxOpenConns > 1 {
-		_ = db.Close()
-		return nil, fmt.Errorf("max_open_conns must be 1 for the current SQLite deployment")
-	}
-	// The platform currently targets one local SQLite database. A single
-	// connection avoids writer races and prevents nested DB calls inside a
-	// transaction from deadlocking the connection pool.
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
 	s := &Store{DB: db}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -125,14 +101,11 @@ func (s *Store) SyncAdmins(c AdminSyncConfig) error {
 
 func (s *Store) init() error {
 	// PRAGMAs must be applied on the connection used for the schema work.
-	for _, q := range []string{
-		`PRAGMA busy_timeout=5000`,
-		`PRAGMA foreign_keys=ON`,
-		`PRAGMA journal_mode=WAL`,
-		`PRAGMA synchronous=NORMAL`,
-	} {
-		if _, err := s.DB.Exec(q); err != nil {
-			return fmt.Errorf("apply sqlite setting %q: %w", q, err)
+	if s.DB.dialect == "sqlite" {
+		for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA foreign_keys=ON`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`} {
+			if _, err := s.DB.Exec(q); err != nil {
+				return fmt.Errorf("apply sqlite setting %q: %w", q, err)
+			}
 		}
 	}
 	schema := []string{
@@ -175,29 +148,20 @@ func (s *Store) init() error {
 		{"users", "profile_banner_url", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "website", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		rows, err := s.DB.Query(`PRAGMA table_info(` + tableColumn.table + `)`)
-		if err != nil {
+		var exists int
+		var check string
+		switch s.DB.dialect {
+		case "postgres":
+			check = `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? AND column_name=?`
+		case "mysql":
+			check = `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?`
+		default:
+			check = `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`
+		}
+		if err := s.DB.QueryRow(check, tableColumn.table, tableColumn.name).Scan(&exists); err != nil {
 			return fmt.Errorf("inspect %s schema: %w", tableColumn.table, err)
 		}
-		found := false
-		for rows.Next() {
-			var cid, notnull, pk int
-			var name, typ string
-			var defaultValue any
-			if err := rows.Scan(&cid, &name, &typ, &notnull, &defaultValue, &pk); err != nil {
-				rows.Close()
-				return fmt.Errorf("read %s schema: %w", tableColumn.table, err)
-			}
-			if name == tableColumn.name {
-				found = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-		if !found {
+		if exists == 0 {
 			if _, err := s.DB.Exec(`ALTER TABLE ` + tableColumn.table + ` ADD COLUMN ` + tableColumn.name + ` ` + tableColumn.definition); err != nil {
 				return fmt.Errorf("migrate %s.%s: %w", tableColumn.table, tableColumn.name, err)
 			}
@@ -231,6 +195,9 @@ func (s *Store) init() error {
 	)
 	for _, q := range indexes {
 		if _, err := s.DB.Exec(q); err != nil {
+			if s.DB.dialect == "mysql" && (strings.Contains(strings.ToLower(err.Error()), "duplicate key name") || strings.Contains(strings.ToLower(err.Error()), "already exists")) {
+				continue
+			}
 			return fmt.Errorf("create database index: %w", err)
 		}
 	}

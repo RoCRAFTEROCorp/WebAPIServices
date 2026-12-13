@@ -8,6 +8,9 @@ struct PublishConfig {
     std::string api_base = "https://api.rocrafterod.eu.org";
     std::string token;
     int64_t game_id = 0;
+    long connect_timeout_seconds = 10;
+    long request_timeout_seconds = 180;
+    uint64_t max_upload_bytes = 100ULL * 1024ULL * 1024ULL;
 };
 
 struct PublishResult {
@@ -18,5 +21,7 @@ struct PublishResult {
 
 PublishResult publish_game(const PublishConfig& cfg, const ATDocument& doc);
 PublishResult publish_game_from_file(const PublishConfig& cfg, const std::string& atpf_path);
+// Reconcile a timed-out upload using the owner-only publish status endpoint.
+PublishResult get_game_publish_status(const PublishConfig& cfg);
 
 } // namespace altoria
