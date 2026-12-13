@@ -19,6 +19,14 @@ const (
 	presenceJanitorInterval  = 15 * time.Second
 )
 
+// validPresenceStatus reports whether status is one of the values enabled by
+// the active presence-code configuration. A nil or empty allow-list rejects
+// every value.
+func validPresenceStatus(status int, allowed map[int]struct{}) bool {
+	_, ok := allowed[status]
+	return ok
+}
+
 // refreshPresence derives the public presence field from every active
 // authenticated activity lease. Studio is displayed while any Studio session
 // is active; otherwise a game session produces in_game; otherwise an active
