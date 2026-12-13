@@ -1253,7 +1253,7 @@ void StudioWindow::scaleSelected() {
     QStringList size = parseVector(qstr(selected->properties["size"]));
     if (size.size() < 3) size = {"4", "1", "2"};
     for (QString& component : size) component = QString::number(std::clamp(component.toFloat() * 1.1f, 0.1f, 1000.0f), 'f', 2);
-    selected->properties["size"] = size[0] + "," + size[1] + "," + size[2];
+    selected->properties["size"] = utf8(size[0] + "," + size[1] + "," + size[2]);
     selected->properties_json.clear(); dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
 }
 
