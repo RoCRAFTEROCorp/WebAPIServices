@@ -15,26 +15,43 @@ import (
 	"altoriaplay/internal/store"
 )
 
-func ListGames(st *store.Store) http.HandlerFunc {
+func ListGames(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rows, err := st.DB.Query(`SELECT id,owner_id,name,description,published,created_at,updated_at FROM games WHERE published=1 ORDER BY updated_at DESC LIMIT 200`)
+		var am *auth.Manager
+		if len(managers) > 0 {
+			am = managers[0]
+		}
+		rows, err := st.DB.Query(`SELECT id,owner_id,name,description,published,created_at,updated_at FROM games WHERE published=1 ORDER BY updated_at DESC LIMIT 500`)
 		if err != nil {
 			errJSON(w, 500, "games lookup failed")
 			return
 		}
-		defer rows.Close()
-		out := []store.Game{}
+		games := make([]store.Game, 0)
 		for rows.Next() {
 			var game store.Game
 			if err := rows.Scan(&game.ID, &game.OwnerID, &game.Name, &game.Description, &game.Published, &game.CreatedAt, &game.UpdatedAt); err != nil {
+				rows.Close()
 				errJSON(w, 500, "game data could not be read")
 				return
 			}
-			out = append(out, game)
+			games = append(games, game)
 		}
 		if err := rows.Err(); err != nil {
+			rows.Close()
 			errJSON(w, 500, "game data could not be read")
 			return
+		}
+		rows.Close() // Release the single SQLite connection before privacy lookups.
+		out := make([]store.Game, 0, len(games))
+		for _, game := range games {
+			visible, visibilityErr := userFeatureVisible(st, am, r, game.OwnerID, "games_visibility")
+			if visibilityErr != nil {
+				errJSON(w, 500, "game privacy settings could not be read")
+				return
+			}
+			if visible {
+				out = append(out, game)
+			}
 		}
 		ok(w, out)
 	}
@@ -127,6 +144,17 @@ func GetGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if err != nil {
 			errJSON(w, 500, "lookup failed")
 			return
+		}
+		if game.Published {
+			visible, visibilityErr := userFeatureVisible(st, am, r, game.OwnerID, "games_visibility")
+			if visibilityErr != nil {
+				errJSON(w, 500, "game privacy settings could not be read")
+				return
+			}
+			if !visible {
+				errJSON(w, 404, "game not found")
+				return
+			}
 		}
 		if !game.Published {
 			uid, authenticated := requireAuth(st, am, w, r)
@@ -286,8 +314,12 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 	}
 }
 
-func DownloadGame(st *store.Store) http.HandlerFunc {
+func DownloadGame(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var am *auth.Manager
+		if len(managers) > 0 {
+			am = managers[0]
+		}
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid game id")
@@ -295,7 +327,8 @@ func DownloadGame(st *store.Store) http.HandlerFunc {
 		}
 		var blob []byte
 		var published bool
-		err = st.DB.QueryRow(`SELECT atpf_blob,published FROM games WHERE id=?`, id).Scan(&blob, &published)
+		var ownerID int64
+		err = st.DB.QueryRow(`SELECT atpf_blob,published,owner_id FROM games WHERE id=?`, id).Scan(&blob, &published, &ownerID)
 		if err == sql.ErrNoRows {
 			errJSON(w, 404, "game not published")
 			return
@@ -306,6 +339,15 @@ func DownloadGame(st *store.Store) http.HandlerFunc {
 		}
 		if !published || len(blob) == 0 {
 			errJSON(w, 404, "game not published")
+			return
+		}
+		visible, visibilityErr := userFeatureVisible(st, am, r, ownerID, "games_visibility")
+		if visibilityErr != nil {
+			errJSON(w, 500, "game privacy settings could not be read")
+			return
+		}
+		if !visible {
+			errJSON(w, 404, "game not found")
 			return
 		}
 		w.Header().Set("Content-Type", "application/atpf")

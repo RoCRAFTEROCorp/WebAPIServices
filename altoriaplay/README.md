@@ -1194,13 +1194,15 @@ All API error messages begin with an uppercase letter. All API responses are in 
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | /altoriaplay-service/users/{id} | Public user summary (subject to profile visibility) |
-| GET | /altoriaplay-service/users/{id}/profile | Extended profile, visible statistics, and privacy-filtered presence |
+| GET | /altoriaplay-service/users/{id} | Public user summary (profiles are always public) |
+| GET | /altoriaplay-service/users/{id}/profile | Extended public profile with friends list/count, visible statistics, and privacy-filtered presence |
 | GET | /altoriaplay-service/users/me/profile | Current user's extended profile |
 | PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar, banner, and website |
 | PATCH | /altoriaplay-service/users/me/profile | Alias for the current user's profile update |
 | GET | /altoriaplay-service/users/me/settings | Read saved account and privacy settings |
 | PATCH | /altoriaplay-service/users/me/settings | Partially update privacy, notifications, theme, language, and group-invite settings |
+
+Privacy settings accepted by the settings API include `games_visibility`, `friends_visibility`, `chat_visibility`, `inventory_visibility`, `groups_visibility`, `forums_visibility`, and `profile_search_visibility` (`public`, `friends`, or `nobody`). Existing `message_privacy`, `friend_request_privacy`, `presence_visibility`, and `activity_visibility` settings remain supported. These settings hide the corresponding feature data or discovery surfaces; direct user profile endpoints remain public by platform design. `friends_visibility` also controls whether a public profile exposes its friends array and count. `games_visibility`, `groups_visibility`, `inventory_visibility`, `forums_visibility`, and `chat_visibility` are enforced by their corresponding AltoriaPlay APIs. 
 | PATCH | /altoriaplay-service/users/me/account | Change username and/or email; current password is required |
 | PUT | /altoriaplay-service/users/me/password | Change password and revoke all active sessions |
 | GET | /altoriaplay-service/users/{id}/inventory | Item inventory, grouped with category metadata; optional `?category=Accessories` filter |

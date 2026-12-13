@@ -64,6 +64,14 @@ func OpenDM(st *store.Store, am *auth.Manager, requireFriendship bool) http.Hand
 			return
 		}
 		messagePrivacy, _ := targetSettings["message_privacy"].(string)
+		chatVisibility, _ := targetSettings["chat_visibility"].(string)
+		if chatVisibility == "nobody" {
+			errJSON(w, 403, "This user does not accept chats")
+			return
+		}
+		if chatVisibility == "friends" && !requireFriends(st, uid, body.UserID, w, "this user only accepts chats from friends") {
+			return
+		}
 		if messagePrivacy == "nobody" {
 			errJSON(w, 403, "This user does not accept direct messages")
 			return

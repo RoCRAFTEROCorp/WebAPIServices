@@ -14,31 +14,52 @@ import (
 	"altoriaplay/internal/store"
 )
 
-func ListGroups(st *store.Store) http.HandlerFunc {
+func ListGroups(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rows, err := st.DB.Query(`SELECT id,name,description,owner_id,config_json,created_at,icon_url,cover_url FROM groups ORDER BY id DESC LIMIT 200`)
+		var am *auth.Manager
+		if len(managers) > 0 {
+			am = managers[0]
+		}
+		rows, err := st.DB.Query(`SELECT id,name,description,owner_id,config_json,created_at,icon_url,cover_url FROM groups ORDER BY id DESC LIMIT 500`)
 		if err != nil {
 			errJSON(w, 500, "groups lookup failed")
 			return
 		}
-		defer rows.Close()
-		out := []map[string]any{}
+		type groupRow struct {
+			id, ownerID, createdAt                           int64
+			name, description, configJSON, iconURL, coverURL string
+		}
+		groups := make([]groupRow, 0)
 		for rows.Next() {
-			var id, ownerID, createdAt int64
-			var name, description, configJSON, iconURL, coverURL string
-			if err := rows.Scan(&id, &name, &description, &ownerID, &configJSON, &createdAt, &iconURL, &coverURL); err != nil {
+			var g groupRow
+			if err := rows.Scan(&g.id, &g.name, &g.description, &g.ownerID, &g.configJSON, &g.createdAt, &g.iconURL, &g.coverURL); err != nil {
+				rows.Close()
 				errJSON(w, 500, "group data could not be read")
 				return
 			}
-			var cfg any
-			if json.Unmarshal([]byte(configJSON), &cfg) != nil {
-				cfg = map[string]any{}
-			}
-			out = append(out, map[string]any{"id": id, "name": name, "description": description, "owner_id": ownerID, "config": cfg, "created_at": createdAt, "icon_url": iconURL, "cover_url": coverURL})
+			groups = append(groups, g)
 		}
 		if err := rows.Err(); err != nil {
+			rows.Close()
 			errJSON(w, 500, "group data could not be read")
 			return
+		}
+		rows.Close() // Avoid nested queries while the single SQLite connection is occupied.
+		out := make([]map[string]any, 0, len(groups))
+		for _, g := range groups {
+			visible, visibilityErr := userFeatureVisible(st, am, r, g.ownerID, "groups_visibility")
+			if visibilityErr != nil {
+				errJSON(w, 500, "group privacy settings could not be read")
+				return
+			}
+			if !visible {
+				continue
+			}
+			var cfg any
+			if json.Unmarshal([]byte(g.configJSON), &cfg) != nil {
+				cfg = map[string]any{}
+			}
+			out = append(out, map[string]any{"id": g.id, "name": g.name, "description": g.description, "owner_id": g.ownerID, "config": cfg, "created_at": g.createdAt, "icon_url": g.iconURL, "cover_url": g.coverURL})
 		}
 		ok(w, out)
 	}
@@ -175,8 +196,12 @@ func seedGroupRoles(tx *sql.Tx, groupID int64) error {
 	return nil
 }
 
-func GetGroup(st *store.Store) http.HandlerFunc {
+func GetGroup(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var am *auth.Manager
+		if len(managers) > 0 {
+			am = managers[0]
+		}
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid group id")
@@ -191,6 +216,15 @@ func GetGroup(st *store.Store) http.HandlerFunc {
 		}
 		if err != nil {
 			errJSON(w, 500, "group lookup failed")
+			return
+		}
+		visible, visibilityErr := userFeatureVisible(st, am, r, ownerID, "groups_visibility")
+		if visibilityErr != nil {
+			errJSON(w, 500, "group privacy settings could not be read")
+			return
+		}
+		if !visible {
+			errJSON(w, 404, "group not found")
 			return
 		}
 		rows, err := st.DB.Query(`SELECT gm.user_id,gm.role,u.username,u.display_name FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY CASE gm.role WHEN 'owner' THEN 0 ELSE 1 END,gm.user_id LIMIT 500`, id)

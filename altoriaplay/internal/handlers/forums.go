@@ -86,8 +86,12 @@ func CreateForum(st *store.Store, am *auth.Manager, defaultSettings map[string]a
 	}
 }
 
-func ListPosts(st *store.Store) http.HandlerFunc {
+func ListPosts(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var am *auth.Manager
+		if len(managers) > 0 {
+			am = managers[0]
+		}
 		forumID, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid forum id")
@@ -101,25 +105,41 @@ func ListPosts(st *store.Store) http.HandlerFunc {
 			errJSON(w, 500, "forum lookup failed")
 			return
 		}
-		rows, err := st.DB.Query(`SELECT p.id,p.author_id,u.username,p.title,p.body,p.created_at FROM forum_posts p JOIN users u ON u.id=p.author_id WHERE p.forum_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 200`, forumID)
+		rows, err := st.DB.Query(`SELECT p.id,p.author_id,u.username,p.title,p.body,p.created_at FROM forum_posts p JOIN users u ON u.id=p.author_id WHERE p.forum_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT 500`, forumID)
 		if err != nil {
 			errJSON(w, 500, "forum posts lookup failed")
 			return
 		}
-		defer rows.Close()
-		out := []map[string]any{}
+		type postRow struct {
+			id, authorID, createdAt int64
+			username, title, body   string
+		}
+		posts := make([]postRow, 0)
 		for rows.Next() {
-			var id, authorID, createdAt int64
-			var username, title, body string
-			if err := rows.Scan(&id, &authorID, &username, &title, &body, &createdAt); err != nil {
+			var p postRow
+			if err := rows.Scan(&p.id, &p.authorID, &p.username, &p.title, &p.body, &p.createdAt); err != nil {
+				rows.Close()
 				errJSON(w, 500, "forum post data could not be read")
 				return
 			}
-			out = append(out, map[string]any{"id": id, "author_id": authorID, "author": username, "title": title, "body": body, "created_at": createdAt})
+			posts = append(posts, p)
 		}
 		if err := rows.Err(); err != nil {
+			rows.Close()
 			errJSON(w, 500, "forum post data could not be read")
 			return
+		}
+		rows.Close()
+		out := make([]map[string]any, 0, len(posts))
+		for _, p := range posts {
+			visible, visibilityErr := userFeatureVisible(st, am, r, p.authorID, "forums_visibility")
+			if visibilityErr != nil {
+				errJSON(w, 500, "forum privacy settings could not be read")
+				return
+			}
+			if visible {
+				out = append(out, map[string]any{"id": p.id, "author_id": p.authorID, "author": p.username, "title": p.title, "body": p.body, "created_at": p.createdAt})
+			}
 		}
 		ok(w, out)
 	}

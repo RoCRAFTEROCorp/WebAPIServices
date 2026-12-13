@@ -137,17 +137,17 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/codes/redeem", gate(f.CodesRedemption, "codes_redemption", gate(f.Inventory, "inventory", handlers.RedeemCode(st, authMgr))))
 
 	// Games and ATPF.
-	mux.Handle("GET /altoriaplay-service/games", gate(f.Games, "games", handlers.ListGames(st)))
+	mux.Handle("GET /altoriaplay-service/games", gate(f.Games, "games", handlers.ListGames(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/games", gate(f.Games, "games", handlers.CreateGame(st, authMgr, cfg.AltoriaPlay.MaxGamesPerUser)))
 	mux.Handle("GET /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.GetGame(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.UpdateGame(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/games/{id}/publish", withSemaphore(uploadSlots, gate(f.Games, "games", handlers.PublishGame(st, authMgr, cfg.AltoriaPlay.MaxATPFUploadBytes))))
-	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st))))
+	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st, authMgr))))
 
 	// Forums.
 	mux.Handle("GET /altoriaplay-service/forums", gate(f.Forums, "forums", handlers.ListForums(st)))
 	mux.Handle("POST /altoriaplay-service/forums", gate(f.Forums, "forums", handlers.CreateForum(st, authMgr, cfg.AltoriaPlay.Forums.DefaultSettings)))
-	mux.Handle("GET /altoriaplay-service/forums/{id}/posts", gate(f.Forums, "forums", handlers.ListPosts(st)))
+	mux.Handle("GET /altoriaplay-service/forums/{id}/posts", gate(f.Forums, "forums", handlers.ListPosts(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/forums/{id}/posts", gate(f.Forums, "forums", handlers.CreatePost(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/posts/{id}/replies", gate(f.Forums, "forums", handlers.CreateReply(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/forums/{id}/settings", gate(f.Forums, "forums", handlers.UpdateForumSettings(st, authMgr)))
@@ -187,10 +187,10 @@ func run() error {
 	}))
 
 	// Groups and group chat.
-	mux.Handle("GET /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.ListGroups(st)))
+	mux.Handle("GET /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.ListGroups(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/groups", gate(f.Groups, "groups", handlers.CreateGroupWithStorage(st, authMgr, cfg.AltoriaPlay.Groups.DefaultConfig, cfg.AltoriaPlay.Groups.MaxGroupsPerUser, groupAssets)))
 	mux.Handle("GET /altoriaplay-service/groups/me/invites", gate(f.Groups, "groups", handlers.ListMyGroupInvites(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.GetGroup(st)))
+	mux.Handle("GET /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.GetGroup(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config", gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr, cfg.AltoriaPlay.Groups.MaxMembersLimit)))
 	mux.Handle("PATCH /altoriaplay-service/groups/{id}/settings", gate(f.Groups, "groups", handlers.UpdateGroupSettingsWithStorage(st, authMgr, groupAssets)))
 	mux.Handle("DELETE /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.DeleteGroup(st, authMgr, groupAssets)))

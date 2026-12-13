@@ -378,6 +378,15 @@ func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categorie
 		if !requireUserExists(st, id, w, "user not found") {
 			return
 		}
+		visible, visibilityErr := userFeatureVisible(st, am, r, id, "inventory_visibility")
+		if visibilityErr != nil {
+			errJSON(w, http.StatusInternalServerError, "inventory privacy settings could not be read")
+			return
+		}
+		if !visible {
+			errJSON(w, http.StatusNotFound, "user inventory not found")
+			return
+		}
 		filter := strings.TrimSpace(r.URL.Query().Get("category"))
 		rows, err := st.DB.Query(`SELECT ui.id,ui.catalog_item_id,ui.acquired_at,
 			CASE WHEN EXISTS(SELECT 1 FROM user_avatar_items uai WHERE uai.user_id=ui.user_id AND uai.catalog_item_id=ui.catalog_item_id) THEN 1 ELSE 0 END,

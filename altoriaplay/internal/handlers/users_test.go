@@ -100,6 +100,18 @@ func TestDefaultUserSettingsAndEnums(t *testing.T) {
 	if settings["profile_visibility"] != "public" || settings["message_privacy"] != "friends" || settings["theme"] != "system" {
 		t.Fatalf("unexpected default user settings: %#v", settings)
 	}
+	for _, key := range []string{"profile_search_visibility", "games_visibility", "friends_visibility", "chat_visibility", "inventory_visibility", "groups_visibility", "forums_visibility"} {
+		if _, ok := settings[key]; !ok {
+			t.Errorf("missing privacy setting %q", key)
+		}
+	}
+	merged, err := mergeUserSettingsJSON(`{"profile_visibility":"private","games_visibility":"friends"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged["profile_visibility"] != "public" || merged["games_visibility"] != "friends" {
+		t.Fatalf("profile direct access must stay public while feature privacy is retained: %#v", merged)
+	}
 	if !oneOf("friends", "everyone", "friends", "nobody") || oneOf("all", "everyone", "friends", "nobody") {
 		t.Fatal("settings enum validation is incorrect")
 	}

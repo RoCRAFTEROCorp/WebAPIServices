@@ -19,17 +19,25 @@ var languageTagPattern = regexp.MustCompile(`^[a-z]{2}(-[A-Z]{2})?$`)
 
 func defaultUserSettings() map[string]any {
 	return map[string]any{
-		"profile_visibility":     "public",
-		"friend_request_privacy": "everyone",
-		"message_privacy":        "friends",
-		"presence_visibility":    "friends",
-		"activity_visibility":    "friends",
-		"show_online_status":     true,
-		"allow_group_invites":    true,
-		"email_notifications":    true,
-		"push_notifications":     true,
-		"theme":                  "system",
-		"language":               "en",
+		"profile_visibility": "public",
+		// Profiles remain directly accessible to everyone; this setting controls only discovery.
+		"profile_search_visibility": "public",
+		"games_visibility":          "public",
+		"friends_visibility":        "public",
+		"chat_visibility":           "friends",
+		"inventory_visibility":      "public",
+		"groups_visibility":         "public",
+		"forums_visibility":         "public",
+		"friend_request_privacy":    "everyone",
+		"message_privacy":           "friends",
+		"presence_visibility":       "friends",
+		"activity_visibility":       "friends",
+		"show_online_status":        true,
+		"allow_group_invites":       true,
+		"email_notifications":       true,
+		"push_notifications":        true,
+		"theme":                     "system",
+		"language":                  "en",
 	}
 }
 
@@ -55,10 +63,12 @@ func mergeUserSettingsJSON(encoded string) (map[string]any, error) {
 		return nil, errors.New("stored user settings are invalid")
 	}
 	for key, value := range saved {
-		if _, supported := settings[key]; supported {
+		if _, supported := settings[key]; supported && key != "profile_visibility" {
 			settings[key] = value
 		}
 	}
+	// Direct profile APIs are public by platform design, regardless of legacy settings.
+	settings["profile_visibility"] = "public"
 	return settings, nil
 }
 
@@ -95,17 +105,17 @@ func UpdateUserSettings(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		}
 		for key, raw := range patch {
 			switch key {
-			case "profile_visibility":
-				value, err := decodeSettingString(raw)
-				if err != nil || !oneOf(value, "public", "friends", "private") {
-					errJSON(w, 400, "profile_visibility must be public, friends, or private")
-					return
-				}
-				settings[key] = value
 			case "friend_request_privacy", "message_privacy", "presence_visibility", "activity_visibility":
 				value, err := decodeSettingString(raw)
 				if err != nil || !oneOf(value, "everyone", "friends", "nobody") {
 					errJSON(w, 400, key+" must be everyone, friends, or nobody")
+					return
+				}
+				settings[key] = value
+			case "profile_search_visibility", "games_visibility", "friends_visibility", "chat_visibility", "inventory_visibility", "groups_visibility", "forums_visibility":
+				value, err := decodeSettingString(raw)
+				if err != nil || !oneOf(value, "public", "friends", "nobody") {
+					errJSON(w, 400, key+" must be public, friends, or nobody")
 					return
 				}
 				settings[key] = value
@@ -186,23 +196,37 @@ func userIsFriend(st *store.Store, viewerID, profileID int64) (bool, error) {
 	return err == nil, err
 }
 
-func profileVisibilityAllows(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
-	settings, err := readUserSettings(st, profileID)
+// userFeatureVisible evaluates a feature-specific visibility policy. A user's
+// own data is always visible to them; anonymous visitors only see public data.
+func userFeatureVisible(st *store.Store, am *auth.Manager, r *http.Request, ownerID int64, settingKey string) (bool, error) {
+	viewerID := optionalRequestUserID(st, am, r)
+	if viewerID == ownerID {
+		return true, nil
+	}
+	settings, err := readUserSettings(st, ownerID)
 	if err != nil {
 		return false, err
 	}
-	visibility, _ := settings["profile_visibility"].(string)
-	if visibility == "" {
-		visibility = "public"
-	}
-	viewerID := optionalRequestUserID(st, am, r)
-	if viewerID == profileID || visibility == "public" {
+	visibility, _ := settings[settingKey].(string)
+	switch visibility {
+	case "nobody":
+		return false, nil
+	case "friends":
+		return userIsFriend(st, viewerID, ownerID)
+	default:
 		return true, nil
 	}
-	if visibility == "private" || viewerID == 0 {
+}
+
+func profileVisibilityAllows(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
+	// AltoriaPlay profiles are public. Privacy controls affect discoverability
+	// and profile sections, never direct access to the public profile resource.
+	var exists int
+	err := st.DB.QueryRow(`SELECT 1 FROM users WHERE id=?`, profileID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	return userIsFriend(st, viewerID, profileID)
+	return err == nil, err
 }
 
 // profilePresenceVisible applies presence privacy consistently across the
@@ -285,6 +309,42 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return
 	}
+	viewerID := optionalRequestUserID(st, am, r)
+	friendsVisibility, _ := settings["friends_visibility"].(string)
+	showFriends := friendsVisibility != "nobody"
+	if friendsVisibility == "friends" && viewerID != id {
+		showFriends, err = userIsFriend(st, viewerID, id)
+		if err != nil {
+			errJSON(w, 500, "Profile friends privacy check failed")
+			return
+		}
+	}
+	if showFriends {
+		rows, queryErr := st.DB.Query(`SELECT u.id,u.username,COALESCE(u.display_name,''),u.avatar_url FROM friends f JOIN users u ON u.id=f.friend_id WHERE f.user_id=? ORDER BY u.username COLLATE NOCASE LIMIT 500`, id)
+		if queryErr != nil {
+			errJSON(w, 500, "Profile friends lookup failed")
+			return
+		}
+		friends := make([]map[string]any, 0)
+		for rows.Next() {
+			var friendID int64
+			var username, displayName, avatarURL string
+			if scanErr := rows.Scan(&friendID, &username, &displayName, &avatarURL); scanErr != nil {
+				rows.Close()
+				errJSON(w, 500, "Profile friends data could not be read")
+				return
+			}
+			friends = append(friends, map[string]any{"id": friendID, "username": username, "display_name": displayName, "avatar_url": avatarURL})
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			errJSON(w, 500, "Profile friends data could not be read")
+			return
+		}
+		rows.Close()
+		profile["friends"] = friends
+		profile["friends_count"] = friendCount
+	}
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM group_members WHERE user_id=?`, id).Scan(&groupCount); err != nil {
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return
@@ -304,7 +364,27 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		showActivity = friend
 	}
 	if showActivity {
-		profile["statistics"] = map[string]any{"friends": friendCount, "groups": groupCount, "published_games": gameCount}
+		statistics := map[string]any{}
+		if showFriends {
+			statistics["friends"] = friendCount
+		}
+		showGroups, groupsErr := userFeatureVisible(st, am, r, id, "groups_visibility")
+		if groupsErr != nil {
+			errJSON(w, 500, "Profile group privacy check failed")
+			return
+		}
+		if showGroups {
+			statistics["groups"] = groupCount
+		}
+		showGames, gamesErr := userFeatureVisible(st, am, r, id, "games_visibility")
+		if gamesErr != nil {
+			errJSON(w, 500, "Profile game privacy check failed")
+			return
+		}
+		if showGames {
+			statistics["published_games"] = gameCount
+		}
+		profile["statistics"] = statistics
 	}
 	ok(w, profile)
 }
