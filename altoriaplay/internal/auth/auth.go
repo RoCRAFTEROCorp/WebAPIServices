@@ -22,7 +22,9 @@ func New(ttl time.Duration) *Manager {
 	return &Manager{ttl: ttl}
 }
 
-func tokenDigest(token string) string {
+// TokenDigest returns the stable, one-way identifier used to associate activity
+// sessions with an authenticated bearer session without persisting the bearer token.
+func TokenDigest(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
 }
@@ -40,7 +42,7 @@ func (m *Manager) Issue(st *store.Store, uid int64) (string, error) {
 	if _, err := st.DB.Exec(`DELETE FROM sessions WHERE expires_at<=?`, now.Unix()); err != nil {
 		return "", fmt.Errorf("clean expired sessions: %w", err)
 	}
-	_, err := st.DB.Exec(`INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)`, tokenDigest(token), uid, now.Add(m.ttl).Unix())
+	_, err := st.DB.Exec(`INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)`, TokenDigest(token), uid, now.Add(m.ttl).Unix())
 	if err != nil {
 		return "", fmt.Errorf("persist session: %w", err)
 	}
@@ -51,7 +53,7 @@ func (m *Manager) Resolve(st *store.Store, token string) (int64, error) {
 	if m == nil || st == nil || st.DB == nil || token == "" {
 		return 0, errors.New("missing or invalid session")
 	}
-	digest := tokenDigest(token)
+	digest := TokenDigest(token)
 	var stored string
 	var uid int64
 	err := st.DB.QueryRow(`SELECT s.token,s.user_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token IN (?,?) AND s.expires_at>?`, digest, token, time.Now().Unix()).Scan(&stored, &uid)
@@ -79,6 +81,6 @@ func (m *Manager) Revoke(st *store.Store, token string) error {
 	if token == "" {
 		return errors.New("missing session token")
 	}
-	_, err := st.DB.Exec(`DELETE FROM sessions WHERE token IN (?,?)`, tokenDigest(token), token)
+	_, err := st.DB.Exec(`DELETE FROM sessions WHERE token IN (?,?)`, TokenDigest(token), token)
 	return err
 }

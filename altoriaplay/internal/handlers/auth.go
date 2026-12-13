@@ -22,7 +22,7 @@ type creds struct {
 	Password string `json:"password"`
 }
 
-func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int64, adminCfg config.AdminConfig, onlinePresence int) http.HandlerFunc {
+func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int64, adminCfg config.AdminConfig, presenceCodes map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var c creds
 		if err := decode(r, &c); err != nil {
@@ -123,17 +123,19 @@ func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int
 			errJSON(w, 500, "account created but session could not be issued; please log in")
 			return
 		}
-		// A successful registration also creates an authenticated session.
-		if _, err := st.DB.Exec(`UPDATE users SET presence=? WHERE id=?`, onlinePresence, uid); err != nil {
+		// Account creation includes a real authenticated session. Recompute the
+		// effective state rather than overwriting a possible Studio/game session.
+		presence, err := refreshPresence(st, uid, presenceCodes)
+		if err != nil {
 			_ = am.Revoke(st, token)
 			errJSON(w, 500, "account created but presence could not be initialized")
 			return
 		}
-		ok(w, map[string]any{"user_id": uid, "token": token, "is_admin": promote, "presence": onlinePresence})
+		ok(w, map[string]any{"user_id": uid, "token": token, "is_admin": promote, "presence": presence})
 	}
 }
 
-func Login(st *store.Store, am *auth.Manager, onlinePresence int) http.HandlerFunc {
+func Login(st *store.Store, am *auth.Manager, presenceCodes map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var c creds
 		if err := decode(r, &c); err != nil || len(c.Password) == 0 || len(c.Password) > 72 {
@@ -169,16 +171,17 @@ func Login(st *store.Store, am *auth.Manager, onlinePresence int) http.HandlerFu
 			errJSON(w, 500, "could not create session")
 			return
 		}
-		if _, err := st.DB.Exec(`UPDATE users SET presence=? WHERE id=?`, onlinePresence, uid); err != nil {
+		presence, err := refreshPresence(st, uid, presenceCodes)
+		if err != nil {
 			_ = am.Revoke(st, token)
 			errJSON(w, 500, "session created but presence could not be updated")
 			return
 		}
-		ok(w, map[string]any{"user_id": uid, "token": token, "presence": onlinePresence})
+		ok(w, map[string]any{"user_id": uid, "token": token, "presence": presence})
 	}
 }
 
-func Logout(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func Logout(st *store.Store, am *auth.Manager, presenceCodes map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := bearer(r)
 		if token == "" {
@@ -191,13 +194,19 @@ func Logout(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		if uid > 0 {
-			var active int
-			if err := st.DB.QueryRow(`SELECT COUNT(*) FROM sessions WHERE user_id=? AND expires_at>?`, uid, time.Now().Unix()).Scan(&active); err == nil && active == 0 {
-				if _, err := st.DB.Exec(`UPDATE users SET presence=0 WHERE id=?`, uid); err != nil {
-					errJSON(w, 500, "session ended but presence could not be updated")
-					return
-				}
+			// A logout ends activity started by this exact bearer session only.
+			// Sessions on another device remain active.
+			if _, err := st.DB.Exec(`DELETE FROM presence_sessions WHERE user_id=? AND auth_token_hash=?`, uid, auth.TokenDigest(token)); err != nil {
+				errJSON(w, 500, "session ended but activity sessions could not be cleared")
+				return
 			}
+			presence, err := refreshPresence(st, uid, presenceCodes)
+			if err != nil {
+				errJSON(w, 500, "session ended but presence could not be updated")
+				return
+			}
+			ok(w, map[string]any{"logged_out": true, "presence": presence})
+			return
 		}
 		ok(w, map[string]any{"logged_out": true})
 	}

@@ -1266,8 +1266,12 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | PUT | /altoriaplay-service/users/me/avatar/body-colors | Update one or more body-part colors |
 | POST | /altoriaplay-service/users/me/avatar/items/{id}/wear | Wear an owned, avatar-compatible catalog item |
 | DELETE | /altoriaplay-service/users/me/avatar/items/{id} | Remove a worn item |
-| PUT | /altoriaplay-service/presence | Set status to a value configured in `altoriaplay.presence_codes` (defaults: 1 = Online, 2 = In Studio, 3 = In Game) |
 | GET | /altoriaplay-service/presence | Presence list for all users |
+| PUT | /altoriaplay-service/presence | Legacy Studio-only lease adapter; new clients should use session routes |
+| POST | /altoriaplay-service/presence/sessions/studio/start | Start an authenticated Studio activity session |
+| POST | /altoriaplay-service/presence/sessions/games/{game_id}/start | Start an authenticated game activity session |
+| POST | /altoriaplay-service/presence/sessions/{session_id}/heartbeat | Renew one activity session lease |
+| DELETE | /altoriaplay-service/presence/sessions/{session_id} | End one activity session without affecting other sessions |
 | GET | /altoriaplay-service/friends | Friends list |
 | POST | /altoriaplay-service/friend-requests | Send a friend request |
 | GET | /altoriaplay-service/friend-requests | Pending incoming requests |
@@ -1624,11 +1628,42 @@ without written permission.
 
 ## Presence lifecycle
 
-Presence is updated automatically for successful AltoriaPlay authentication:
-- `POST /altoriaplay-service/auth/register` and `POST /altoriaplay-service/auth/login` set the user's presence to the configured `presence_codes.online` value.
-- The AltoriaPlay Studio `--login` and `--signup` flows automatically send an authenticated presence transition to `presence_codes.in_studio` after the token is saved. No manual `curl` command is required.
-- `POST /altoriaplay-service/auth/logout` sets the user to `0` only after their last unexpired session is revoked.
+Presence is calculated by the backend from live authenticated sessions. Clients do
+not set numeric presence values directly.
 
-The Studio client uses the existing authenticated `PUT /altoriaplay-service/presence` API internally. Game presence (`in_game`) must be emitted by the game runtime when a player joins/leaves a game. This repository currently contains the Studio networking demo and HTTP API, but does not contain an authenticated game-player runtime/session implementation from which the backend could infer game entry or exit. A raw TCP connection alone cannot safely identify an AltoriaPlay account. Until that runtime is connected, game transitions cannot be made automatic solely by changing the HTTP backend.
+- Successful `POST /altoriaplay-service/auth/register` and
+  `POST /altoriaplay-service/auth/login` create an authenticated session and
+  automatically produce `online` (`presence_codes.online`) when there is no active
+  Studio or game activity.
+- After Studio has authenticated with its AltoriaPlay bearer token, it starts a
+  Studio activity by calling
+  `POST /altoriaplay-service/presence/sessions/studio/start`.
+- When a player enters a game, that game's runtime calls
+  `POST /altoriaplay-service/presence/sessions/games/{game_id}/start` using that
+  player's bearer token. The backend verifies that the game exists.
+- The start response contains a random `session_id`. The runtime must call
+  `POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat` every
+  15 seconds while the activity is active.
+- On an orderly exit, the runtime calls
+  `DELETE /altoriaplay-service/presence/sessions/{session_id}`. A lost process or
+  network connection is handled by the backend: activity leases expire after
+  60 seconds without a heartbeat and the background janitor recalculates presence.
+- Logging out revokes the exact bearer session and clears activity sessions created
+  by that bearer only. Other signed-in devices and their sessions are preserved.
 
-The accepted presence values are read from `altoriaplay.presence_codes` in `config.json` (defaults: `online=1`, `in_studio=2`, `in_game=3`). The numeric `PUT` endpoint remains available for integrations, but normal Studio authentication performs its transition automatically.
+The effective state is selected across all active sessions in this order:
+`in_studio` (2) when at least one Studio session is active; otherwise `in_game` (3)
+when at least one game session is active; otherwise `online` (1) when at least one
+authenticated account session remains; otherwise `0` (offline). Consequently, ending
+a game does not set a user to `online` while Studio is still active, and ending one
+of several game sessions does not hide the remaining game activity. The state codes
+are read from `altoriaplay.presence_codes` in `config.json`.
+
+The legacy `PUT /altoriaplay-service/presence` route remains temporarily for the
+existing Studio auth client: `status=in_studio` renews one Studio lease associated
+with that bearer token, and `status=online` releases that lease. It does not accept
+an arbitrary presence override or create game sessions. This compatibility lease
+expires after 60 seconds unless renewed. New Studio builds should use the explicit
+start/heartbeat/end session routes above. Studio and game runtimes must report their
+own lifecycle events; the backend cannot infer a game launch from an unrelated
+HTTP request or an anonymous TCP socket.

@@ -89,9 +89,9 @@ func run() error {
 	// trust X-Forwarded-For here: only enable proxy-aware IPs at a trusted edge.
 	registerLimiter := newIPRateLimiter(5, time.Minute)
 	loginLimiter := newIPRateLimiter(10, time.Minute)
-	mux.Handle("POST /altoriaplay-service/auth/register", withIPRateLimit(registerLimiter, gate(f.Auth && f.Registration, "registration", handlers.Register(st, authMgr, int64(cfg.Auth.BcryptCost), cfg.AltoriaPlay.Economy.StartingBalance, cfg.AltoriaPlay.Admin, cfg.AltoriaPlay.PresenceCodes["online"]))))
-	mux.Handle("POST /altoriaplay-service/auth/login", withIPRateLimit(loginLimiter, gate(f.Auth, "auth", handlers.Login(st, authMgr, cfg.AltoriaPlay.PresenceCodes["online"]))))
-	mux.Handle("POST /altoriaplay-service/auth/logout", gate(f.Auth, "auth", handlers.Logout(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/auth/register", withIPRateLimit(registerLimiter, gate(f.Auth && f.Registration, "registration", handlers.Register(st, authMgr, int64(cfg.Auth.BcryptCost), cfg.AltoriaPlay.Economy.StartingBalance, cfg.AltoriaPlay.Admin, cfg.AltoriaPlay.PresenceCodes))))
+	mux.Handle("POST /altoriaplay-service/auth/login", withIPRateLimit(loginLimiter, gate(f.Auth, "auth", handlers.Login(st, authMgr, cfg.AltoriaPlay.PresenceCodes))))
+	mux.Handle("POST /altoriaplay-service/auth/logout", gate(f.Auth, "auth", handlers.Logout(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr)))
 
 	// Profiles and inventory.
@@ -117,9 +117,15 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/users/me/avatar/items/{id}/wear", gate(avatarEnabled, "avatar", handlers.WearAvatarItem(st, authMgr, cfg.AltoriaPlay.Avatar.MaxWearItems)))
 	mux.Handle("DELETE /altoriaplay-service/users/me/avatar/items/{id}", gate(avatarEnabled, "avatar", handlers.RemoveAvatarItem(st, authMgr)))
 
-	// Presence and friendship.
-	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	// Presence is derived from authenticated device activity sessions. Studio and
+	// each game run own independent leases; runtimes heartbeat and end only their
+	// own session, so closing one activity cannot overwrite another.
 	mux.Handle("GET /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.GetPresence(st, authMgr)))
+	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("POST /altoriaplay-service/presence/sessions/studio/start", gate(f.Presence, "presence", handlers.StartStudioPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("POST /altoriaplay-service/presence/sessions/games/{game_id}/start", gate(f.Presence, "presence", handlers.StartGamePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat", gate(f.Presence, "presence", handlers.HeartbeatPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("DELETE /altoriaplay-service/presence/sessions/{session_id}", gate(f.Presence, "presence", handlers.EndPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
@@ -271,6 +277,9 @@ func run() error {
 
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if f.Presence {
+		go handlers.RunPresenceSessionJanitor(signalCtx, st, cfg.AltoriaPlay.PresenceCodes)
+	}
 	select {
 	case err := <-serveErr:
 		return err

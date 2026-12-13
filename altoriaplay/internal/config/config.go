@@ -332,6 +332,11 @@ func (c *Config) Validate() error {
 		}
 		seenPresenceCodes[code] = true
 	}
+	for name := range validPresenceNames {
+		if _, ok := c.AltoriaPlay.PresenceCodes[name]; !ok {
+			return fmt.Errorf("altoriaplay.presence_codes.%s is required", name)
+		}
+	}
 	if c.AltoriaPlay.Forums.DefaultSettings == nil {
 		c.AltoriaPlay.Forums.DefaultSettings = map[string]any{"locked": false, "allow_replies": true}
 	}

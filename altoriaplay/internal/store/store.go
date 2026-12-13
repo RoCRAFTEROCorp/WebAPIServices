@@ -111,6 +111,7 @@ func (s *Store) init() error {
 	schema := []string{
 		`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,display_name TEXT,bio TEXT DEFAULT '',avatar_url TEXT DEFAULT '',profile_banner_url TEXT NOT NULL DEFAULT '',website TEXT NOT NULL DEFAULT '',presence INTEGER DEFAULT 0,is_admin INTEGER DEFAULT 0,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER NOT NULL,expires_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS presence_sessions(session_id VARCHAR(64) PRIMARY KEY,user_id BIGINT NOT NULL,auth_token_hash VARCHAR(64) NOT NULL,session_type VARCHAR(16) NOT NULL,game_id BIGINT NOT NULL DEFAULT 0,last_seen_at BIGINT NOT NULL,expires_at BIGINT NOT NULL,created_at BIGINT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS wallets(user_id INTEGER PRIMARY KEY,bricks INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS platform_settings(key TEXT PRIMARY KEY,value TEXT)`,
 		`CREATE TABLE IF NOT EXISTS catalog_items(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,description TEXT,price_bricks INTEGER,asset_type TEXT,asset_blob BLOB,creator_id INTEGER,published INTEGER DEFAULT 0,created_at INTEGER)`,
@@ -172,6 +173,8 @@ func (s *Store) init() error {
 	indexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_presence_sessions_user_expiry ON presence_sessions(user_id,expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_presence_sessions_auth_token ON presence_sessions(auth_token_hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_inventory_user ON user_inventory(user_id, acquired_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_avatar_items_user ON user_avatar_items(user_id,equipped_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_avatar_items_catalog ON user_avatar_items(catalog_item_id)`,

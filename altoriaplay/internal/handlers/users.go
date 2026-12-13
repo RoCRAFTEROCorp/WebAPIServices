@@ -160,54 +160,6 @@ func GetUserInventory(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	}
 }
 
-func validPresenceStatus(status int, allowed map[int]struct{}) bool {
-	_, ok := allowed[status]
-	return ok
-}
-
-func SetPresence(st *store.Store, am *auth.Manager) http.HandlerFunc {
-	return SetPresenceWithCodes(st, am, map[string]int{"online": 1, "in_studio": 2, "in_game": 3})
-}
-
-// SetPresenceWithCodes validates status values against the configured presence
-// codes. The map is copied when the handler is constructed so concurrent
-// requests never read mutable application configuration.
-func SetPresenceWithCodes(st *store.Store, am *auth.Manager, codes map[string]int) http.HandlerFunc {
-	allowed := make(map[int]struct{}, len(codes))
-	for _, code := range codes {
-		if code > 0 {
-			allowed[code] = struct{}{}
-		}
-	}
-	if len(allowed) == 0 {
-		allowed[1] = struct{}{}
-		allowed[2] = struct{}{}
-		allowed[3] = struct{}{}
-	}
-	return func(w http.ResponseWriter, r *http.Request) {
-		uid, authenticated := requireAuth(st, am, w, r)
-		if !authenticated {
-			return
-		}
-		var body struct {
-			Status int `json:"status"`
-		}
-		if err := decode(r, &body); err != nil {
-			decodeFailure(w, err, "invalid JSON body")
-			return
-		}
-		if !validPresenceStatus(body.Status, allowed) {
-			errJSON(w, 400, "status is not configured in altoriaplay.presence_codes")
-			return
-		}
-		if _, err := st.DB.Exec(`UPDATE users SET presence=? WHERE id=?`, body.Status, uid); err != nil {
-			errJSON(w, 500, "presence update failed")
-			return
-		}
-		ok(w, map[string]any{"status": body.Status})
-	}
-}
-
 func GetPresence(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		viewerID := optionalRequestUserID(st, am, r)
