@@ -30,7 +30,7 @@ func defaultUserSettings() map[string]any {
 		"forums_visibility":         "public",
 		"friend_request_privacy":    "everyone",
 		"message_privacy":           "friends",
-		"presence_visibility":       "friends",
+		"presence_visibility":       "everyone",
 		"activity_visibility":       "friends",
 		"show_online_status":        true,
 		"allow_group_invites":       true,
@@ -107,8 +107,14 @@ func UpdateUserSettings(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			switch key {
 			case "friend_request_privacy", "message_privacy", "presence_visibility", "activity_visibility":
 				value, err := decodeSettingString(raw)
-				if err != nil || !oneOf(value, "everyone", "friends", "nobody") {
-					errJSON(w, 400, key+" must be everyone, friends, or nobody")
+				valid := oneOf(value, "everyone", "friends", "nobody")
+				// "public" is accepted as a compatibility alias for "everyone"
+				// because the other public-profile visibility settings use that term.
+				if key == "presence_visibility" && value == "public" {
+					value, valid = "everyone", true
+				}
+				if err != nil || !valid {
+					errJSON(w, 400, key+" must be everyone (or public for presence), friends, or nobody")
 					return
 				}
 				settings[key] = value
@@ -232,28 +238,41 @@ func profileVisibilityAllows(st *store.Store, am *auth.Manager, r *http.Request,
 // presenceVisibleWithSettings applies the same privacy policy to every
 // presence-bearing response. A user can always see their own state.
 func presenceVisibleWithSettings(settings map[string]any, viewerID, profileID int64, isFriend bool) bool {
-	if viewerID == profileID {
+	// The account owner always sees their own status, regardless of privacy
+	// preferences or malformed/missing optional settings.
+	if viewerID > 0 && viewerID == profileID {
 		return true
 	}
-	if settings["show_online_status"] != true || settings["presence_visibility"] == "nobody" {
+	if settings["show_online_status"] != true {
 		return false
 	}
-	if settings["presence_visibility"] == "friends" {
+	visibility, _ := settings["presence_visibility"].(string)
+	switch visibility {
+	case "nobody":
+		return false
+	case "friends":
 		return isFriend
+	case "everyone", "public", "":
+		// Empty is treated as the public default for older/incomplete settings.
+		return true
+	default:
+		return false
 	}
-	return true
 }
 
-// profilePresenceVisible applies presence privacy consistently across the
-// compact user endpoint and the expanded profile endpoint.
-func profilePresenceVisible(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
-	viewerID := optionalRequestUserID(st, am, r)
+// profilePresenceVisibleForViewer applies presence privacy consistently across
+// the compact user endpoint and the expanded profile endpoint.
+func profilePresenceVisibleForViewer(st *store.Store, viewerID, profileID int64) (bool, error) {
+	if viewerID > 0 && viewerID == profileID {
+		return true, nil
+	}
 	settings, err := readUserSettings(st, profileID)
 	if err != nil {
 		return false, err
 	}
 	isFriend := false
-	if viewerID != profileID && settings["presence_visibility"] == "friends" {
+	visibility, _ := settings["presence_visibility"].(string)
+	if visibility == "friends" {
 		isFriend, err = userIsFriend(st, viewerID, profileID)
 		if err != nil {
 			return false, err
@@ -284,6 +303,10 @@ func GetMyProfile(st *store.Store, am *auth.Manager, presenceCodes ...map[string
 }
 
 func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http.ResponseWriter, id int64, presenceCodes ...map[string]int) {
+	// Resolve an optional bearer token before reconciling presence. Resolve also
+	// migrates legacy plaintext session rows to their hash, allowing active
+	// Studio/game leases to match their owning auth session during refresh.
+	viewerID := optionalRequestUserID(st, am, r)
 	allowed, err := profileVisibilityAllows(st, am, r, id)
 	if err != nil {
 		errJSON(w, 500, "Profile privacy settings could not be read")
@@ -314,7 +337,7 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		return
 	}
 	profile := publicUser(u)
-	showPresence, presenceErr := profilePresenceVisible(st, am, r, id)
+	showPresence, presenceErr := profilePresenceVisibleForViewer(st, viewerID, id)
 	if presenceErr != nil {
 		errJSON(w, 500, "Profile presence privacy check failed")
 		return
@@ -327,7 +350,6 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return
 	}
-	viewerID := optionalRequestUserID(st, am, r)
 	friendsVisibility, _ := settings["friends_visibility"].(string)
 	showFriends := friendsVisibility != "nobody"
 	if friendsVisibility == "friends" && viewerID != id {

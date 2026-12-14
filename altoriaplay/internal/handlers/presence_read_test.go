@@ -122,6 +122,72 @@ func TestPresenceReadEndpointsReconcileStateAndUseConfiguredCodes(t *testing.T) 
 	}
 }
 
+func TestPresenceIsPublicByDefaultAndOwnerAlwaysSeesOwnStatus(t *testing.T) {
+	st, am, ownerToken := newPresenceTestFixture(t)
+	codes := map[string]int{"online": 110, "in_studio": 220, "in_game": 330}
+
+	// A newly registered account has no explicit settings row. Public presence
+	// is therefore visible by default, while users can still opt into friends
+	// or nobody visibility later.
+	startGame := StartGamePresenceSession(st, am, codes)
+	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
+	gameReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	gameReq.SetPathValue("game_id", "1")
+	gameRec := httptest.NewRecorder()
+	startGame.ServeHTTP(gameRec, gameReq)
+	_ = presenceSessionID(t, gameRec)
+
+	publicProfile := GetUserProfile(st, am, codes)
+	publicData := responseData(t, servePresencePath(publicProfile, http.MethodGet, "/users/1/profile", "", "id", "1"))
+	if got := publicData["presence"]; got != float64(codes["in_game"]) {
+		t.Fatalf("public profile should expose configured in_game code by default, got %#v", got)
+	}
+
+	myProfile := GetMyProfile(st, am, codes)
+	myData := responseData(t, servePresencePath(myProfile, http.MethodGet, "/users/me/profile", ownerToken, "", ""))
+	if got := myData["presence"]; got != float64(codes["in_game"]) {
+		t.Fatalf("current user's profile should expose configured in_game code, got %#v", got)
+	}
+
+	presenceList := GetPresence(st, am, codes)
+	listRec := servePresencePath(presenceList, http.MethodGet, "/presence", "", "", "")
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("anonymous GET /presence failed: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var envelope struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode GET /presence: %v", err)
+	}
+	found := false
+	for _, entry := range envelope.Data {
+		if entry["user_id"] == float64(1) {
+			found = true
+			if got := entry["presence"]; got != float64(codes["in_game"]) {
+				t.Fatalf("global presence should expose configured in_game code by default, got %#v", got)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("global presence list did not contain the account")
+	}
+
+	// Explicit privacy choices still apply to other viewers, but never hide
+	// the status from the account owner.
+	if _, err := st.DB.Exec(`INSERT INTO user_settings(user_id,settings_json,updated_at) VALUES(1,?,?)`, `{"presence_visibility":"nobody","show_online_status":false}`, time.Now().Unix()); err != nil {
+		t.Fatalf("set private presence: %v", err)
+	}
+	privatePublicData := responseData(t, servePresencePath(publicProfile, http.MethodGet, "/users/1/profile", "", "id", "1"))
+	if _, exists := privatePublicData["presence"]; exists {
+		t.Fatal("anonymous public profile must respect explicit nobody visibility")
+	}
+	privateMyData := responseData(t, servePresencePath(myProfile, http.MethodGet, "/users/me/profile", ownerToken, "", ""))
+	if got := privateMyData["presence"]; got != float64(codes["in_game"]) {
+		t.Fatalf("owner should still see configured in_game code with private visibility, got %#v", got)
+	}
+}
+
 func TestPresenceListAndPublicProfilesRespectPresencePrivacy(t *testing.T) {
 	st, am, ownerToken := newPresenceTestFixture(t)
 	if _, err := st.DB.Exec(

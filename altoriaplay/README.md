@@ -1438,7 +1438,8 @@ Authentication is required. Supported settings and values are:
   `chat_visibility`, `inventory_visibility`, `groups_visibility`, and
   `forums_visibility`: `public`, `friends`, or `nobody`.
 - `friend_request_privacy`, `message_privacy`, `presence_visibility`, and
-  `activity_visibility`: `everyone`, `friends`, or `nobody`.
+  `activity_visibility`: `everyone`, `friends`, or `nobody`. `presence_visibility`
+  also accepts `public` as an alias for `everyone`.
 - `show_online_status`, `allow_group_invites`, `email_notifications`, and
   `push_notifications`: booleans.
 - `theme`: `system`, `light`, or `dark`.
@@ -1471,8 +1472,11 @@ Content-Type: application/json
 ```
 
 Settings are persisted in the configured database (SQLite, PostgreSQL, or MySQL), and
-defaults are merged for accounts without saved settings. Presence visibility is applied
-consistently to the global presence list, `/auth/me`, public profiles, and friend lists.
+defaults are merged for accounts without saved settings. Presence is visible to everyone
+by default (`presence_visibility: "everyone"`); users can restrict it to friends or hide
+it with `nobody`, and `show_online_status: false` also hides it from other viewers.
+Presence visibility is applied consistently to the global presence list, `/auth/me`, public
+profiles, and friend lists.
 Each user always sees their own presence; other viewers must satisfy that user's
 `show_online_status` and `presence_visibility` settings. Friend-request and direct-message
 privacy are checked when requests are created or sent; group-invite preferences are
