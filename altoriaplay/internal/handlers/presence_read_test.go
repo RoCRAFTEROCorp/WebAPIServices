@@ -123,7 +123,7 @@ func TestPresenceReadEndpointsReconcileStateAndUseConfiguredCodes(t *testing.T) 
 }
 
 func TestPresenceListAndPublicProfilesRespectPresencePrivacy(t *testing.T) {
-	st, am, token := newPresenceTestFixture(t)
+	st, am, _ := newPresenceTestFixture(t)
 	if _, err := st.DB.Exec(
 		`INSERT INTO user_settings(user_id,settings_json,updated_at) VALUES(1,?,?)`,
 		`{"presence_visibility":"friends","show_online_status":true}`,
