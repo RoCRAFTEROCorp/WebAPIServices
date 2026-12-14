@@ -16,7 +16,7 @@ target_link_libraries(main PRIVATE Jolt::Jolt)
 
 ## Cambios realizados
 
-- `BUILD-WINDOWS.bat` detecta `VCPKG_ROOT` desde el entorno, `C:\dev\vcpkg` o
+- `BUILD-WINDOWS.bat` detecta `VCPKG_ROOT` desde el entorno, `C:\vcpkg` (también admite `C:\dev\vcpkg`) o
   `%USERPROFILE%\vcpkg`.
 - Comprueba que existen `vcpkg.exe` y `scripts/buildsystems/vcpkg.cmake`.
 - Ejecuta `vcpkg install joltphysics:x64-windows` para asegurar que el paquete
@@ -32,7 +32,7 @@ target_link_libraries(main PRIVATE Jolt::Jolt)
 
 ## Cómo utilizarlo
 
-1. Asegúrate de que vcpkg está en `C:\dev\vcpkg` o establece la variable de
+1. Asegúrate de que vcpkg está en `C:\vcpkg` (también admite `C:\dev\vcpkg`) o establece la variable de
    entorno `VCPKG_ROOT` a la carpeta raíz de tu instalación.
 2. Desde `altoriaplay\studio`, ejecuta `BUILD-WINDOWS.bat`.
 3. El script instala/valida Jolt, configura con el toolchain y compila Studio,

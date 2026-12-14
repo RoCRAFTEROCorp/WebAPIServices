@@ -54,13 +54,29 @@ Then pass the vcpkg toolchain file to CMake and disable fetching:
 
 ## Configure the Qt kit
 
+Studio requires a Qt 6.4+ **MSVC 2022 x64** kit with the Widgets, Network,
+OpenGL and OpenGLWidgets components. Having Qt Creator installed, or having a
+MinGW kit installed, is not sufficient for the Visual Studio 2022 generator.
+
 Set `CMAKE_PREFIX_PATH` to the Qt kit directory, not its `lib/cmake/Qt6`
 subdirectory. Replace the sample version with the one installed:
 
 ```powershell
-$env:CMAKE_PREFIX_PATH = 'C:\Qt\6.8.3\msvc2022_64'
-$env:QTDIR = $env:CMAKE_PREFIX_PATH
+$env:ALTORIA_QT6_PREFIX = 'C:\Qt\6.8.3\msvc2022_64'
+$env:CMAKE_PREFIX_PATH = $env:ALTORIA_QT6_PREFIX
+$env:QTDIR = $env:ALTORIA_QT6_PREFIX
 ```
+
+You can locate the Qt package config from PowerShell with:
+
+```powershell
+Get-ChildItem C:\Qt -Filter Qt6Config.cmake -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+```
+
+A valid path should look like
+`C:\Qt\6.8.3\msvc2022_64\lib\cmake\Qt6\Qt6Config.cmake`.
+The updated `BUILD-WINDOWS.bat` can auto-detect a complete kit in the standard
+`C:\Qt\6.x.x\msvc2022_64` layout; otherwise set `ALTORIA_QT6_PREFIX`.
 
 ## Build (strict: Qt + Vulkan + ENet)
 

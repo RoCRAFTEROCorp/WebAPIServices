@@ -57,7 +57,7 @@ cmake -S . -B build `
 En PowerShell, una vez que vcpkg esté clonado y preparado:
 
 ```powershell
-$env:VCPKG_ROOT = 'C:\dev\vcpkg'
+$env:VCPKG_ROOT = 'C:\vcpkg'
 & "$env:VCPKG_ROOT\vcpkg.exe" install joltphysics:x64-windows
 ```
 
@@ -67,7 +67,7 @@ Comprueba que existe el toolchain:
 Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
 ```
 
-Debe devolver `True`. `BUILD-WINDOWS.bat` detecta por defecto `C:\dev\vcpkg` o `%USERPROFILE%\vcpkg`, instala/valida `joltphysics:x64-windows` y pasa el toolchain a CMake. El script usa un build directory nuevo (`%LOCALAPPDATA%\AltoriaPlayStudioBuild-vcpkg`) porque CMake fija el toolchain durante la primera configuración.
+Debe devolver `True`. `BUILD-WINDOWS.bat` detecta por defecto `C:\vcpkg`, `C:\dev\vcpkg` o `%USERPROFILE%\vcpkg`, instala/valida `joltphysics:x64-windows` y pasa el toolchain a CMake. El script usa un build directory nuevo (`%LOCALAPPDATA%\AltoriaPlayStudioBuild-vcpkg`) porque CMake fija el toolchain durante la primera configuración.
 
 La integración oficial de vcpkg se consume con `find_package(Jolt CONFIG REQUIRED)` y el target `Jolt::Jolt`.
 
