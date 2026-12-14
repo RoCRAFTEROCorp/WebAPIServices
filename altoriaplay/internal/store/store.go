@@ -122,6 +122,9 @@ func (s *Store) init() error {
 		`CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,name TEXT,description TEXT,published INTEGER DEFAULT 0,atpf_blob BLOB,created_at INTEGER,updated_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS game_versions(id INTEGER PRIMARY KEY AUTOINCREMENT,game_id BIGINT NOT NULL,owner_id BIGINT NOT NULL,version_number BIGINT NOT NULL,atpf_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,created_at BIGINT NOT NULL,UNIQUE(game_id,version_number),FOREIGN KEY(game_id) REFERENCES games(id) ON DELETE CASCADE)`,
 		`CREATE TABLE IF NOT EXISTS development_assets(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL,name VARCHAR(128) NOT NULL,description VARCHAR(4000) NOT NULL DEFAULT '',asset_type VARCHAR(64) NOT NULL,format VARCHAR(16) NOT NULL,asset_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,visibility VARCHAR(16) NOT NULL DEFAULT 'private',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS development_asset_versions(id INTEGER PRIMARY KEY AUTOINCREMENT,asset_id BIGINT NOT NULL,owner_id BIGINT NOT NULL,version_number BIGINT NOT NULL,asset_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,comment VARCHAR(1000) NOT NULL DEFAULT '',created_at BIGINT NOT NULL,UNIQUE(asset_id,version_number),FOREIGN KEY(asset_id) REFERENCES development_assets(id) ON DELETE CASCADE)`,
+		`CREATE TABLE IF NOT EXISTS asset_upload_sessions(upload_id VARCHAR(64) PRIMARY KEY,asset_id BIGINT NOT NULL DEFAULT 0,owner_id BIGINT NOT NULL,name VARCHAR(128) NOT NULL,description VARCHAR(4000) NOT NULL DEFAULT '',asset_type VARCHAR(64) NOT NULL,format VARCHAR(16) NOT NULL,visibility VARCHAR(16) NOT NULL,total_bytes BIGINT NOT NULL,chunk_size BIGINT NOT NULL,expected_sha256 CHAR(64) NOT NULL,created_at BIGINT NOT NULL,expires_at BIGINT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS asset_upload_chunks(upload_id VARCHAR(64) NOT NULL,chunk_index BIGINT NOT NULL,chunk_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,created_at BIGINT NOT NULL,PRIMARY KEY(upload_id,chunk_index),FOREIGN KEY(upload_id) REFERENCES asset_upload_sessions(upload_id) ON DELETE CASCADE)`,
 		`CREATE TABLE IF NOT EXISTS game_assets(game_id BIGINT NOT NULL,asset_id BIGINT NOT NULL,required INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,PRIMARY KEY(game_id,asset_id),FOREIGN KEY(game_id) REFERENCES games(id) ON DELETE CASCADE,FOREIGN KEY(asset_id) REFERENCES development_assets(id) ON DELETE RESTRICT)`,
 		`CREATE TABLE IF NOT EXISTS friend_requests(id INTEGER PRIMARY KEY AUTOINCREMENT,from_user_id INTEGER,to_user_id INTEGER,status TEXT,created_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS friends(user_id INTEGER,friend_id INTEGER,created_at INTEGER,PRIMARY KEY(user_id,friend_id))`,
@@ -151,6 +154,7 @@ func (s *Store) init() error {
 		{"groups", "cover_url", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "profile_banner_url", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "website", "TEXT NOT NULL DEFAULT ''"},
+		{"asset_upload_sessions", "asset_id", "BIGINT NOT NULL DEFAULT 0"},
 	} {
 		var exists int
 		var check string
@@ -190,6 +194,9 @@ func (s *Store) init() error {
 		`CREATE INDEX IF NOT EXISTS idx_games_owner ON games(owner_id,updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_game_versions_game ON game_versions(game_id,version_number DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_development_assets_owner ON development_assets(owner_id,updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_development_asset_versions_asset ON development_asset_versions(asset_id,version_number DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_upload_sessions_expiry ON asset_upload_sessions(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_upload_sessions_owner ON asset_upload_sessions(owner_id,created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_game_assets_asset ON game_assets(asset_id,game_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_friends_reverse ON friends(friend_id,user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_forum_posts_forum ON forum_posts(forum_id,created_at DESC)`,

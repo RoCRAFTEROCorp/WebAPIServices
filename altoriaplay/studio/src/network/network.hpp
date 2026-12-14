@@ -21,6 +21,10 @@ class NetworkServer {
 public:
     virtual ~NetworkServer() = default;
     virtual bool  listen(uint16_t port)                                   = 0;
+    virtual bool  listen(uint16_t port, const std::string& bind_address) {
+        (void)bind_address;
+        return listen(port);
+    }
     virtual void  poll(std::vector<NetworkEvent>& out)                    = 0;
     virtual void  send(PeerID peer, const std::string& msg)               = 0;
     virtual void  broadcast(const std::string& msg, PeerID exclude = 0)   = 0;

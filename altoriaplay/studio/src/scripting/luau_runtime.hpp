@@ -43,6 +43,7 @@ public:
     ScriptResult start_script(const std::string& script_name, const std::string& source);
     ScriptResult step(double delta_seconds);
     ScriptResult fire_event(const std::string& event_instance_id, double delta_seconds);
+    ScriptResult fire_event_instance(const std::string& event_instance_id, const std::string& argument_instance_id);
     bool running() const;
     void stop();
 

@@ -96,9 +96,11 @@ add_library(altoria_studio_core STATIC
     src/network/auth.cpp
     src/engine/editor_features.cpp
     src/engine/mesh.cpp
+    src/engine/gltf.cpp
     src/engine/character.cpp
     src/platform/project_branches.cpp
     src/platform/asset_versions.cpp
+    src/platform/project_recovery.cpp
     src/server/dedicated_server.cpp)
 target_include_directories(altoria_studio_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_CURL_TARGET} Threads::Threads)

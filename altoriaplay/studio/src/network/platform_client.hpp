@@ -52,6 +52,17 @@ public:
     QNetworkReply* updateDevelopmentAsset(qint64 assetId, const QString& name,
                                           const QString& description, const QString& visibility);
     QNetworkReply* deleteDevelopmentAsset(qint64 assetId);
+    QNetworkReply* listDevelopmentAssetVersions(qint64 assetId);
+    QNetworkReply* createDevelopmentAssetVersion(qint64 assetId, const QString& comment);
+    QNetworkReply* downloadDevelopmentAssetVersion(qint64 assetId, qint64 versionId);
+    QNetworkReply* createAssetUploadSession(const QString& name, const QString& description,
+                                            const QString& assetType, const QString& format,
+                                            const QString& visibility, qint64 totalBytes,
+                                            qint64 chunkSize, const QString& sha256, qint64 targetAssetId = 0);
+    QNetworkReply* uploadAssetChunk(const QString& uploadId, qint64 index, const QByteArray& bytes);
+    QNetworkReply* getAssetUploadStatus(const QString& uploadId);
+    QNetworkReply* completeAssetUpload(const QString& uploadId);
+    QNetworkReply* cancelAssetUpload(const QString& uploadId);
 
 private:
     QNetworkReply* request(const QByteArray& method, const QString& path,

@@ -57,6 +57,23 @@ bool transform_selection(ATDocument& document, const SelectionSet& selection,
                          Vec3 translation, float yaw_radians, float scale_factor,
                          const SnapSettings& snap);
 
+enum class AlignmentMode { Minimum, Center, Maximum };
+
+// Model hierarchy operations preserve world-space transforms because the
+// current DataModel stores transforms in world space rather than local space.
+bool duplicate_selection(ATDocument& document, const SelectionSet& selection,
+                         Vec3 offset, SelectionSet& duplicated, std::string& error);
+bool group_selection(ATDocument& document, const SelectionSet& selection,
+                     const std::string& group_name, std::string& group_id,
+                     std::string& error);
+bool ungroup_selection(ATDocument& document, const SelectionSet& selection,
+                       SelectionSet& ungrouped, std::string& error);
+bool align_selection(ATDocument& document, const SelectionSet& selection,
+                     char axis, AlignmentMode mode, std::string& error);
+bool set_selection_pivot(ATDocument& document, const SelectionSet& selection,
+                         Vec3 world_pivot, std::string& error);
+bool reset_selection_pivot(ATDocument& document, const SelectionSet& selection);
+
 // Persistent heightfield data stored in a Terrain Instance's string properties.
 class TerrainGrid {
 public:

@@ -14,6 +14,7 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QColor>
+#include <QCryptographicHash>
 #include <QKeyEvent>
 #include <QTimer>
 #include <QDateTime>
@@ -89,6 +90,7 @@
 #include <filesystem>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <vector>
 #include <map>
 #include <set>
@@ -198,6 +200,11 @@ public:
         update();
     }
     void setSnapSettings(const engine::SnapSettings& settings) { snap_ = settings; }
+    void setTerrainBrush(bool enabled, const QString& mode = {}, float radius = 20.0f) {
+        if (brushStroke_ && onTerrainStrokeEnd) onTerrainStrokeEnd();
+        terrainBrushActive_ = enabled; terrainBrushMode_ = mode; terrainBrushRadius_ = std::clamp(radius, 0.5f, 512.0f);
+        brushStroke_ = false; brushCursorValid_ = false; setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor); update();
+    }
     void setCameraTarget(const QVector3D& target) { cameraTarget_ = target; update(); }
     void setTool(Tool tool) {
         tool_ = tool;
@@ -214,6 +221,9 @@ public:
     std::function<void()> onBeginEdit;
     std::function<void()> onDocumentChanged;
     std::function<void(int, bool)> onPlayKeyChanged;
+    std::function<void(float, float)> onTerrainBrushPoint;
+    std::function<void()> onTerrainStrokeBegin;
+    std::function<void()> onTerrainStrokeEnd;
 
 protected:
     void initializeGL() override {
@@ -386,6 +396,18 @@ void main() {
             tool_ == Tool::Scale ? "SCALE" : "SELECT";
         painter.drawText(QRect(14, 12, width() - 28, 22), Qt::AlignLeft | Qt::AlignVCenter,
             "3D VIEWPORT  •  " + toolName + "  •  Right-drag: orbit   Middle-drag: pan   Wheel: zoom");
+        if (terrainBrushActive_ && brushCursorValid_) {
+            QPolygonF ring;
+            for (int i = 0; i <= 48; ++i) {
+                const float angle = static_cast<float>(i) * 6.28318530718f / 48.0f;
+                const QVector3D world = brushCursorWorld_ + QVector3D(std::cos(angle) * terrainBrushRadius_, 0.03f,
+                                                                      std::sin(angle) * terrainBrushRadius_);
+                ring << worldToScreen(world);
+            }
+            painter.setPen(QPen(QColor("#ffe08a"), 1.5, Qt::DashLine));
+            painter.setBrush(QColor(255, 224, 138, 28));
+            painter.drawPolygon(ring);
+        }
         if (!selectedId_.isEmpty() && document_) {
             if (const Instance* selected = find_instance(*document_, selectedId_.toStdString())) {
                 const QPointF label = worldToScreen(QVector3D(selected->transform[12], selected->transform[13] + 1.0f,
@@ -401,6 +423,15 @@ void main() {
         if (event->button() == Qt::MiddleButton) { panning_ = true; lastMouse_ = event->position(); event->accept(); return; }
         if (event->button() != Qt::LeftButton || !document_) { QOpenGLWidget::mousePressEvent(event); return; }
         const QPointF point = event->position();
+        if (terrainBrushActive_) {
+            float localX = 0.0f, localZ = 0.0f;
+            if (terrainLocalPoint(point, localX, localZ)) {
+                brushStroke_ = true;
+                if (onTerrainStrokeBegin) onTerrainStrokeBegin();
+                applyTerrainBrushPoint(localX, localZ);
+            }
+            event->accept(); update(); return;
+        }
         const engine::Ray ray = screenRay(point);
         if (tool_ == Tool::Move && selectedIds_.count(selectedId_.toStdString()) != 0) {
             activeAxis_ = pickMoveAxis(ray);
@@ -443,6 +474,16 @@ void main() {
     void mouseMoveEvent(QMouseEvent* event) override {
         const QPointF now = event->position();
         const QPointF delta = now - lastMouse_;
+        if (terrainBrushActive_ && !orbiting_ && !panning_) {
+            float localX = 0.0f, localZ = 0.0f;
+            brushCursorValid_ = terrainLocalPoint(now, localX, localZ);
+            if (brushCursorValid_) {
+                const Instance* terrain = findTerrain();
+                brushCursorWorld_ = QVector3D(terrain->transform[12] + localX, terrain->transform[13], terrain->transform[14] + localZ);
+                if (brushStroke_) applyTerrainBrushPoint(localX, localZ);
+            }
+            lastMouse_ = now; update(); event->accept(); return;
+        }
         if (orbiting_) {
             cameraYaw_ += static_cast<float>(delta.x()) * 0.008f;
             cameraElevation_ = std::clamp(cameraElevation_ - static_cast<float>(delta.y()) * 0.006f, 0.08f, 1.48f);
@@ -460,10 +501,10 @@ void main() {
             const QVector3D right(std::cos(cameraYaw_), 0, -std::sin(cameraYaw_));
             QVector3D movement = right * static_cast<float>(delta.x() * unitsPerPixel) +
                 QVector3D(0, 1, 0) * static_cast<float>(-delta.y() * unitsPerPixel);
-            if (activeAxis_ >= 0 && !selectedId_.isEmpty()) {
-                const Instance* pivot = find_instance(*document_, selectedId_.toStdString());
-                if (pivot) {
-                    const QVector3D origin(pivot->transform[12], pivot->transform[13], pivot->transform[14]);
+            const QVector3D selectionOrigin = selectionPivot();
+            if (activeAxis_ >= 0 && !selectedIds_.empty()) {
+                {
+                    const QVector3D origin = selectionOrigin;
                     const QVector3D axes[3] = {QVector3D(1,0,0), QVector3D(0,1,0), QVector3D(0,0,1)};
                     const QPointF start = worldToScreen(origin);
                     const QPointF end = worldToScreen(origin + axes[activeAxis_] * 3.0f);
@@ -498,6 +539,10 @@ void main() {
                     }
                 } else if (tool_ == Tool::Rotate) {
                     const float c = std::cos(radians), sn = std::sin(radians);
+                    const float px = instance.transform[12] - selectionOrigin.x();
+                    const float pz = instance.transform[14] - selectionOrigin.z();
+                    instance.transform[12] = selectionOrigin.x() + px * c + pz * sn;
+                    instance.transform[14] = selectionOrigin.z() - px * sn + pz * c;
                     const float m0 = instance.transform[0], m2 = instance.transform[2];
                     const float m8 = instance.transform[8], m10 = instance.transform[10];
                     instance.transform[0] = m0 * c + m2 * sn;
@@ -505,6 +550,9 @@ void main() {
                     instance.transform[8] = m8 * c + m10 * sn;
                     instance.transform[10] = -m8 * sn + m10 * c;
                 } else if (tool_ == Tool::Scale) {
+                    instance.transform[12] = selectionOrigin.x() + (instance.transform[12] - selectionOrigin.x()) * factor;
+                    instance.transform[13] = selectionOrigin.y() + (instance.transform[13] - selectionOrigin.y()) * factor;
+                    instance.transform[14] = selectionOrigin.z() + (instance.transform[14] - selectionOrigin.z()) * factor;
                     QStringList size = parseVector(qstr(instance.properties.count("size") ? instance.properties.at("size") : "4,1,2"));
                     if (size.size() < 3) size = {"4", "1", "2"};
                     QStringList next;
@@ -525,7 +573,10 @@ void main() {
     }
 
     void mouseReleaseEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton) { dragging_ = false; activeAxis_ = -1; }
+        if (event->button() == Qt::LeftButton) {
+            dragging_ = false; activeAxis_ = -1;
+            if (brushStroke_) { brushStroke_ = false; if (onTerrainStrokeEnd) onTerrainStrokeEnd(); }
+        }
         if (event->button() == Qt::RightButton) orbiting_ = false;
         if (event->button() == Qt::MiddleButton) panning_ = false;
         QOpenGLWidget::mouseReleaseEvent(event);
@@ -560,6 +611,33 @@ void main() {
     }
 
 private:
+    const Instance* findTerrain() const {
+        if (!document_) return nullptr;
+        if (!selectedId_.isEmpty()) {
+            const Instance* selected = find_instance(*document_, selectedId_.toStdString());
+            if (selected && selected->class_name == "Terrain") return selected;
+        }
+        for (const auto& instance : document_->instances) if (instance.class_name == "Terrain") return &instance;
+        return nullptr;
+    }
+
+    bool terrainLocalPoint(const QPointF& point, float& localX, float& localZ) const {
+        const Instance* terrain = findTerrain();
+        if (!terrain) return false;
+        const engine::Ray ray = screenRay(point);
+        if (!std::isfinite(ray.direction.y) || std::abs(ray.direction.y) < 1e-6f) return false;
+        const float t = (terrain->transform[13] - ray.origin.y) / ray.direction.y;
+        if (!std::isfinite(t) || t < 0.0f) return false;
+        const float worldX = ray.origin.x + ray.direction.x * t;
+        const float worldZ = ray.origin.z + ray.direction.z * t;
+        localX = worldX - terrain->transform[12]; localZ = worldZ - terrain->transform[14];
+        return std::isfinite(localX) && std::isfinite(localZ);
+    }
+
+    void applyTerrainBrushPoint(float localX, float localZ) {
+        if (onTerrainBrushPoint) onTerrainBrushPoint(localX, localZ);
+    }
+
     static bool isRenderable(const Instance& instance) {
         const auto hidden = instance.properties.find("render");
         if (hidden != instance.properties.end() && hidden->second == "false") return false;
@@ -593,10 +671,8 @@ private:
     }
 
     int pickMoveAxis(const engine::Ray& inputRay) const {
-        if (!document_ || selectedId_.isEmpty()) return -1;
-        const Instance* selected = find_instance(*document_, selectedId_.toStdString());
-        if (!selected) return -1;
-        const QVector3D origin(selected->transform[12], selected->transform[13], selected->transform[14]);
+        if (!document_ || selectedIds_.empty()) return -1;
+        const QVector3D origin = selectionPivot();
         const engine::Ray ray = inputRay;
         const QVector3D rayOrigin(ray.origin.x, ray.origin.y, ray.origin.z);
         const QVector3D rayDirection(ray.direction.x, ray.direction.y, ray.direction.z);
@@ -700,12 +776,20 @@ private:
     bool drawMeshPart(const Instance& instance, const QMatrix4x4& vp) {
         const auto encoded = instance.properties.find("mesh_data_b64");
         if (encoded == instance.properties.end() || encoded->second.empty()) return false;
+        const auto format = instance.properties.find("mesh_format");
+        const std::string formatName = format == instance.properties.end() ? "WavefrontOBJ" : format->second;
         auto sourceIt = meshSources_.find(instance.id);
         if (sourceIt == meshSources_.end() || sourceIt->second != encoded->second) {
             const QByteArray bytes = QByteArray::fromBase64(QByteArray::fromStdString(encoded->second));
             engine::MeshData mesh;
             std::string error;
-            if (!engine::parse_obj(std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())), mesh, error)) {
+            const std::string meshSource(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+            bool parsed = false;
+            if (formatName == "GLB") parsed = engine::parse_glb(meshSource, mesh, error);
+            else if (formatName == "STL") parsed = engine::parse_stl(meshSource, mesh, error);
+            else if (formatName == "PLY") parsed = engine::parse_ply_ascii(meshSource, mesh, error);
+            else parsed = engine::parse_obj(meshSource, mesh, error);
+            if (!parsed) {
                 meshCache_.erase(instance.id);
                 meshSources_.erase(instance.id);
                 return false;
@@ -715,19 +799,43 @@ private:
         }
         const auto found = meshCache_.find(instance.id);
         if (found == meshCache_.end()) return false;
-        std::vector<float> vertices;
-        vertices.reserve(found->second.vertices.size() * 6);
-        for (const auto& vertex : found->second.vertices) {
-            vertices.insert(vertices.end(), {vertex.position[0], vertex.position[1], vertex.position[2],
-                vertex.normal[0], vertex.normal[1], vertex.normal[2]});
-        }
-        lineVao_.bind(); lineBuffer_.bind();
-        lineBuffer_.allocate(vertices.data(), static_cast<int>(vertices.size() * sizeof(float)));
+        const auto& mesh = found->second;
+        std::vector<engine::MeshPrimitive> primitives = mesh.primitives;
+        if (primitives.empty()) primitives.push_back({0u, static_cast<std::uint32_t>(mesh.indices.size()), 0u});
+        if (mesh.indices.empty()) return false;
         const QMatrix4x4 model = modelMatrix(instance);
+        lineVao_.bind(); lineBuffer_.bind();
         program_.setUniformValue("uModel", model);
         program_.setUniformValue("uMvp", vp * model);
-        program_.setUniformValue("uColor", materialColor(instance));
-        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size() / 6));
+        for (const auto& primitive : primitives) {
+            if (primitive.first_index > mesh.indices.size() || primitive.index_count > mesh.indices.size() - primitive.first_index) continue;
+            const engine::MeshMaterial* glbMaterial = primitive.material_index < mesh.materials.size()
+                ? &mesh.materials[primitive.material_index] : nullptr;
+            if (glbMaterial && formatName == "GLB") {
+                program_.setUniformValue("uColor", QVector4D(glbMaterial->base_color[0], glbMaterial->base_color[1],
+                    glbMaterial->base_color[2], glbMaterial->base_color[3]));
+                program_.setUniformValue("uMetallic", glbMaterial->metallic);
+                program_.setUniformValue("uRoughness", glbMaterial->roughness);
+            } else {
+                program_.setUniformValue("uColor", materialColor(instance));
+                program_.setUniformValue("uMetallic", numberProperty(instance, "metallic", 0.0f));
+                program_.setUniformValue("uRoughness", numberProperty(instance, "roughness", 0.72f));
+            }
+            std::vector<float> vertices;
+            vertices.reserve(static_cast<std::size_t>(primitive.index_count) * 6u);
+            const std::size_t end = static_cast<std::size_t>(primitive.first_index) + primitive.index_count;
+            for (std::size_t i = primitive.first_index; i < end; ++i) {
+                const std::uint32_t vertexIndex = mesh.indices[i];
+                if (vertexIndex >= mesh.vertices.size()) continue;
+                const auto& vertex = mesh.vertices[vertexIndex];
+                vertices.insert(vertices.end(), {vertex.position[0], vertex.position[1], vertex.position[2],
+                    vertex.normal[0], vertex.normal[1], vertex.normal[2]});
+            }
+            if (!vertices.empty()) {
+                lineBuffer_.allocate(vertices.data(), static_cast<int>(vertices.size() * sizeof(float)));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size() / 6));
+            }
+        }
         lineBuffer_.release(); lineVao_.release();
         return true;
     }
@@ -833,11 +941,26 @@ private:
 
     QMatrix4x4 vpUniformPlaceholder() const { return projectionMatrix() * viewMatrix(); }
 
+    QVector3D selectionPivot() const {
+        if (!document_ || selectedIds_.empty()) return {};
+        for (const auto& instance : document_->instances) {
+            if (!selectedIds_.count(instance.id)) continue;
+            const auto custom = instance.properties.find("custom_pivot");
+            if (custom == instance.properties.end()) continue;
+            const QStringList values = parseVector(qstr(custom->second));
+            if (values.size() >= 3) return {values[0].toFloat(), values[1].toFloat(), values[2].toFloat()};
+        }
+        QVector3D center; int count = 0;
+        for (const auto& instance : document_->instances) if (selectedIds_.count(instance.id)) {
+            center += QVector3D(instance.transform[12], instance.transform[13], instance.transform[14]); ++count;
+        }
+        return count > 0 ? center / static_cast<float>(count) : QVector3D{};
+    }
+
     void drawGizmo(const QMatrix4x4& vp) {
-        if (selectedId_.isEmpty() || !document_) return;
-        const Instance* selected = find_instance(*document_, selectedId_.toStdString());
-        if (!selected) return;
-        const float x = selected->transform[12], y = selected->transform[13], z = selected->transform[14];
+        if (selectedIds_.empty() || !document_) return;
+        const QVector3D origin = selectionPivot();
+        const float x = origin.x(), y = origin.y(), z = origin.z();
         const std::vector<float> xAxis = {x,y,z,0,0,0, x+3,y,z,0,0,0};
         const std::vector<float> yAxis = {x,y,z,0,0,0, x,y+3,z,0,0,0};
         const std::vector<float> zAxis = {x,y,z,0,0,0, x,y,z+3,0,0,0};
@@ -858,6 +981,12 @@ private:
     std::map<std::string, engine::MeshData> meshCache_;
     std::map<std::string, std::string> meshSources_;
     engine::SnapSettings snap_{};
+    bool terrainBrushActive_ = false;
+    bool brushStroke_ = false;
+    bool brushCursorValid_ = false;
+    QString terrainBrushMode_;
+    float terrainBrushRadius_ = 20.0f;
+    QVector3D brushCursorWorld_;
     float rotationAccumulated_ = 0.0f;
     float rotationApplied_ = 0.0f;
     int activeAxis_ = -1;
@@ -888,6 +1017,27 @@ StudioWindow::StudioWindow(QWidget* parent) : QMainWindow(parent) {
     connect(playTimer_, &QTimer::timeout, this, [this]() { stepPlay(); });
     buildUi();
     buildActions();
+    const QString recoveryDirectory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/recovery";
+    recoveryStore_ = std::make_unique<platform::ProjectRecoveryStore>(nativePath(recoveryDirectory));
+    ATDocument recoveredDocument;
+    std::string recoveryPath, recoveryError;
+    if (recoveryStore_->load("active-session", recoveredDocument, recoveryPath, recoveryError)) {
+        const auto answer = QMessageBox::question(this, "Recover previous session",
+            "AltoriaPlay Studio found an autosaved project from an earlier session. Recover it?",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (answer == QMessageBox::Yes) {
+            setDocument(std::move(recoveredDocument));
+            dirty_ = true;
+            autoSaveNow();
+            appendOutput("Recovered the most recent autosaved Studio session.");
+        } else {
+            recoveryStore_->clear("active-session", recoveryError);
+        }
+    }
+    autoSaveTimer_ = new QTimer(this);
+    autoSaveTimer_->setInterval(30000);
+    connect(autoSaveTimer_, &QTimer::timeout, this, [this]() { autoSaveNow(); });
+    autoSaveTimer_->start();
     refreshExplorer();
     if (auto* workspace = find_service(document_, "Workspace")) selectedId_ = qstr(workspace->id);
     refreshExplorer();
@@ -930,6 +1080,22 @@ void StudioWindow::buildUi() {
     };
     viewport_->onBeginEdit = [this]() { pushUndoState(); };
     viewport_->onDocumentChanged = [this]() { dirty_ = true; refreshProperties(); updateWindowTitle(); };
+    viewport_->onTerrainStrokeBegin = [this]() {
+        if (playing_) return;
+        pushUndoState(); terrainStrokeChanged_ = false;
+    };
+    viewport_->onTerrainBrushPoint = [this](float localX, float localZ) {
+        if (!playing_) applyTerrainBrushPoint(localX, localZ);
+    };
+    viewport_->onTerrainStrokeEnd = [this]() {
+        if (terrainStrokeChanged_) {
+            dirty_ = true; refreshProperties(); refreshViewport(); updateWindowTitle();
+            appendOutput(QString("Completed terrain %1 brush stroke.").arg(terrainBrushMode_));
+        } else if (!undoStack_.empty()) {
+            undoStack_.pop_back();
+        }
+        terrainStrokeChanged_ = false;
+    };
     viewport_->onPlayKeyChanged = [this](int key, bool pressed) {
         if (!playing_) return;
         if (key == Qt::Key_H && pressed) {
@@ -1046,7 +1212,8 @@ void StudioWindow::buildActions() {
     auto* saveAsAction = file->addAction("Save As..."); saveAsAction->setShortcut(QKeySequence::SaveAs);
     file->addSeparator();
     file->addAction("Import Model...", this, [this]() { importModel(); });
-    file->addAction("Import Wavefront OBJ Mesh...", this, [this]() { importMesh(); });
+    file->addAction("Import 3D Mesh (OBJ/STL/PLY/GLB)...", this, [this]() { importMesh(); });
+    file->addAction("Export Selected as GLB...", this, [this]() { exportSelectedGlb(); });
     file->addAction("Export Selected as ATML...", this, [this]() { exportSelectedModel(); });
     file->addAction("Manage Local Project Branches...", this, [this]() { manageProjectBranches(); });
     file->addAction("Capture Viewport Thumbnail...", this, [this]() { captureProjectThumbnail(); });
@@ -1076,6 +1243,83 @@ void StudioWindow::buildActions() {
     edit->addAction("Delete Selected", this, [this]() { deleteSelected(); }, QKeySequence::Delete);
 
     auto* model = menuBar()->addMenu("&Model");
+    const auto currentSelection = [this]() {
+        engine::SelectionSet selection;
+        for (const auto& id : selectedIds_) selection.add(id);
+        if (selection.ids().empty() && !selectedId_.isEmpty()) selection.add(utf8(selectedId_));
+        return selection;
+    };
+    const auto finishModelEdit = [this]() {
+        dirty_ = true;
+        refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
+    };
+    model->addAction("Duplicate Selection", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        auto selection = currentSelection(); engine::SelectionSet duplicated; std::string error;
+        if (selection.ids().empty()) { appendOutput("Select one or more instances to duplicate."); return; }
+        pushUndoState();
+        if (!engine::duplicate_selection(document_, selection, {2.0f, 0.0f, 2.0f}, duplicated, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        selectedIds_.clear(); for (const auto& id : duplicated.ids()) selectedIds_.insert(id);
+        selectedId_ = duplicated.ids().empty() ? QString{} : qstr(duplicated.ids().front());
+        finishModelEdit(); appendOutput(QString("Duplicated %1 selected hierarchy root(s).").arg(duplicated.ids().size()));
+    }, QKeySequence("Ctrl+D"));
+    model->addAction("Group Selection", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        bool ok = false; const QString name = QInputDialog::getText(this, "Group Selection", "Model name:", QLineEdit::Normal, "Model", &ok);
+        if (!ok) return;
+        const auto selection = currentSelection(); std::string id, error;
+        pushUndoState();
+        if (!engine::group_selection(document_, selection, utf8(name.trimmed()), id, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        selectedId_ = qstr(id); selectedIds_ = {id}; finishModelEdit(); appendOutput("Grouped selection into a Model.");
+    }, QKeySequence("Ctrl+G"));
+    model->addAction("Ungroup Selected Models", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        auto selection = currentSelection(); engine::SelectionSet children; std::string error; pushUndoState();
+        if (!engine::ungroup_selection(document_, selection, children, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        selectedIds_.clear(); for (const auto& id : children.ids()) selectedIds_.insert(id);
+        selectedId_ = children.ids().empty() ? QString{} : qstr(children.ids().front());
+        finishModelEdit(); appendOutput(QString("Ungrouped into %1 child instance(s).").arg(children.ids().size()));
+    });
+    auto* alignMenu = model->addMenu("Align Selection");
+    for (const char axis : {'x','y','z'}) {
+        auto* axisMenu = alignMenu->addMenu(QString("Axis %1").arg(QChar::fromLatin1(axis)));
+        for (const auto mode : {engine::AlignmentMode::Minimum, engine::AlignmentMode::Center, engine::AlignmentMode::Maximum}) {
+            const QString label = mode == engine::AlignmentMode::Minimum ? "Minimum edges" :
+                mode == engine::AlignmentMode::Center ? "Centers" : "Maximum edges";
+            axisMenu->addAction(label, this, [this, currentSelection, finishModelEdit, axis, mode]() {
+                if (playing_) return;
+                const auto selection = currentSelection(); std::string error; pushUndoState();
+                if (!engine::align_selection(document_, selection, axis, mode, error)) {
+                    undoStack_.pop_back(); appendOutput(qstr(error)); return;
+                }
+                finishModelEdit(); appendOutput(QString("Aligned selection on %1.").arg(QChar::fromLatin1(axis)));
+            });
+        }
+    }
+    model->addAction("Set Pivot to Selection Center", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return;
+        const auto selection = currentSelection(); QVector3D center; int count = 0;
+        for (const auto& instance : document_.instances) if (selection.contains(instance.id)) {
+            center += QVector3D(instance.transform[12], instance.transform[13], instance.transform[14]); ++count;
+        }
+        if (count == 0) return; center /= static_cast<float>(count); std::string error; pushUndoState();
+        if (!engine::set_selection_pivot(document_, selection, {center.x(), center.y(), center.z()}, error)) {
+            undoStack_.pop_back(); appendOutput(qstr(error)); return;
+        }
+        finishModelEdit(); appendOutput("Stored a custom world-space pivot for the selection.");
+    });
+    model->addAction("Reset Selected Pivot", this, [this, currentSelection, finishModelEdit]() {
+        if (playing_) return; const auto selection = currentSelection(); pushUndoState();
+        if (!engine::reset_selection_pivot(document_, selection)) { undoStack_.pop_back(); return; }
+        finishModelEdit(); appendOutput("Reset custom selection pivots.");
+    });
+    model->addSeparator();
     model->addAction("Rotate Selected 15°", this, [this]() { rotateSelected(); });
     model->addAction("Scale Selected 10%", this, [this]() { scaleSelected(); });
     model->addSeparator();
@@ -1085,6 +1329,16 @@ void StudioWindow::buildActions() {
     model->addAction("Flatten Terrain Brush", this, [this]() { sculptTerrain("flatten"); });
     model->addAction("Smooth Terrain Brush", this, [this]() { sculptTerrain("smooth"); });
     model->addAction("Paint Terrain Material...", this, [this]() { paintTerrain(); });
+    model->addSeparator();
+    model->addAction("Interactive Raise Brush...", this, [this]() { startTerrainBrush("raise"); });
+    model->addAction("Interactive Lower Brush...", this, [this]() { startTerrainBrush("lower"); });
+    model->addAction("Interactive Flatten Brush...", this, [this]() { startTerrainBrush("flatten"); });
+    model->addAction("Interactive Smooth Brush...", this, [this]() { startTerrainBrush("smooth"); });
+    model->addAction("Interactive Paint Brush...", this, [this]() { startTerrainBrush("paint"); });
+    model->addAction("Stop Terrain Brush", this, [this]() {
+        if (viewport_) viewport_->setTerrainBrush(false);
+        terrainBrushMode_.clear(); statusBar()->showMessage("Terrain brush disabled.", 2500);
+    });
     model->addSeparator();
     auto* snapping = model->addAction("Enable Transform Snapping");
     snapping->setCheckable(true); snapping->setChecked(snapSettings_.enabled);
@@ -1237,6 +1491,7 @@ bool StudioWindow::saveProject() {
         return false;
     }
     dirty_ = false;
+    if (recoveryStore_) { std::string recoveryError; recoveryStore_->clear("active-session", recoveryError); }
     updateWindowTitle();
     statusBar()->showMessage("Saved " + filePath_, 4000);
     return true;
@@ -1259,6 +1514,7 @@ bool StudioWindow::saveProjectAs() {
     }
     filePath_ = path;
     dirty_ = false;
+    if (recoveryStore_) { std::string recoveryError; recoveryStore_->clear("active-session", recoveryError); }
     updateWindowTitle();
     statusBar()->showMessage("Saved " + filePath_, 4000);
     return true;
@@ -1332,14 +1588,28 @@ void StudioWindow::importModel() {
 
 void StudioWindow::importMesh() {
     if (playing_) return;
-    const QString path = QFileDialog::getOpenFileName(this, "Import Wavefront OBJ", {}, "Wavefront OBJ (*.obj);;All files (*.*)");
+    const QString path = QFileDialog::getOpenFileName(this, "Import 3D Mesh", {},
+        "Supported Meshes (*.glb *.obj *.stl *.ply);;glTF Binary (*.glb);;Wavefront OBJ (*.obj);;STL (*.stl);;PLY ASCII (*.ply);;All files (*.*)");
     if (path.isEmpty()) return;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Mesh Import", file.errorString()); return; }
+    constexpr qint64 maxMeshImportBytes = 128LL * 1024LL * 1024LL;
+    if (file.size() <= 0 || file.size() > maxMeshImportBytes) {
+        QMessageBox::critical(this, "Mesh Import", "The selected mesh is empty or exceeds the 128 MiB import limit.");
+        return;
+    }
     const QByteArray bytes = file.readAll();
+    const QString extension = QFileInfo(path).suffix().toLower();
     engine::MeshData mesh;
     std::string error;
-    if (!engine::parse_obj(std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())), mesh, error)) {
+    const std::string source(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+    bool parsed = false;
+    QString formatLabel;
+    if (extension == "glb") { parsed = engine::parse_glb(source, mesh, error); formatLabel = "GLB"; }
+    else if (extension == "stl") { parsed = engine::parse_stl(source, mesh, error); formatLabel = "STL"; }
+    else if (extension == "ply") { parsed = engine::parse_ply_ascii(source, mesh, error); formatLabel = "PLY"; }
+    else { parsed = engine::parse_obj(source, mesh, error); formatLabel = "WavefrontOBJ"; }
+    if (!parsed) {
         QMessageBox::critical(this, "Mesh Import", qstr(error)); return;
     }
     pushUndoState();
@@ -1349,7 +1619,7 @@ void StudioWindow::importMesh() {
     meshPart.name = QFileInfo(path).completeBaseName().toStdString();
     if (meshPart.name.empty()) meshPart.name = "ImportedMesh";
     if (auto* workspace = find_service(document_, "Workspace")) meshPart.parent_id = workspace->id;
-    meshPart.properties["mesh_format"] = "WavefrontOBJ";
+    meshPart.properties["mesh_format"] = utf8(formatLabel);
     meshPart.properties["mesh_data_b64"] = bytes.toBase64().toStdString();
     meshPart.properties["mesh_vertex_count"] = std::to_string(mesh.vertices.size());
     meshPart.properties["mesh_triangle_count"] = std::to_string(mesh.indices.size() / 3);
@@ -1361,8 +1631,8 @@ void StudioWindow::importMesh() {
     selectedId_ = qstr(document_.instances.back().id);
     selectedIds_ = {document_.instances.back().id};
     dirty_ = true; refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
-    appendOutput(QString("Imported OBJ mesh '%1': %2 vertices, %3 triangles.")
-        .arg(QFileInfo(path).fileName()).arg(mesh.vertices.size()).arg(mesh.indices.size() / 3));
+    appendOutput(QString("Imported %1 mesh '%2': %3 vertices, %4 triangles.")
+        .arg(formatLabel, QFileInfo(path).fileName()).arg(mesh.vertices.size()).arg(mesh.indices.size() / 3));
 }
 
 void StudioWindow::exportSelectedModel() {
@@ -1398,6 +1668,175 @@ void StudioWindow::exportSelectedModel() {
     QString error;
     if (!writeDocumentFile(path, model, error)) QMessageBox::critical(this, "Export failed", error);
     else appendOutput("Exported model to " + path);
+}
+
+bool StudioWindow::buildSelectedGlbMesh(engine::MeshData& mesh, QString& error) const {
+    const Instance* selected = selectedInstance();
+    if (!selected) { error = "Select a Model, Part, or MeshPart first."; return false; }
+    QSet<QString> subtree{qstr(selected->id)};
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& instance : document_.instances) {
+            if (subtree.contains(qstr(instance.parent_id)) && !subtree.contains(qstr(instance.id))) {
+                subtree.insert(qstr(instance.id)); changed = true;
+            }
+        }
+    }
+
+    auto parseFloatProperty = [](const Instance& instance, const char* key, float fallback) {
+        const auto it = instance.properties.find(key);
+        if (it == instance.properties.end()) return fallback;
+        bool ok = false; const float value = qstr(it->second).toFloat(&ok);
+        return ok && std::isfinite(value) ? value : fallback;
+    };
+    auto makeBox = []() {
+        engine::MeshData box;
+        struct Face { float p[4][3]; float n[3]; };
+        const Face faces[] = {
+            {{{-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1}}, {0,0,1}},
+            {{{1,-1,-1},{-1,-1,-1},{-1,1,-1},{1,1,-1}}, {0,0,-1}},
+            {{{-1,-1,-1},{-1,-1,1},{-1,1,1},{-1,1,-1}}, {-1,0,0}},
+            {{{1,-1,1},{1,-1,-1},{1,1,-1},{1,1,1}}, {1,0,0}},
+            {{{-1,1,1},{1,1,1},{1,1,-1},{-1,1,-1}}, {0,1,0}},
+            {{{-1,-1,-1},{1,-1,-1},{1,-1,1},{-1,-1,1}}, {0,-1,0}}
+        };
+        for (const auto& face : faces) {
+            const std::uint32_t base = static_cast<std::uint32_t>(box.vertices.size());
+            for (const auto& position : face.p) {
+                engine::MeshVertex vertex;
+                for (int axis = 0; axis < 3; ++axis) { vertex.position[axis] = position[axis]; vertex.normal[axis] = face.n[axis]; }
+                box.vertices.push_back(vertex);
+            }
+            const std::uint32_t local[] = {0,1,2,0,2,3};
+            for (std::uint32_t index : local) box.indices.push_back(base + index);
+        }
+        box.primitives.push_back({0u, static_cast<std::uint32_t>(box.indices.size()), 0u});
+        return box;
+    };
+
+    mesh = engine::MeshData{};
+    mesh.bounds_min[0] = mesh.bounds_min[1] = mesh.bounds_min[2] = std::numeric_limits<float>::max();
+    mesh.bounds_max[0] = mesh.bounds_max[1] = mesh.bounds_max[2] = std::numeric_limits<float>::lowest();
+
+    for (const auto& instance : document_.instances) {
+        if (!subtree.contains(qstr(instance.id))) continue;
+        engine::MeshData source;
+        if (instance.class_name == "MeshPart") {
+            const auto encoded = instance.properties.find("mesh_data_b64");
+            if (encoded == instance.properties.end() || encoded->second.empty()) continue;
+            const QByteArray bytes = QByteArray::fromBase64(QByteArray::fromStdString(encoded->second));
+            const std::string raw(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+            const auto format = instance.properties.find("mesh_format");
+            const std::string formatName = format == instance.properties.end() ? "WavefrontOBJ" : format->second;
+            std::string parseError; bool parsed = false;
+            if (formatName == "GLB") parsed = engine::parse_glb(raw, source, parseError);
+            else if (formatName == "STL") parsed = engine::parse_stl(raw, source, parseError);
+            else if (formatName == "PLY") parsed = engine::parse_ply_ascii(raw, source, parseError);
+            else parsed = engine::parse_obj(raw, source, parseError);
+            if (!parsed) { error = QString("Could not export mesh '%1': %2").arg(qstr(instance.name), qstr(parseError)); return false; }
+        } else if (instance.class_name == "Part" || instance.class_name == "SpawnLocation") {
+            source = makeBox();
+        } else {
+            continue;
+        }
+        if (source.vertices.empty()) continue;
+        if (source.indices.empty()) {
+            if (source.vertices.size() % 3u != 0u) { error = "A mesh has vertices that cannot be exported as triangles."; return false; }
+            source.indices.resize(source.vertices.size());
+            for (std::size_t i = 0; i < source.indices.size(); ++i) source.indices[i] = static_cast<std::uint32_t>(i);
+        }
+        if (source.indices.size() % 3u != 0u) { error = "A mesh contains a non-triangle index range."; return false; }
+        if (mesh.vertices.size() + source.vertices.size() > 2'000'000u) { error = "Selected model exceeds the 2,000,000 vertex export limit."; return false; }
+
+        std::vector<engine::MeshMaterial> sourceMaterials = source.materials;
+        if (sourceMaterials.empty()) {
+            engine::MeshMaterial material;
+            material.name = instance.name.empty() ? "Material" : instance.name;
+            QColor color("#5b9bd5");
+            const auto colorIt = instance.properties.find("color");
+            if (colorIt != instance.properties.end()) { const QColor parsed(qstr(colorIt->second)); if (parsed.isValid()) color = parsed; }
+            material.base_color[0] = color.redF(); material.base_color[1] = color.greenF();
+            material.base_color[2] = color.blueF(); material.base_color[3] = color.alphaF();
+            material.metallic = std::clamp(parseFloatProperty(instance, "metallic", 0.0f), 0.0f, 1.0f);
+            material.roughness = std::clamp(parseFloatProperty(instance, "roughness", 0.72f), 0.04f, 1.0f);
+            sourceMaterials.push_back(std::move(material));
+        }
+        const std::uint32_t materialBase = static_cast<std::uint32_t>(mesh.materials.size());
+        mesh.materials.insert(mesh.materials.end(), sourceMaterials.begin(), sourceMaterials.end());
+
+        const QStringList dimensions = parseVector(qstr(instance.properties.count("size") ? instance.properties.at("size") : "4,1,2"));
+        float scale[3] = {2.0f, 0.5f, 1.0f};
+        for (int axis = 0; axis < 3 && axis < dimensions.size(); ++axis) {
+            bool ok = false; const float value = dimensions[axis].toFloat(&ok);
+            if (ok && std::isfinite(value)) scale[axis] = std::max(0.1f, std::abs(value)) * 0.5f;
+        }
+        const float* m = instance.transform;
+        const float a=m[0]*scale[0], b=m[4]*scale[1], c=m[8]*scale[2];
+        const float d=m[1]*scale[0], e=m[5]*scale[1], f=m[9]*scale[2];
+        const float g=m[2]*scale[0], h=m[6]*scale[1], i=m[10]*scale[2];
+        const float det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
+        for (auto vertex : source.vertices) {
+            const float x=vertex.position[0]*scale[0], y=vertex.position[1]*scale[1], z=vertex.position[2]*scale[2];
+            const float position[3] = {m[0]*x+m[4]*y+m[8]*z+m[12], m[1]*x+m[5]*y+m[9]*z+m[13], m[2]*x+m[6]*y+m[10]*z+m[14]};
+            for (int axis=0; axis<3; ++axis) {
+                if (!std::isfinite(position[axis])) { error = "Selected model contains non-finite transforms."; return false; }
+                vertex.position[axis]=position[axis];
+                mesh.bounds_min[axis]=std::min(mesh.bounds_min[axis],position[axis]);
+                mesh.bounds_max[axis]=std::max(mesh.bounds_max[axis],position[axis]);
+            }
+            if (std::abs(det) > 1e-10f) {
+                const float nx=vertex.normal[0], ny=vertex.normal[1], nz=vertex.normal[2];
+                float normal[3] = {
+                    ((e*i-f*h)*nx+(f*g-d*i)*ny+(d*h-e*g)*nz)/det,
+                    ((c*h-b*i)*nx+(a*i-c*g)*ny+(b*g-a*h)*nz)/det,
+                    ((b*f-c*e)*nx+(c*d-a*f)*ny+(a*e-b*d)*nz)/det
+                };
+                const float length=std::sqrt(normal[0]*normal[0]+normal[1]*normal[1]+normal[2]*normal[2]);
+                if (length>1e-10f) for (int axis=0;axis<3;++axis) vertex.normal[axis]=normal[axis]/length;
+            }
+            mesh.vertices.push_back(vertex);
+        }
+        std::vector<engine::MeshPrimitive> sourcePrimitives = source.primitives;
+        if (sourcePrimitives.empty()) sourcePrimitives.push_back({0u, static_cast<std::uint32_t>(source.indices.size()), 0u});
+        const std::uint32_t vertexOffset = static_cast<std::uint32_t>(mesh.vertices.size() - source.vertices.size());
+        for (const auto& primitive : sourcePrimitives) {
+            if (primitive.first_index > source.indices.size() || primitive.index_count > source.indices.size() - primitive.first_index || primitive.index_count == 0 || primitive.index_count % 3u != 0u) {
+                error = "Selected mesh contains an invalid primitive range."; return false;
+            }
+            engine::MeshPrimitive merged;
+            merged.first_index = static_cast<std::uint32_t>(mesh.indices.size());
+            merged.index_count = primitive.index_count;
+            merged.material_index = materialBase + (primitive.material_index < sourceMaterials.size() ? primitive.material_index : 0u);
+            for (std::size_t index = primitive.first_index; index < static_cast<std::size_t>(primitive.first_index) + primitive.index_count; ++index) {
+                if (source.indices[index] >= source.vertices.size()) { error = "Selected mesh contains an out-of-range index."; return false; }
+                mesh.indices.push_back(vertexOffset + source.indices[index]);
+            }
+            mesh.primitives.push_back(merged);
+        }
+    }
+    if (mesh.vertices.empty() || mesh.indices.empty()) { error = "The selected hierarchy contains no exportable Part or MeshPart geometry."; return false; }
+    error.clear(); return true;
+}
+
+void StudioWindow::exportSelectedGlb() {
+    if (playing_) return;
+    const Instance* selected = selectedInstance();
+    if (!selected) { QMessageBox::information(this, "Export GLB", "Select a model, part, or mesh first."); return; }
+    engine::MeshData mesh; QString error;
+    if (!buildSelectedGlbMesh(mesh, error)) { QMessageBox::critical(this, "Export GLB", error); return; }
+    std::string encoded, encodeError;
+    if (!engine::encode_glb(mesh, encoded, encodeError, selected->name)) { QMessageBox::critical(this, "Export GLB", qstr(encodeError)); return; }
+    QString suggested = QFileInfo(filePath_).absolutePath() + "/" + qstr(selected->name) + ".glb";
+    const QString path = QFileDialog::getSaveFileName(this, "Export Selected as glTF Binary", suggested, "glTF Binary (*.glb)");
+    if (path.isEmpty()) return;
+    const QByteArray bytes(encoded.data(), static_cast<qsizetype>(encoded.size()));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+        QMessageBox::critical(this, "Export GLB", "Could not atomically write the GLB file."); return;
+    }
+    appendOutput(QString("Exported '%1' as GLB (%2 vertices, %3 triangles).").arg(qstr(selected->name)).arg(mesh.vertices.size()).arg(mesh.indices.size()/3u));
+    statusBar()->showMessage("GLB model exported.", 4000);
 }
 
 void StudioWindow::addPart() {
@@ -1508,6 +1947,20 @@ void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, boo
         return;
     }
     const std::string modelId = model.id;
+    if (runtimeSpawn) {
+        const qint64 appearanceUserId = static_cast<qint64>(appearance.value("user_id").toDouble(0));
+        for (auto& candidate : document_.instances) {
+            if (candidate.class_name == "Player" && candidate.properties.count("local_player") &&
+                candidate.properties["local_player"] == "true") {
+                candidate.properties["character_id"] = modelId;
+                candidate.properties["user_id"] = std::to_string(appearanceUserId);
+                const QString displayName = appearance.value("display_name").toString().trimmed();
+                if (!displayName.isEmpty()) candidate.properties["display_name"] = utf8(displayName);
+                candidate.properties_json.clear();
+                break;
+            }
+        }
+    }
 
     QJsonObject colors = appearance.value("body_colors").toObject();
     const auto colorFor = [&colors](const QString& key, const QString& fallback) {
@@ -1668,6 +2121,31 @@ void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, boo
         controller.set_position(0.0f, 3.2f, 0.0f);
         playCharacters_[modelId] = controller;
         playAnimationClock_[modelId] = 0.0f;
+    }
+
+    if (runtimeSpawn) {
+        std::string characterAddedId;
+        for (const auto& candidate : document_.instances) {
+            if (candidate.class_name != "Player" || candidate.parent_id.empty() ||
+                !candidate.properties.count("local_player") || candidate.properties.at("local_player") != "true") continue;
+            for (const auto& child : document_.instances) {
+                if (child.parent_id == candidate.id && child.class_name == "BindableEvent" && child.name == "CharacterAdded") {
+                    characterAddedId = child.id;
+                    break;
+                }
+            }
+            break;
+        }
+        if (!characterAddedId.empty()) {
+            if (serverLuauSession_ && serverLuauSession_->running()) {
+                const ScriptResult signal = serverLuauSession_->fire_event_instance(characterAddedId, modelId);
+                if (!signal.output.empty()) appendOutput(qstr(signal.output));
+            }
+            if (clientLuauSession_ && clientLuauSession_->running()) {
+                const ScriptResult signal = clientLuauSession_->fire_event_instance(characterAddedId, modelId);
+                if (!signal.output.empty()) appendOutput(qstr(signal.output));
+            }
+        }
     }
 
     selectedId_ = qstr(modelId);
@@ -1977,6 +2455,56 @@ void StudioWindow::paintTerrain() {
     appendOutput(QString("Painted terrain material %1 at local X=%2, Z=%3.").arg(material).arg(centerX).arg(centerZ));
 }
 
+void StudioWindow::startTerrainBrush(const QString& mode) {
+    if (playing_ || !viewport_) return;
+    const auto terrain = std::find_if(document_.instances.begin(), document_.instances.end(), [this](const Instance& instance) {
+        return instance.class_name == "Terrain" && (selectedId_.isEmpty() || instance.id == selectedId_.toStdString());
+    });
+    const auto fallback = std::find_if(document_.instances.begin(), document_.instances.end(), [](const Instance& instance) {
+        return instance.class_name == "Terrain";
+    });
+    if (terrain == document_.instances.end() && fallback == document_.instances.end()) {
+        QMessageBox::information(this, "Terrain Brush", "Create a sculptable terrain first."); return;
+    }
+    bool ok = false;
+    const double radius = QInputDialog::getDouble(this, "Interactive Terrain Brush", "Brush radius:", terrainBrushRadius_, 0.5, 512.0, 1, &ok);
+    if (!ok) return;
+    double strength = terrainBrushStrength_;
+    if (mode != "paint") {
+        strength = QInputDialog::getDouble(this, "Interactive Terrain Brush", "Brush strength:", terrainBrushStrength_, 0.01, 100.0, 2, &ok);
+        if (!ok) return;
+    } else {
+        const QString material = QInputDialog::getItem(this, "Interactive Terrain Brush", "Material:",
+            QStringList{"Grass", "Rock", "Sand", "Snow", "Mud", "Water"}, 0, false, &ok);
+        if (!ok) return;
+        terrainBrushMaterial_ = material;
+    }
+    terrainBrushMode_ = mode; terrainBrushRadius_ = static_cast<float>(radius); terrainBrushStrength_ = static_cast<float>(strength);
+    viewport_->setTerrainBrush(true, mode, terrainBrushRadius_);
+    statusBar()->showMessage(QString("Terrain %1 brush active — left-drag to paint/sculpt; choose Model > Stop Terrain Brush to exit.").arg(mode));
+}
+
+void StudioWindow::applyTerrainBrushPoint(float localX, float localZ) {
+    if (playing_ || terrainBrushMode_.isEmpty() || !std::isfinite(localX) || !std::isfinite(localZ)) return;
+    auto it = std::find_if(document_.instances.begin(), document_.instances.end(), [this](const Instance& instance) {
+        return instance.class_name == "Terrain" && (selectedId_.isEmpty() || instance.id == selectedId_.toStdString());
+    });
+    if (it == document_.instances.end()) it = std::find_if(document_.instances.begin(), document_.instances.end(),
+        [](const Instance& instance) { return instance.class_name == "Terrain"; });
+    if (it == document_.instances.end()) return;
+    engine::TerrainGrid grid; std::string error;
+    if (!engine::TerrainGrid::from_instance(*it, grid, error)) { appendOutput(qstr(error)); return; }
+    bool changed = false;
+    if (terrainBrushMode_ == "paint") {
+        changed = grid.paint(localX, localZ, terrainBrushRadius_, utf8(terrainBrushMaterial_));
+    } else {
+        changed = grid.sculpt(localX, localZ, terrainBrushRadius_, terrainBrushStrength_, utf8(terrainBrushMode_), 0.0f);
+    }
+    if (!changed) return;
+    grid.apply_to(*it); terrainStrokeChanged_ = true; dirty_ = true;
+    if (viewport_) viewport_->update();
+}
+
 void StudioWindow::importSound() {
 #ifndef ALTORIA_HAS_QT_MULTIMEDIA
     QMessageBox::information(this, "Audio Preview", "This Qt installation does not include Qt Multimedia. Install the Qt Multimedia component and rebuild Studio to enable WAV preview.");
@@ -2157,6 +2685,41 @@ void StudioWindow::startPlay() {
     playing_ = true;
     pressedPlayKeys_.clear();
     playVerticalVelocity_.clear();
+
+    // Provide the Play session with a local Player before Luau VMs are built,
+    // so client scripts can inspect Players.LocalPlayer.Character at startup.
+    if (Instance* playersService = find_service(document_, "Players")) {
+        const std::string playersServiceId = playersService->id;
+        Instance player;
+        player.class_name = "Player";
+        player.name = "LocalPlayer";
+        player.properties["local_player"] = "true";
+        player.properties["user_id"] = "0";
+        player.properties["display_name"] = "Player";
+        std::string playerError;
+        if (add_instance(document_, player, playersServiceId, playerError)) {
+            Instance characterAdded;
+            characterAdded.class_name = "BindableEvent";
+            characterAdded.name = "CharacterAdded";
+            characterAdded.properties["engine_signal"] = "true";
+            if (!add_instance(document_, characterAdded, player.id, playerError))
+                appendOutput("Could not create Player.CharacterAdded: " + qstr(playerError));
+        } else {
+            appendOutput("Could not create local Player: " + qstr(playerError));
+        }
+    }
+
+    QJsonObject defaultAppearance;
+    defaultAppearance.insert("user_id", 0);
+    defaultAppearance.insert("display_name", "Player");
+    defaultAppearance.insert("body_colors", QJsonObject{
+        {"head", "#F2C9A5"}, {"torso", "#F2C9A5"},
+        {"left_arm", "#F2C9A5"}, {"right_arm", "#F2C9A5"},
+        {"left_leg", "#334B78"}, {"right_leg", "#334B78"}
+    });
+    defaultAppearance.insert("items", QJsonArray{});
+    insertAvatarFromAppearance(defaultAppearance, true);
+
     if (LuauRuntime::available()) {
         serverLuauSession_ = std::make_unique<LuauPlaySession>();
         clientLuauSession_ = std::make_unique<LuauPlaySession>();
@@ -2181,21 +2744,9 @@ void StudioWindow::startPlay() {
     } else if (!startupScripts.empty()) {
         appendOutput("Luau is not embedded in this build; Script and LocalScript execution is disabled.");
     }
+    if (!qstr(altoria::load_studio_token()).isEmpty()) fetchMyAvatar(true);
     playTimer_->start();
     if (viewport_) viewport_->setFocus();
-    // Always give the playtest a controllable R15 character. If this Studio
-    // session has an account token, replace its default colors with the
-    // authenticated user's latest server-side avatar appearance.
-    QJsonObject defaultAppearance;
-    defaultAppearance.insert("user_id", 0);
-    defaultAppearance.insert("body_colors", QJsonObject{
-        {"head", "#F2C9A5"}, {"torso", "#F2C9A5"},
-        {"left_arm", "#F2C9A5"}, {"right_arm", "#F2C9A5"},
-        {"left_leg", "#334B78"}, {"right_leg", "#334B78"}
-    });
-    defaultAppearance.insert("items", QJsonArray{});
-    insertAvatarFromAppearance(defaultAppearance, true);
-    if (!qstr(altoria::load_studio_token()).isEmpty()) fetchMyAvatar(true);
     statusBar()->showMessage(QString("Playing — physics backend: %1 — WASD to move, Space to jump").arg(physicsWorld_->backend_name()));
     appendOutput(QString("Play started (%1 physics bodies). WASD moves the R15 test character; Space jumps. Changes are discarded when Stop is pressed.").arg(playBodies_.size()));
 }
@@ -2341,6 +2892,16 @@ void StudioWindow::stopPlay() {
     refreshExplorer(); refreshProperties(); refreshViewport(); updateWindowTitle();
     statusBar()->showMessage("Simulation stopped — editor document restored.", 4000);
     appendOutput("Play stopped. Runtime transforms were discarded; the edit-time place was restored.");
+}
+
+void StudioWindow::autoSaveNow() {
+    if (!recoveryStore_ || !dirty_ || playing_) return;
+    std::string storedPath, error;
+    if (!recoveryStore_->save("active-session", document_, storedPath, error)) {
+        appendOutput("Autosave failed: " + qstr(error));
+        return;
+    }
+    statusBar()->showMessage("Autosaved recovery snapshot.", 2500);
 }
 
 void StudioWindow::saveLocalVersion() {
@@ -3033,13 +3594,13 @@ void StudioWindow::browseModels() {
             if (!value.isObject()) continue;
             const QJsonObject object = value.toObject();
             const QString type = object.value("asset_type").toString().toLower();
-            if (type != "atml" && type != "atpm" && type != "atxm" && type != "model" && type != "mesh") continue;
+            if (type != "atml" && type != "atpm" && type != "atxm" && type != "model" && type != "mesh" && type != "meshpart") continue;
             const qint64 id = object.value("id").toVariant().toLongLong();
             if (id <= 0) continue;
             entries.push_back({id, object.value("name").toString(), type});
             labels.push_back(QString("%1  —  %2  [ID %3]").arg(object.value("name").toString(), type.toUpper()).arg(id));
         }
-        if (labels.isEmpty()) { QMessageBox::information(this, "Model Catalog", "No published ATML/ATPM models were found in the public catalog."); return; }
+        if (labels.isEmpty()) { QMessageBox::information(this, "Model Catalog", "No published Altoria or GLB models were found in the public catalog."); return; }
         bool ok = false;
         const QString selected = QInputDialog::getItem(this, "Model Catalog", "Select a model to download:", labels, 0, false, &ok);
         if (!ok) return;
@@ -3053,6 +3614,17 @@ void StudioWindow::browseModels() {
             const QString error = replyError(download, data);
             download->deleteLater();
             if (!error.isEmpty()) { QMessageBox::critical(this, "Model download failed", error); return; }
+            if (data.startsWith("glTF")) {
+                const QString path = QFileDialog::getSaveFileName(this, "Save downloaded GLB model", entry.name + ".glb", "glTF Binary (*.glb)");
+                if (path.isEmpty()) return;
+                QSaveFile file(path);
+                if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+                    QMessageBox::critical(this, "Save failed", "Could not atomically save the downloaded GLB file."); return;
+                }
+                appendOutput(QString("Downloaded catalog GLB model #%1 to %2").arg(entry.id).arg(path));
+                QMessageBox::information(this, "GLB Model Downloaded", "The model was saved. Use File > Import 3D Mesh to add it to the current place.");
+                return;
+            }
             ATDocument model;
             QString parseError;
             if (!readTempDocument(data, ".atml", model, parseError)) { QMessageBox::critical(this, "Invalid model", parseError); return; }
@@ -3083,7 +3655,7 @@ void StudioWindow::manageMyModels() {
             if (!value.isObject()) continue;
             const QJsonObject object = value.toObject();
             const QString type = object.value("asset_type").toString().toLower();
-            if (type != "atml" && type != "atpm" && type != "atxm" && type != "model" && type != "mesh") continue;
+            if (type != "atml" && type != "atpm" && type != "atxm" && type != "model" && type != "mesh" && type != "meshpart") continue;
             const qint64 id = object.value("id").toVariant().toLongLong();
             if (id <= 0) continue;
             const bool published = object.value("published").toBool();
@@ -3153,6 +3725,16 @@ void StudioWindow::manageMyModels() {
             const QString downloadError = replyError(download, data);
             download->deleteLater();
             if (!downloadError.isEmpty()) { QMessageBox::critical(this, "Model download failed", downloadError); return; }
+            if (data.startsWith("glTF")) {
+                const QString path = QFileDialog::getSaveFileName(this, "Save GLB Model", entry.name + ".glb", "glTF Binary (*.glb)");
+                if (path.isEmpty()) return;
+                QSaveFile file(path);
+                if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+                    QMessageBox::critical(this, "Save failed", "Could not atomically save the downloaded GLB file."); return;
+                }
+                appendOutput(QString("Downloaded your catalog GLB model #%1 to %2.").arg(entry.id).arg(path));
+                return;
+            }
             ATDocument model;
             QString parseError;
             if (!readTempDocument(data, ".atml", model, parseError)) { QMessageBox::critical(this, "Invalid model", parseError); return; }
@@ -3205,6 +3787,8 @@ void StudioWindow::manageDevelopmentAssets() {
         auto* editButton = actionBox.addButton("Edit metadata", QMessageBox::AcceptRole);
         auto* downloadButton = actionBox.addButton("Download", QMessageBox::ActionRole);
         auto* localVersionsButton = actionBox.addButton("Local versions", QMessageBox::ActionRole);
+        auto* cloudVersionsButton = actionBox.addButton("Cloud versions", QMessageBox::ActionRole);
+        auto* createCloudVersionButton = actionBox.addButton("Upload new version...", QMessageBox::ActionRole);
         auto* deleteButton = actionBox.addButton("Delete", QMessageBox::DestructiveRole);
         actionBox.addButton(QMessageBox::Close);
         actionBox.exec();
@@ -3239,6 +3823,64 @@ void StudioWindow::manageDevelopmentAssets() {
             });
         } else if (actionBox.clickedButton() == localVersionsButton) {
             manageLocalAssetVersions(entry.id);
+        } else if (actionBox.clickedButton() == createCloudVersionButton) {
+            const QString filePath = QFileDialog::getOpenFileName(this, "Choose replacement asset payload", {},
+                QString("*.") + (entry.format.isEmpty() ? "*" : entry.format.toLower()) + ";;All files (*.*)");
+            if (filePath.isEmpty()) return;
+            QFile source(filePath);
+            if (!source.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Upload New Version", "Could not read the selected asset file."); return; }
+            const QByteArray payload = source.readAll();
+            if (payload.isEmpty()) { QMessageBox::warning(this, "Upload New Version", "The selected asset file is empty."); return; }
+            uploadDevelopmentAssetBytes(entry.name, entry.description, entry.type, entry.format,
+                                        entry.visibility, payload, entry.id);
+        } else if (actionBox.clickedButton() == cloudVersionsButton) {
+            QNetworkReply* versionsReply = platform_->listDevelopmentAssetVersions(entry.id);
+            connect(versionsReply, &QNetworkReply::finished, this, [this, versionsReply, entry]() {
+                const QByteArray body = versionsReply->readAll();
+                const QString error = replyError(versionsReply, body);
+                versionsReply->deleteLater();
+                if (!error.isEmpty()) { QMessageBox::critical(this, "Cloud Asset Versions", error); return; }
+                const QJsonValue value = apiResponseData(body);
+                if (!value.isArray() || value.toArray().isEmpty()) {
+                    QMessageBox::information(this, "Cloud Asset Versions", "No cloud versions were returned for this asset."); return;
+                }
+                const QJsonArray rows = value.toArray();
+                QStringList labels;
+                QList<qint64> ids;
+                for (const QJsonValue& row : rows) {
+                    const QJsonObject version = row.toObject();
+                    const qint64 id = version.value("id").toVariant().toLongLong();
+                    const int number = version.value("version_number").toInt();
+                    if (id <= 0) continue;
+                    ids.push_back(id);
+                    labels.push_back(QString("Version %1 · %2 bytes · %3")
+                        .arg(number).arg(version.value("bytes").toVariant().toLongLong())
+                        .arg(version.value("comment").toString()));
+                }
+                if (labels.isEmpty()) { QMessageBox::information(this, "Cloud Asset Versions", "No valid versions found."); return; }
+                bool accepted = false;
+                const QString selectedVersion = QInputDialog::getItem(this, "Cloud Asset Versions", "Choose a version to download:", labels, 0, false, &accepted);
+                if (!accepted) return;
+                const int index = labels.indexOf(selectedVersion);
+                if (index < 0 || index >= ids.size()) return;
+                const qint64 selectedVersionId = ids[index];
+                QNetworkReply* versionDownload = platform_->downloadDevelopmentAssetVersion(entry.id, selectedVersionId);
+                connect(versionDownload, &QNetworkReply::finished, this, [this, versionDownload, entry, selectedVersionId]() {
+                    const QByteArray data = versionDownload->readAll();
+                    const QString downloadError = replyError(versionDownload, data);
+                    versionDownload->deleteLater();
+                    if (!downloadError.isEmpty()) { QMessageBox::critical(this, "Version download failed", downloadError); return; }
+                    const QString suffix = entry.format.isEmpty() ? "bin" : entry.format.toLower();
+                    const QString path = QFileDialog::getSaveFileName(this, "Save Cloud Asset Version",
+                        entry.name + "-version-" + QString::number(selectedVersionId) + "." + suffix, "All files (*.*)");
+                    if (path.isEmpty()) return;
+                    QSaveFile file(path);
+                    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+                        QMessageBox::critical(this, "Version download failed", "Could not atomically save the selected version."); return;
+                    }
+                    appendOutput(QString("Downloaded cloud version %1 for development asset #%2 to %3.").arg(selectedVersionId).arg(entry.id).arg(path));
+                });
+            });
         } else if (actionBox.clickedButton() == downloadButton) {
             QNetworkReply* download = platform_->downloadDevelopmentAsset(entry.id);
             connect(download, &QNetworkReply::finished, this, [this, download, entry]() {
@@ -3305,97 +3947,235 @@ void StudioWindow::manageLocalAssetVersions(qint64 assetId) {
     QMessageBox::information(this, "Asset Version Restored", "The selected local asset snapshot was restored.");
 }
 
+void StudioWindow::uploadDevelopmentAssetBytes(const QString& name, const QString& description,
+                                                   const QString& assetType, const QString& format,
+                                                   const QString& visibility, const QByteArray& bytes,
+                                                   qint64 targetAssetId) {
+    if (!ensurePlatformClient()) return;
+    if (bytes.isEmpty()) { QMessageBox::warning(this, "Asset Upload", "The asset payload is empty."); return; }
+    constexpr qsizetype maxPlatformAssetBytes = 50 * 1024 * 1024;
+    if (bytes.size() > maxPlatformAssetBytes) {
+        QMessageBox::warning(this, "Asset Upload", "The platform accepts assets up to 50 MiB. Reduce the file size before uploading or creating a new version.");
+        return;
+    }
+    constexpr qint64 preferredChunkSize = 1024 * 1024;
+    const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    statusBar()->showMessage(targetAssetId > 0 ? "Creating resumable asset-version upload..." : "Creating resumable asset upload session...");
+    QNetworkReply* sessionReply = platform_->createAssetUploadSession(name, description, assetType, format,
+        visibility, bytes.size(), preferredChunkSize, QString::fromLatin1(digest), targetAssetId);
+    connect(sessionReply, &QNetworkReply::finished, this, [this, sessionReply, bytes, name, targetAssetId]() {
+        const QByteArray body = sessionReply->readAll();
+        const QString sessionError = replyError(sessionReply, body);
+        sessionReply->deleteLater();
+        if (!sessionError.isEmpty()) { statusBar()->clearMessage(); QMessageBox::critical(this, "Asset upload failed", sessionError); return; }
+        const QJsonObject session = apiResponseData(body).toObject();
+        const QString uploadId = session.value("upload_id").toString();
+        const qint64 chunkSize = session.value("chunk_size").toVariant().toLongLong();
+        if (uploadId.isEmpty() || chunkSize < 64 * 1024) {
+            statusBar()->clearMessage(); QMessageBox::critical(this, "Asset upload failed", "The platform returned an invalid upload session."); return;
+        }
+        auto payload = std::make_shared<QByteArray>(bytes);
+        auto nextIndex = std::make_shared<qint64>(0);
+        const qint64 chunkCount = (payload->size() + chunkSize - 1) / chunkSize;
+        auto sender = std::make_shared<std::function<void()>>();
+        auto cancelSession = std::make_shared<std::function<void()>>();
+        *cancelSession = [this, uploadId]() {
+            QNetworkReply* cancelReply = platform_->cancelAssetUpload(uploadId);
+            connect(cancelReply, &QNetworkReply::finished, cancelReply, &QObject::deleteLater);
+        };
+        *sender = [this, payload, nextIndex, sender, cancelSession, uploadId, chunkSize, chunkCount, name, targetAssetId]() {
+            if (*nextIndex >= chunkCount) {
+                statusBar()->showMessage("Finalizing asset upload...");
+                QNetworkReply* finishReply = platform_->completeAssetUpload(uploadId);
+                connect(finishReply, &QNetworkReply::finished, this, [this, finishReply, sender, cancelSession, payload, name, targetAssetId]() {
+                    const QByteArray finishBody = finishReply->readAll();
+                    const QString finishError = replyError(finishReply, finishBody);
+                    finishReply->deleteLater();
+                    *sender = {};
+                    *cancelSession = {};
+                    payload->clear();
+                    statusBar()->clearMessage();
+                    if (!finishError.isEmpty()) { QMessageBox::critical(this, "Asset upload failed", finishError); return; }
+                    const QJsonObject result = apiResponseData(finishBody).toObject();
+                    const qint64 id = result.value("id").toVariant().toLongLong();
+                    const qint64 version = result.value("version").toVariant().toLongLong();
+                    appendOutput(targetAssetId > 0
+                        ? QString("Uploaded version %1 of development asset #%2.").arg(version).arg(id)
+                        : QString("Uploaded development asset #%1 using resumable chunks.").arg(id));
+                    QMessageBox::information(this, targetAssetId > 0 ? "Asset Version Uploaded" : "Asset Uploaded",
+                        targetAssetId > 0
+                            ? QString("New immutable version %1 was uploaded for asset #%2.").arg(version).arg(id)
+                            : QString("%1 was uploaded and version 1 was created. Asset ID: %2").arg(name).arg(id));
+                });
+                return;
+            }
+            const qsizetype offset = static_cast<qsizetype>(*nextIndex * chunkSize);
+            const QByteArray chunk = payload->mid(offset, static_cast<qsizetype>(chunkSize));
+            QNetworkReply* chunkReply = platform_->uploadAssetChunk(uploadId, *nextIndex, chunk);
+            connect(chunkReply, &QNetworkReply::finished, this, [this, chunkReply, sender, cancelSession, payload, nextIndex, uploadId, chunkCount]() {
+                const QByteArray responseBody = chunkReply->readAll();
+                const QString error = replyError(chunkReply, responseBody);
+                chunkReply->deleteLater();
+                if (!error.isEmpty()) {
+                    const QMessageBox::StandardButton choice = QMessageBox::question(this, "Asset Upload Interrupted",
+                        error + "\n\nRetry this upload session? The Studio will query the server for received chunks first.",
+                        QMessageBox::Retry | QMessageBox::Cancel, QMessageBox::Retry);
+                    if (choice == QMessageBox::Retry) {
+                        QNetworkReply* statusReply = platform_->getAssetUploadStatus(uploadId);
+                        connect(statusReply, &QNetworkReply::finished, this, [this, statusReply, sender, payload, nextIndex, chunkCount, cancelSession]() {
+                            const QByteArray statusBody = statusReply->readAll();
+                            const QString statusError = replyError(statusReply, statusBody);
+                            statusReply->deleteLater();
+                            if (!statusError.isEmpty()) {
+                                QMessageBox::critical(this, "Asset Upload Resume", statusError);
+                                *sender = {}; *cancelSession = {}; payload->clear(); statusBar()->clearMessage(); return;
+                            }
+                            const QJsonArray received = apiResponseData(statusBody).toObject().value("received_chunks").toArray();
+                            QSet<qint64> receivedIndices;
+                            for (const QJsonValue& item : received) receivedIndices.insert(item.toVariant().toLongLong());
+                            qint64 firstMissing = 0;
+                            while (firstMissing < chunkCount && receivedIndices.contains(firstMissing)) ++firstMissing;
+                            *nextIndex = firstMissing;
+                            statusBar()->showMessage(QString("Resuming asset upload at chunk %1 of %2...").arg(firstMissing + 1).arg(chunkCount));
+                            (*sender)();
+                        });
+                    } else {
+                        (*cancelSession)();
+                        *sender = {}; *cancelSession = {}; payload->clear(); statusBar()->clearMessage();
+                        QMessageBox::information(this, "Asset Upload", "The upload session was cancelled.");
+                    }
+                    return;
+                }
+                ++(*nextIndex);
+                statusBar()->showMessage(QString("Uploading asset: %1 / %2 chunks").arg(*nextIndex).arg(chunkCount));
+                (*sender)();
+            });
+        };
+        (*sender)();
+    });
+}
+
 void StudioWindow::uploadSelectedModelAsset() {
     const Instance* selected = selectedInstance();
     if (!selected) { QMessageBox::information(this, "Upload Asset", "Select a model or part in Explorer first."); return; }
     if (!ensurePlatformClient()) return;
-    QSet<QString> subtree{qstr(selected->id)};
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto& instance : document_.instances) {
-            if (subtree.contains(qstr(instance.parent_id)) && !subtree.contains(qstr(instance.id))) {
-                subtree.insert(qstr(instance.id)); changed = true;
+    bool ok = false;
+    const QString selectedFormat = QInputDialog::getItem(this, "Upload Development Asset", "Model format:",
+        {"Altoria Model (.atml)", "glTF Binary (.glb)"}, 0, false, &ok);
+    if (!ok) return;
+    QByteArray bytes;
+    QString format;
+    QString assetType;
+    if (selectedFormat.startsWith("glTF")) {
+        engine::MeshData mesh; QString buildError;
+        if (!buildSelectedGlbMesh(mesh, buildError)) { QMessageBox::critical(this, "Upload Asset", buildError); return; }
+        std::string encoded, encodeError;
+        if (!engine::encode_glb(mesh, encoded, encodeError, selected->name)) { QMessageBox::critical(this, "Upload Asset", qstr(encodeError)); return; }
+        bytes = QByteArray(encoded.data(), static_cast<qsizetype>(encoded.size()));
+        constexpr qsizetype maxPlatformAssetBytes = 50 * 1024 * 1024;
+        if (bytes.size() > maxPlatformAssetBytes) {
+            QMessageBox::warning(this, "Upload Asset", "The generated GLB exceeds the platform's 50 MiB asset limit. Export it locally instead or reduce the mesh size.");
+            return;
+        }
+        format = "glb"; assetType = "mesh";
+    } else {
+        QSet<QString> subtree{qstr(selected->id)};
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& instance : document_.instances) {
+                if (subtree.contains(qstr(instance.parent_id)) && !subtree.contains(qstr(instance.id))) {
+                    subtree.insert(qstr(instance.id)); changed = true;
+                }
             }
         }
+        ATDocument model;
+        model.name = selected->name;
+        model.description = "Development asset uploaded from AltoriaPlay Studio";
+        std::map<std::string, std::string> remap;
+        for (const auto& instance : document_.instances)
+            if (subtree.contains(qstr(instance.id))) remap[instance.id] = generate_instance_id();
+        for (const auto& instance : document_.instances) {
+            if (!subtree.contains(qstr(instance.id))) continue;
+            Instance copy = instance;
+            copy.id = remap[instance.id];
+            copy.parent_id = instance.id == selected->id ? std::string{} : remap[instance.parent_id];
+            model.instances.push_back(std::move(copy));
+        }
+        QTemporaryFile temporary(QDir::tempPath() + "/altoria-devasset-XXXXXX.atml");
+        if (!temporary.open()) { QMessageBox::critical(this, "Upload Asset", "Could not create a temporary ATML file."); return; }
+        const QString tempPath = temporary.fileName(); temporary.close();
+        std::string formatError;
+        if (!write_atml(nativePath(tempPath), model, formatError)) { QMessageBox::critical(this, "Upload Asset", qstr(formatError)); return; }
+        QFile file(tempPath);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Upload Asset", "Could not read the generated ATML file."); return; }
+        bytes = file.readAll(); file.close();
+        format = "atml"; assetType = "model";
     }
-    ATDocument model;
-    model.name = selected->name;
-    model.description = "Development asset uploaded from AltoriaPlay Studio";
-    std::map<std::string, std::string> remap;
-    for (const auto& instance : document_.instances)
-        if (subtree.contains(qstr(instance.id))) remap[instance.id] = generate_instance_id();
-    for (const auto& instance : document_.instances) {
-        if (!subtree.contains(qstr(instance.id))) continue;
-        Instance copy = instance;
-        copy.id = remap[instance.id];
-        copy.parent_id = instance.id == selected->id ? std::string{} : remap[instance.parent_id];
-        model.instances.push_back(std::move(copy));
-    }
-    QTemporaryFile temporary(QDir::tempPath() + "/altoria-devasset-XXXXXX.atml");
-    if (!temporary.open()) { QMessageBox::critical(this, "Upload Asset", "Could not create a temporary ATML file."); return; }
-    const QString tempPath = temporary.fileName(); temporary.close();
-    std::string formatError;
-    if (!write_atml(nativePath(tempPath), model, formatError)) {
-        QMessageBox::critical(this, "Upload Asset", qstr(formatError)); return;
-    }
-    QFile file(tempPath);
-    if (!file.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Upload Asset", "Could not read the generated ATML file."); return; }
-    const QByteArray bytes = file.readAll(); file.close();
-    bool ok = false;
     const QString name = QInputDialog::getText(this, "Upload Development Asset", "Asset name:", QLineEdit::Normal, qstr(selected->name), &ok);
     if (!ok || name.trimmed().isEmpty()) return;
     const QString description = QInputDialog::getMultiLineText(this, "Upload Development Asset", "Description:", "Model uploaded from AltoriaPlay Studio", &ok);
     if (!ok) return;
     const QString visibility = QInputDialog::getItem(this, "Upload Development Asset", "Visibility:", {"private", "public"}, 0, false, &ok);
     if (!ok) return;
-    QNetworkReply* upload = platform_->createDevelopmentAsset(name.trimmed(), description, "atml", "atml", visibility, bytes);
-    connect(upload, &QNetworkReply::finished, this, [this, upload]() {
-        const QByteArray body = upload->readAll();
-        const QString uploadError = replyError(upload, body);
-        upload->deleteLater();
-        if (!uploadError.isEmpty()) { QMessageBox::critical(this, "Asset upload failed", uploadError); return; }
-        const qint64 id = apiResponseData(body).toObject().value("id").toVariant().toLongLong();
-        appendOutput(QString("Uploaded development asset #%1.").arg(id));
-        QMessageBox::information(this, "Asset Uploaded", QString("ATML model stored as a development asset. Asset ID: %1").arg(id));
-    });
+    uploadDevelopmentAssetBytes(name.trimmed(), description, assetType, format, visibility, bytes);
 }
 
 void StudioWindow::publishSelectedModel() {
     const Instance* selected = selectedInstance();
     if (!selected) { QMessageBox::information(this, "Publish Model", "Select a model or part in Explorer first."); return; }
     if (!ensurePlatformClient()) return;
-    QSet<QString> subtree;
-    subtree.insert(qstr(selected->id));
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto& instance : document_.instances) {
-            if (subtree.contains(qstr(instance.parent_id)) && !subtree.contains(qstr(instance.id))) {
-                subtree.insert(qstr(instance.id)); changed = true;
+    bool ok = false;
+    const QString selectedFormat = QInputDialog::getItem(this, "Publish Model", "Catalog model format:",
+        {"Altoria Model (.atml)", "glTF Binary (.glb)"}, 0, false, &ok);
+    if (!ok) return;
+    QByteArray bytes;
+    QString catalogAssetType;
+    if (selectedFormat.startsWith("glTF")) {
+        engine::MeshData mesh; QString buildError;
+        if (!buildSelectedGlbMesh(mesh, buildError)) { QMessageBox::critical(this, "Publish Model", buildError); return; }
+        std::string encoded, encodeError;
+        if (!engine::encode_glb(mesh, encoded, encodeError, selected->name)) { QMessageBox::critical(this, "Publish Model", qstr(encodeError)); return; }
+        bytes = QByteArray(encoded.data(), static_cast<qsizetype>(encoded.size()));
+        constexpr qsizetype maxCatalogAssetBytes = 50 * 1024 * 1024;
+        if (bytes.size() > maxCatalogAssetBytes) {
+            QMessageBox::warning(this, "Publish Model", "The generated GLB exceeds the catalog's 50 MiB asset limit. Export it locally instead or reduce the mesh size.");
+            return;
+        }
+        catalogAssetType = "meshpart";
+    } else {
+        QSet<QString> subtree{qstr(selected->id)};
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& instance : document_.instances) {
+                if (subtree.contains(qstr(instance.parent_id)) && !subtree.contains(qstr(instance.id))) {
+                    subtree.insert(qstr(instance.id)); changed = true;
+                }
             }
         }
+        ATDocument model;
+        model.name = selected->name;
+        model.description = "Model published with AltoriaPlay Studio";
+        std::map<std::string, std::string> remap;
+        for (const auto& instance : document_.instances) if (subtree.contains(qstr(instance.id))) remap[instance.id] = generate_instance_id();
+        for (const auto& instance : document_.instances) {
+            if (!subtree.contains(qstr(instance.id))) continue;
+            Instance copy = instance;
+            copy.id = remap[instance.id];
+            copy.parent_id = instance.id == selected->id ? std::string{} : remap[instance.parent_id];
+            model.instances.push_back(std::move(copy));
+        }
+        QTemporaryFile temporary(QDir::tempPath() + "/altoria-model-XXXXXX.atml");
+        if (!temporary.open()) { QMessageBox::critical(this, "Publish Model", "Could not create a temporary model file."); return; }
+        const QString tempPath = temporary.fileName(); temporary.close();
+        std::string formatError;
+        if (!write_atml(nativePath(tempPath), model, formatError)) { QMessageBox::critical(this, "Publish Model", qstr(formatError)); return; }
+        QFile file(tempPath);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Publish Model", "Could not read the generated ATML file."); return; }
+        bytes = file.readAll(); file.close();
+        catalogAssetType = "atml";
     }
-    ATDocument model;
-    model.name = selected->name;
-    model.description = "Model published with AltoriaPlay Studio";
-    std::map<std::string, std::string> remap;
-    for (const auto& instance : document_.instances) if (subtree.contains(qstr(instance.id))) remap[instance.id] = generate_instance_id();
-    for (const auto& instance : document_.instances) {
-        if (!subtree.contains(qstr(instance.id))) continue;
-        Instance copy = instance;
-        copy.id = remap[instance.id];
-        copy.parent_id = instance.id == selected->id ? std::string{} : remap[instance.parent_id];
-        model.instances.push_back(std::move(copy));
-    }
-    QTemporaryFile temporary(QDir::tempPath() + "/altoria-model-XXXXXX.atml");
-    if (!temporary.open()) { QMessageBox::critical(this, "Publish Model", "Could not create a temporary model file."); return; }
-    const QString tempPath = temporary.fileName(); temporary.close();
-    std::string formatError;
-    if (!write_atml(nativePath(tempPath), model, formatError)) { QMessageBox::critical(this, "Publish Model", qstr(formatError)); return; }
-    QFile file(tempPath);
-    if (!file.open(QIODevice::ReadOnly)) { QMessageBox::critical(this, "Publish Model", "Could not read the generated ATML file."); return; }
-    const QByteArray bytes = file.readAll(); file.close();
 
     const QString name = QInputDialog::getText(this, "Publish Model", "Catalog item name:", QLineEdit::Normal, qstr(selected->name));
     if (name.trimmed().isEmpty()) return;
@@ -3403,9 +4183,9 @@ void StudioWindow::publishSelectedModel() {
     bool priceOk = false;
     const int price = QInputDialog::getInt(this, "Publish Model", "Price in Bricks (0 = free):", 0, 0, 100000000, 1, &priceOk);
     if (!priceOk) return;
-    QNetworkReply* reply = platform_->createCatalogItem(name.trimmed(), description, price, "atml", bytes);
-    statusBar()->showMessage("Uploading ATML model to catalog...");
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    QNetworkReply* reply = platform_->createCatalogItem(name.trimmed(), description, price, catalogAssetType, bytes);
+    statusBar()->showMessage(selectedFormat.startsWith("glTF") ? "Uploading GLB model to catalog..." : "Uploading ATML model to catalog...");
+    connect(reply, &QNetworkReply::finished, this, [this, reply, selectedFormat]() {
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         reply->deleteLater();
@@ -3413,13 +4193,14 @@ void StudioWindow::publishSelectedModel() {
         const qint64 id = apiResponseData(body).toObject().value("id").toVariant().toLongLong();
         if (id <= 0) { QMessageBox::critical(this, "Model upload failed", "The API did not return a catalog item ID."); return; }
         QNetworkReply* publishReply = platform_->publishCatalogItem(id);
-        connect(publishReply, &QNetworkReply::finished, this, [this, publishReply, id]() {
+        connect(publishReply, &QNetworkReply::finished, this, [this, publishReply, id, selectedFormat]() {
             const QByteArray publishBody = publishReply->readAll();
             const QString publishError = replyError(publishReply, publishBody);
             publishReply->deleteLater();
             if (!publishError.isEmpty()) { QMessageBox::critical(this, "Model upload completed, publication failed", QString("Catalog item #%1 was created but could not be published:\n%2").arg(id).arg(publishError)); return; }
-            appendOutput(QString("ATML model #%1 uploaded and published.").arg(id));
-            QMessageBox::information(this, "Model Published", QString("Model published to the AltoriaPlay catalog. Item ID: %1").arg(id));
+            const QString formatName = selectedFormat.startsWith("glTF") ? "GLB" : "ATML";
+            appendOutput(QString("%1 catalog model #%2 uploaded and published.").arg(formatName).arg(id));
+            QMessageBox::information(this, "Model Published", QString("%1 model published to the AltoriaPlay catalog. Item ID: %2").arg(formatName).arg(id));
         });
     });
 }
@@ -3460,6 +4241,7 @@ void StudioWindow::setDocument(ATDocument document, const QString& path) {
     if (auto* workspace = find_service(document_, "Workspace")) { selectedId_ = qstr(workspace->id); selectedIds_.insert(workspace->id); }
     platform_.reset();
     dirty_ = false;
+    if (recoveryStore_) { std::string recoveryError; recoveryStore_->clear("active-session", recoveryError); }
     refreshExplorer(); refreshProperties(); refreshViewport(); selectionChanged(); updateWindowTitle();
     statusBar()->showMessage(path.isEmpty() ? "Opened a platform place (not yet saved locally)." : "Project loaded.", 5000);
 }

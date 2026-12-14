@@ -100,7 +100,9 @@ class TcpServer final : public NetworkServer {
 public:
     ~TcpServer() override { shutdown(); }
 
-    bool listen(uint16_t port) override {
+    bool listen(uint16_t port) override { return listen(port, "0.0.0.0"); }
+
+    bool listen(uint16_t port, const std::string& bind_address) override {
         if (!wsa_init()) return false;
         listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ == kInvalidSocket) return false;
@@ -109,9 +111,10 @@ public:
         setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
 
         sockaddr_in addr{};
-        addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port        = htons(port);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        const std::string address = bind_address.empty() ? "127.0.0.1" : bind_address;
+        if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) { shutdown(); return false; }
         if (bind(listen_fd_, (sockaddr*)&addr, sizeof(addr)) != 0) { shutdown(); return false; }
         if (::listen(listen_fd_, 16) != 0)                        { shutdown(); return false; }
         if (!make_nonblocking(listen_fd_))                        { shutdown(); return false; }

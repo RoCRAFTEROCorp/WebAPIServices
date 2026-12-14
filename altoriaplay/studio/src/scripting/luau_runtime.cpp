@@ -152,6 +152,7 @@ int vector3_new(lua_State* state) {
 
 int runservice_is_server(lua_State* state);
 int runservice_is_client(lua_State* state);
+int players_get_players(lua_State* state);
 
 void push_instance(lua_State* state, ExecutionContext& context,
                    const Instance& instance, int depth);
@@ -243,6 +244,15 @@ int instance_get_property(lua_State* state) {
     if (std::strcmp(key, "Name") == 0) lua_pushstring(state, instance->name.c_str());
     else if (std::strcmp(key, "ClassName") == 0) lua_pushstring(state, instance->class_name.c_str());
     else if (std::strcmp(key, "Id") == 0) lua_pushstring(state, instance->id.c_str());
+    else if (std::strcmp(key, "Character") == 0 && instance->class_name == "Player") {
+        const auto character = instance->properties.find("character_id");
+        const Instance* model = character == instance->properties.end() ? nullptr : find_instance(*context->document, character->second);
+        if (model) push_instance(state, *context, *model, 0); else lua_pushnil(state);
+    }
+    else if (std::strcmp(key, "UserId") == 0 && instance->class_name == "Player") {
+        const auto userId = instance->properties.find("user_id");
+        lua_pushinteger(state, userId == instance->properties.end() ? 0 : std::strtoll(userId->second.c_str(), nullptr, 10));
+    }
     else if (std::strcmp(key, "Position") == 0)
         push_vector3(state, instance->transform[12], instance->transform[13], instance->transform[14]);
     else {
@@ -494,6 +504,40 @@ void push_instance(lua_State* state, ExecutionContext& context,
     push_method(state, context, id, instance_set_parent, "SetParent", table_index);
     push_method(state, context, id, instance_connect, "Connect", table_index);
     push_method(state, context, id, instance_fire, "Fire", table_index);
+    if (instance.class_name == "Players") {
+        push_method(state, context, id, players_get_players, "GetPlayers", table_index);
+        if (!context.server_context && depth < 32) {
+            for (const auto& child : context.document->instances) {
+                if (child.parent_id == instance.id && child.class_name == "Player" &&
+                    child.properties.count("local_player") && child.properties.at("local_player") == "true") {
+                    push_instance(state, context, child, depth + 1);
+                    lua_setfield(state, table_index, "LocalPlayer");
+                    break;
+                }
+            }
+        }
+    }
+    if (instance.class_name == "Player") {
+        const auto character = instance.properties.find("character_id");
+        const Instance* characterModel = character == instance.properties.end() ? nullptr : find_instance(*context.document, character->second);
+        if (characterModel) {
+            push_instance(state, context, *characterModel, depth + 1);
+            lua_setfield(state, table_index, "Character");
+        } else {
+            lua_pushnil(state); lua_setfield(state, table_index, "Character");
+        }
+        const auto userId = instance.properties.find("user_id");
+        lua_pushinteger(state, userId == instance.properties.end() ? 0 : std::strtoll(userId->second.c_str(), nullptr, 10));
+        lua_setfield(state, table_index, "UserId");
+        if (depth < 32) {
+            for (const auto& child : context.document->instances) {
+                if (child.parent_id == instance.id && child.class_name == "BindableEvent" && child.name == "CharacterAdded") {
+                    push_instance(state, context, child, depth + 1);
+                    lua_setfield(state, table_index, "CharacterAdded");
+                }
+            }
+        }
+    }
     if (instance.class_name == "RunService") {
         lua_pushlightuserdata(state, &context);
         lua_pushcclosure(state, runservice_is_server, "RunService:IsServer", 1);
@@ -511,6 +555,22 @@ void push_instance(lua_State* state, ExecutionContext& context,
         }
     }
     lua_setreadonly(state, table_index, 1);
+}
+
+int players_get_players(lua_State* state) {
+    ExecutionContext* context = context_from_upvalue(state);
+    const std::string playersId = id_from_upvalue(state);
+    lua_newtable(state);
+    if (!context || !context->document) return 1;
+    int index = 1;
+    for (const auto& child : context->document->instances) {
+        if (child.parent_id == playersId && child.class_name == "Player") {
+            push_instance(state, *context, child, 0);
+            lua_rawseti(state, -2, index++);
+        }
+    }
+    lua_setreadonly(state, -1, 1);
+    return 1;
 }
 
 int runservice_is_server(lua_State* state) {
@@ -883,6 +943,52 @@ ScriptResult LuauPlaySession::fire_event(const std::string& eventInstanceId, dou
     return result;
 }
 
+ScriptResult LuauPlaySession::fire_event_instance(const std::string& eventInstanceId,
+                                                    const std::string& argumentInstanceId) {
+    ScriptResult result;
+    if (!impl_ || !impl_->main_state) {
+        result.output = "Luau play session is not running.";
+        return result;
+    }
+    const Instance* event = find_instance(*impl_->context.document, eventInstanceId);
+    if (!event || event->class_name != "BindableEvent") {
+        result.output = "BindableEvent instance was not found.";
+        return result;
+    }
+    const Instance* argument = find_instance(*impl_->context.document, argumentInstanceId);
+    if (!argument) {
+        result.output = "BindableEvent argument instance was not found.";
+        return result;
+    }
+    const auto it = impl_->context.eventCallbacks.find(eventInstanceId);
+    if (it == impl_->context.eventCallbacks.end()) { result.ok = true; return result; }
+    const std::vector<int> callbacks = it->second;
+    impl_->context.tick_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+    for (const int reference : callbacks) {
+        if (impl_->scripts.size() >= 512) {
+            impl_->context.output += "EVENT ERROR: playtest coroutine limit (512) exceeded\n";
+            break;
+        }
+        impl_->scripts.emplace_back();
+        ScheduledScript& task = impl_->scripts.back();
+        task.name = event->name;
+        task.wake_time = impl_->context.scheduler_time;
+        task.thread = lua_newthread(impl_->main_state);
+        task.reference = lua_ref(impl_->main_state, -1);
+        lua_pop(impl_->main_state, 1);
+        lua_setthreaddata(task.thread, &task);
+        luaL_sandboxthread(task.thread);
+        lua_getref(impl_->main_state, reference);
+        push_instance(impl_->main_state, impl_->context, *argument, 0);
+        lua_xmove(impl_->main_state, task.thread, 2);
+        if (resume_scheduled_script(*impl_, task) == -1) break;
+    }
+    result.output = std::move(impl_->context.output);
+    impl_->context.output.clear();
+    result.ok = result.output.find("EVENT ERROR:") == std::string::npos;
+    return result;
+}
+
 bool LuauPlaySession::running() const { return impl_ && impl_->main_state; }
 
 void LuauPlaySession::stop() {
@@ -990,6 +1096,9 @@ ScriptResult LuauPlaySession::step(double) {
     return {false, "Luau runtime was not included in this build."};
 }
 ScriptResult LuauPlaySession::fire_event(const std::string&, double) {
+    return {false, "Luau runtime was not included in this build."};
+}
+ScriptResult LuauPlaySession::fire_event_instance(const std::string&, const std::string&) {
     return {false, "Luau runtime was not included in this build."};
 }
 bool LuauPlaySession::running() const { return false; }

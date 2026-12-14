@@ -4,10 +4,13 @@
 #include "tools/editor.hpp"
 #include "physics/physics.hpp"
 #include "engine/character.hpp"
+#include "engine/mesh.hpp"
 #include "engine/editor_features.hpp"
 #include "platform/project_branches.hpp"
+#include "platform/project_recovery.hpp"
 
 #include <QMainWindow>
+#include <QByteArray>
 #include <QString>
 #include <memory>
 #include <array>
@@ -51,6 +54,8 @@ private:
     void importModel();
     void importMesh();
     void exportSelectedModel();
+    void exportSelectedGlb();
+    bool buildSelectedGlbMesh(engine::MeshData& mesh, QString& error) const;
     void addPart();
     void addFolder();
     void addScript(bool localScript = false);
@@ -80,11 +85,17 @@ private:
     void manageMyModels();
     void manageDevelopmentAssets();
     void manageLocalAssetVersions(qint64 assetId);
+    void uploadDevelopmentAssetBytes(const QString& name, const QString& description,
+                                     const QString& assetType, const QString& format,
+                                     const QString& visibility, const QByteArray& bytes,
+                                     qint64 targetAssetId = 0);
     void uploadSelectedModelAsset();
     void publishSelectedModel();
     void createTerrain();
     void sculptTerrain(const QString& mode);
     void paintTerrain();
+    void startTerrainBrush(const QString& mode);
+    void applyTerrainBrushPoint(float localX, float localZ);
     void manageProjectBranches();
     void captureProjectThumbnail();
     void runLocalDedicatedServer();
@@ -98,6 +109,7 @@ private:
     void stopPlay();
     void stepPlay();
     void saveLocalVersion();
+    void autoSaveNow();
     void updateOnlineGameDetails();
     void setDocument(ATDocument document, const QString& path = {});
     void updateWindowTitle();
@@ -113,6 +125,7 @@ private:
     QString scriptEditUndoId_;
     QString apiBase_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
+    std::unique_ptr<platform::ProjectRecoveryStore> recoveryStore_;
     bool dirty_ = false;
     std::vector<ATDocument> undoStack_;
     std::vector<ATDocument> redoStack_;
@@ -131,9 +144,15 @@ private:
     std::map<std::string, std::map<std::string, std::array<float, 3>>> playCharacterRestPose_;
     std::map<std::string, float> playVerticalVelocity_;
     QTimer* playTimer_ = nullptr;
+    QTimer* autoSaveTimer_ = nullptr;
     QProcess* localServerProcess_ = nullptr;
     QSoundEffect* previewSound_ = nullptr;
     engine::SnapSettings snapSettings_{};
+    QString terrainBrushMode_;
+    QString terrainBrushMaterial_ = "Grass";
+    float terrainBrushRadius_ = 20.0f;
+    float terrainBrushStrength_ = 1.5f;
+    bool terrainStrokeChanged_ = false;
 
     SceneViewport* viewport_ = nullptr;
     QTreeWidget* explorer_ = nullptr;

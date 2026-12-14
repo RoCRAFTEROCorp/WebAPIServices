@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <iterator>
 #include <sstream>
 #include <unordered_set>
+#include <unordered_map>
 
 namespace altoria::engine {
 namespace {
@@ -121,17 +123,37 @@ Vec3 snap_vector(Vec3 value,float increment){return {snap_value(value.x,incremen
 bool transform_selection(ATDocument& document,const SelectionSet& selection,Vec3 translation,
                          float yaw_radians,float scale_factor,const SnapSettings& snap) {
     if(selection.ids().empty())return false;
-    if(snap.enabled){translation=snap_vector(translation,snap.move);}
+    if(snap.enabled) translation=snap_vector(translation,snap.move);
     if(!std::isfinite(yaw_radians)||!std::isfinite(scale_factor)||scale_factor<=0)return false;
     const float angle=snap.enabled?snap_value(yaw_radians,snap.rotate_degrees*0.017453292519943295f):yaw_radians;
     const float c=std::cos(angle),s=std::sin(angle);
+    Vec3 pivot{};std::size_t pivotCount=0;bool explicitPivot=false;
+    for(const auto& instance:document.instances){
+        if(!selection.contains(instance.id))continue;
+        const auto custom=instance.properties.find("custom_pivot");
+        if(custom!=instance.properties.end()){
+            std::istringstream input(custom->second);char comma1=0,comma2=0;
+            if(input>>pivot.x>>comma1>>pivot.y>>comma2>>pivot.z && comma1==',' && comma2==',' &&
+               std::isfinite(pivot.x)&&std::isfinite(pivot.y)&&std::isfinite(pivot.z)){explicitPivot=true;break;}
+        }
+        pivot.x+=instance.transform[12];pivot.y+=instance.transform[13];pivot.z+=instance.transform[14];++pivotCount;
+    }
+    if(!explicitPivot&&pivotCount>0){pivot.x/=float(pivotCount);pivot.y/=float(pivotCount);pivot.z/=float(pivotCount);}
     bool changed=false;
     for(auto& instance:document.instances){
         if(!selection.contains(instance.id))continue;
-        instance.transform[12]+=translation.x;instance.transform[13]+=translation.y;instance.transform[14]+=translation.z;
+        float px=instance.transform[12]+translation.x-pivot.x;
+        float py=instance.transform[13]+translation.y-pivot.y;
+        float pz=instance.transform[14]+translation.z-pivot.z;
+        if(scale_factor!=1.0f){px*=scale_factor;py*=scale_factor;pz*=scale_factor;}
+        const float rotatedX=px*c+pz*s;
+        const float rotatedZ=-px*s+pz*c;
+        instance.transform[12]=pivot.x+rotatedX;instance.transform[13]=pivot.y+py;instance.transform[14]=pivot.z+rotatedZ;
         const float m0=instance.transform[0],m2=instance.transform[2],m8=instance.transform[8],m10=instance.transform[10];
-        instance.transform[0]=m0*c+m2*s;instance.transform[2]=-m0*s+m2*c;
-        instance.transform[8]=m8*c+m10*s;instance.transform[10]=-m8*s+m10*c;
+        instance.transform[0]=m0*c+m2*s;
+        instance.transform[2]=-m0*s+m2*c;
+        instance.transform[8]=m8*c+m10*s;
+        instance.transform[10]=-m8*s+m10*c;
         auto it=instance.properties.find("size");
         if(it!=instance.properties.end()&&scale_factor!=1.0f){
             Vec3 size=parse_size(instance);
@@ -143,6 +165,113 @@ bool transform_selection(ATDocument& document,const SelectionSet& selection,Vec3
         instance.properties_json.clear();changed=true;
     }
     return changed;
+}
+
+namespace {
+bool has_selected_ancestor(const ATDocument& document, const SelectionSet& selection, const Instance& instance) {
+    std::string parent = instance.parent_id;
+    std::size_t guard = 0;
+    while (!parent.empty() && guard++ <= document.instances.size()) {
+        if (selection.contains(parent)) return true;
+        const Instance* ancestor = nullptr;
+        for (const auto& candidate : document.instances) if (candidate.id == parent) { ancestor = &candidate; break; }
+        if (!ancestor) break;
+        parent = ancestor->parent_id;
+    }
+    return false;
+}
+
+std::vector<const Instance*> selected_roots(const ATDocument& document, const SelectionSet& selection) {
+    std::vector<const Instance*> roots;
+    for (const auto& instance : document.instances)
+        if (selection.contains(instance.id) && !has_selected_ancestor(document, selection, instance)) roots.push_back(&instance);
+    return roots;
+}
+
+} // namespace
+
+bool duplicate_selection(ATDocument& document,const SelectionSet& selection,Vec3 offset,
+                         SelectionSet& duplicated,std::string& error) {
+    duplicated.clear();
+    if(!std::isfinite(offset.x)||!std::isfinite(offset.y)||!std::isfinite(offset.z)) {error="duplicate offset must be finite";return false;}
+    const auto roots=selected_roots(document,selection);
+    if(roots.empty()){error="select at least one instance to duplicate";return false;}
+    std::unordered_set<std::string> included;
+    std::vector<std::string> pending;
+    for(const auto* root:roots){included.insert(root->id);pending.push_back(root->id);}
+    for(std::size_t i=0;i<pending.size();++i)
+        for(const auto& child:document.instances) if(child.parent_id==pending[i]&&included.insert(child.id).second) pending.push_back(child.id);
+    std::unordered_map<std::string,std::string> remapped;
+    for(const auto& instance:document.instances) if(included.count(instance.id)) remapped.emplace(instance.id,generate_instance_id());
+    std::vector<Instance> copies;copies.reserve(included.size());
+    for(const auto& source:document.instances){
+        if(!included.count(source.id))continue;
+        Instance copy=source;copy.id=remapped.at(source.id);
+        const auto parent=remapped.find(source.parent_id);
+        if(parent!=remapped.end())copy.parent_id=parent->second;
+        copy.transform[12]+=offset.x;copy.transform[13]+=offset.y;copy.transform[14]+=offset.z;
+        if(std::any_of(roots.begin(),roots.end(),[&](const Instance* root){return root->id==source.id;})) copy.name += " Copy";
+        copy.properties_json.clear();copies.push_back(std::move(copy));
+    }
+    for(const auto* root:roots)duplicated.add(remapped.at(root->id));
+    document.instances.insert(document.instances.end(),std::make_move_iterator(copies.begin()),std::make_move_iterator(copies.end()));
+    error.clear();return true;
+}
+
+bool group_selection(ATDocument& document,const SelectionSet& selection,const std::string& groupName,
+                     std::string& groupId,std::string& error) {
+    const auto roots=selected_roots(document,selection);
+    if(roots.size()<2){error="select at least two hierarchy roots to create a Model";return false;}
+    std::string parent=roots.front()->parent_id;
+    for(const auto* item:roots) if(item->parent_id!=parent){
+        const Instance* workspace=nullptr;
+        for(const auto& candidate:document.instances) if(candidate.class_name=="Workspace"&&candidate.parent_id.empty()){workspace=&candidate;break;}
+        parent=workspace?workspace->id:std::string{};break;
+    }
+    Instance group;group.id=generate_instance_id();group.class_name="Model";
+    group.name=groupName.empty()?"Model":groupName;group.parent_id=parent;
+    for(auto& item:document.instances) if(std::any_of(roots.begin(),roots.end(),[&](const Instance* root){return root->id==item.id;})) item.parent_id=group.id;
+    groupId=group.id;document.instances.push_back(std::move(group));error.clear();return true;
+}
+
+bool ungroup_selection(ATDocument& document,const SelectionSet& selection,SelectionSet& ungrouped,std::string& error) {
+    ungrouped.clear();std::unordered_set<std::string> removeIds;
+    const auto roots=selected_roots(document,selection);
+    for(const auto* selected:roots){
+        if(selected->class_name!="Model"){continue;}
+        const std::string modelId=selected->id,parentId=selected->parent_id;
+        for(auto& child:document.instances) if(child.parent_id==modelId){child.parent_id=parentId;ungrouped.add(child.id);}
+        removeIds.insert(modelId);
+    }
+    if(removeIds.empty()){error="select one or more Model instances to ungroup";return false;}
+    document.instances.erase(std::remove_if(document.instances.begin(),document.instances.end(),[&](const Instance& i){return removeIds.count(i.id)!=0;}),document.instances.end());
+    error.clear();return true;
+}
+
+bool align_selection(ATDocument& document,const SelectionSet& selection,char axis,AlignmentMode mode,std::string& error) {
+    const int component=axis=='x'||axis=='X'?0:axis=='y'||axis=='Y'?1:axis=='z'||axis=='Z'?2:-1;
+    if(component<0){error="alignment axis must be x, y or z";return false;}
+    std::vector<Instance*> items;float boundsMin=std::numeric_limits<float>::max(),boundsMax=std::numeric_limits<float>::lowest();
+    for(auto& instance:document.instances) if(selection.contains(instance.id)){
+        const Vec3 size=parse_size(instance);const float half=component==0?size.x*0.5f:component==1?size.y*0.5f:size.z*0.5f;
+        const float center=instance.transform[12+component];boundsMin=std::min(boundsMin,center-half);boundsMax=std::max(boundsMax,center+half);items.push_back(&instance);
+    }
+    if(items.size()<2){error="select at least two instances to align";return false;}
+    const float target=mode==AlignmentMode::Minimum?boundsMin:mode==AlignmentMode::Maximum?boundsMax:(boundsMin+boundsMax)*0.5f;
+    for(auto* item:items){const Vec3 size=parse_size(*item);const float half=component==0?size.x*0.5f:component==1?size.y*0.5f:size.z*0.5f;
+        item->transform[12+component]=mode==AlignmentMode::Minimum?target+half:mode==AlignmentMode::Maximum?target-half:target;item->properties_json.clear();}
+    error.clear();return true;
+}
+
+bool set_selection_pivot(ATDocument& document,const SelectionSet& selection,Vec3 pivot,std::string& error){
+    if(selection.ids().empty()||!std::isfinite(pivot.x)||!std::isfinite(pivot.y)||!std::isfinite(pivot.z)){error="select instances and provide a finite pivot";return false;}
+    std::ostringstream value;value.precision(9);value<<pivot.x<<','<<pivot.y<<','<<pivot.z;
+    bool changed=false;for(auto& instance:document.instances)if(selection.contains(instance.id)){instance.properties["custom_pivot"]=value.str();instance.properties_json.clear();changed=true;}
+    if(!changed){error="selection no longer exists";return false;}error.clear();return true;
+}
+
+bool reset_selection_pivot(ATDocument& document,const SelectionSet& selection){
+    bool changed=false;for(auto& instance:document.instances)if(selection.contains(instance.id)){changed|=instance.properties.erase("custom_pivot")>0;instance.properties_json.clear();}return changed;
 }
 
 bool TerrainGrid::create(std::size_t width,std::size_t depth,float cell_size,float initial_height){

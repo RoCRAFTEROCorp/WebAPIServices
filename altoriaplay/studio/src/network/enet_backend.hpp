@@ -15,12 +15,17 @@ class EnetServer final : public NetworkServer {
 public:
     ~EnetServer() override { shutdown(); }
 
-    bool listen(uint16_t port) override {
+    bool listen(uint16_t port) override { return listen(port, "0.0.0.0"); }
+
+    bool listen(uint16_t port, const std::string& bind_address) override {
         if (enet_initialize() != 0) return false;
         ENetAddress addr{};
-        addr.host = ENET_HOST_ANY;
+        const std::string address = bind_address.empty() ? "127.0.0.1" : bind_address;
+        if (address == "0.0.0.0" || address == "*") addr.host = ENET_HOST_ANY;
+        else if (enet_address_set_host(&addr, address.c_str()) != 0) { enet_deinitialize(); return false; }
         addr.port = port;
         host_ = enet_host_create(&addr, 32, 2, 0, 0);
+        if (!host_) enet_deinitialize();
         return host_ != nullptr;
     }
 

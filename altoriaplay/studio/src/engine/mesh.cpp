@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <string_view>
+#include <cstdint>
 
 namespace altoria::engine {
 namespace {
@@ -20,6 +22,30 @@ bool parse_face_token(const std::string& token,std::size_t pc,std::size_t tc,std
         if(!parts[1].empty()&&!resolve_index(std::stoi(parts[1]),tc,out.uv))return false;
         if(!parts[2].empty()&&!resolve_index(std::stoi(parts[2]),nc,out.normal))return false;
     }catch(...){return false;}return true;
+}
+void initialize_bounds(MeshData& mesh) {
+    mesh.bounds_min[0]=mesh.bounds_min[1]=mesh.bounds_min[2]=std::numeric_limits<float>::max();
+    mesh.bounds_max[0]=mesh.bounds_max[1]=mesh.bounds_max[2]=std::numeric_limits<float>::lowest();
+}
+void include_vertex(MeshData& mesh, const MeshVertex& vertex) {
+    for (int axis=0; axis<3; ++axis) {
+        mesh.bounds_min[axis]=std::min(mesh.bounds_min[axis],vertex.position[axis]);
+        mesh.bounds_max[axis]=std::max(mesh.bounds_max[axis],vertex.position[axis]);
+    }
+}
+void append_triangle(MeshData& mesh, const Vec3 positions[3], Vec3 normal) {
+    normal=normalize(normal);
+    for (int i=0;i<3;++i) {
+        MeshVertex vertex;
+        vertex.position[0]=positions[i].x; vertex.position[1]=positions[i].y; vertex.position[2]=positions[i].z;
+        vertex.normal[0]=normal.x; vertex.normal[1]=normal.y; vertex.normal[2]=normal.z;
+        include_vertex(mesh,vertex);
+        mesh.indices.push_back(static_cast<uint32_t>(mesh.vertices.size()));
+        mesh.vertices.push_back(vertex);
+    }
+}
+bool finite_vec(const Vec3& value) {
+    return std::isfinite(value.x)&&std::isfinite(value.y)&&std::isfinite(value.z);
 }
 }
 
@@ -56,6 +82,117 @@ bool parse_obj(const std::string& source,MeshData& output,std::string& error,std
     }
     if(mesh.vertices.empty()){error="OBJ contains no triangle geometry";return false;}
     output=std::move(mesh);return true;
+}
+
+
+bool parse_stl(const std::string& source, MeshData& output, std::string& error, std::size_t max_vertices) {
+    if (source.empty() || source.size() > 128u*1024u*1024u) {
+        error="STL source is empty or exceeds 128 MiB"; return false;
+    }
+    MeshData mesh; initialize_bounds(mesh);
+    auto read_u32 = [&](std::size_t offset, std::uint32_t& value) {
+        if (offset+4>source.size()) return false;
+        value=static_cast<std::uint32_t>(static_cast<unsigned char>(source[offset])) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(source[offset+1]))<<8) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(source[offset+2]))<<16) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(source[offset+3]))<<24);
+        return true;
+    };
+    std::uint32_t triangleCount=0;
+    const bool binaryHeader=source.size()>=84 && read_u32(80,triangleCount) &&
+        triangleCount<=max_vertices/3 && 84ull+static_cast<std::uint64_t>(triangleCount)*50ull==source.size();
+    if (binaryHeader) {
+        for (std::uint32_t triangle=0; triangle<triangleCount; ++triangle) {
+            const std::size_t offset=84u+static_cast<std::size_t>(triangle)*50u;
+            float values[12]{};
+            for (int value=0; value<12; ++value) {
+                std::uint32_t bits=0; if(!read_u32(offset+static_cast<std::size_t>(value)*4u,bits)) { error="truncated binary STL triangle"; return false; }
+                std::memcpy(&values[value],&bits,sizeof(float));
+                if(!std::isfinite(values[value])) { error="binary STL contains non-finite geometry"; return false; }
+            }
+            const Vec3 normal{values[0],values[1],values[2]};
+            const Vec3 vertices[3]={{values[3],values[4],values[5]}, {values[6],values[7],values[8]}, {values[9],values[10],values[11]}};
+            append_triangle(mesh,vertices,normal);
+        }
+    } else {
+        std::istringstream input(source); std::string token;
+        while(input>>token) {
+            if(token!="facet") continue;
+            std::string normalKeyword; Vec3 normal;
+            if(!(input>>normalKeyword>>normal.x>>normal.y>>normal.z) || normalKeyword!="normal" || !finite_vec(normal)) {
+                error="invalid ASCII STL facet normal"; return false;
+            }
+            std::string outer, loop;
+            if(!(input>>outer>>loop) || outer!="outer" || loop!="loop") { error="invalid ASCII STL outer loop"; return false; }
+            Vec3 vertices[3];
+            for(auto& vertex:vertices) {
+                std::string vertexKeyword;
+                if(!(input>>vertexKeyword>>vertex.x>>vertex.y>>vertex.z) || vertexKeyword!="vertex" || !finite_vec(vertex)) {
+                    error="invalid ASCII STL vertex"; return false;
+                }
+            }
+            std::string endLoop,endFacet;
+            if(!(input>>endLoop>>endFacet) || endLoop!="endloop" || endFacet!="endfacet") { error="invalid ASCII STL facet terminator"; return false; }
+            if(mesh.vertices.size()+3>max_vertices) { error="STL exceeds configured vertex limit"; return false; }
+            append_triangle(mesh,vertices,normal);
+        }
+    }
+    if(mesh.vertices.empty()) { error="STL contains no triangle geometry"; return false; }
+    output=std::move(mesh); error.clear(); return true;
+}
+
+bool parse_ply_ascii(const std::string& source, MeshData& output, std::string& error, std::size_t max_vertices) {
+    if(source.empty() || source.size()>128u*1024u*1024u) { error="PLY source is empty or exceeds 128 MiB"; return false; }
+    std::istringstream input(source); std::string line;
+    if(!std::getline(input,line) || line!="ply") { error="PLY magic header is missing"; return false; }
+    bool ascii=false, ended=false, inVertex=false;
+    std::size_t vertexCount=0, faceCount=0;
+    std::vector<std::string> properties;
+    while(std::getline(input,line)) {
+        std::istringstream row(line); std::string keyword;
+        if(!(row>>keyword)) continue;
+        if(keyword=="format") { std::string format,version; row>>format>>version; ascii=(format=="ascii"&&version=="1.0"); }
+        else if(keyword=="element") { std::string element; std::size_t count=0; if(!(row>>element>>count)) { error="invalid PLY element declaration"; return false; } inVertex=(element=="vertex"); if(inVertex) vertexCount=count; if(element=="face") faceCount=count; }
+        else if(keyword=="property" && inVertex) { std::string type,name; if(!(row>>type>>name) || type=="list") { error="unsupported PLY vertex property"; return false; } properties.push_back(name); }
+        else if(keyword=="end_header") { ended=true; break; }
+    }
+    if(!ascii || !ended || vertexCount<3 || vertexCount>max_vertices || faceCount==0 || faceCount>max_vertices/3) {
+        error="PLY must be ASCII 1.0 with bounded vertex and face counts"; return false;
+    }
+    auto propertyIndex=[&](const std::string& name)->int { auto it=std::find(properties.begin(),properties.end(),name); return it==properties.end()?-1:static_cast<int>(it-properties.begin()); };
+    const int ix=propertyIndex("x"), iy=propertyIndex("y"), iz=propertyIndex("z");
+    if(ix<0||iy<0||iz<0) { error="PLY vertices must declare x, y and z properties"; return false; }
+    const int inx=propertyIndex("nx"), iny=propertyIndex("ny"), inz=propertyIndex("nz");
+    const int iu=propertyIndex("u")>=0?propertyIndex("u"):propertyIndex("s");
+    const int iv=propertyIndex("v")>=0?propertyIndex("v"):propertyIndex("t");
+    std::vector<MeshVertex> sourceVertices; sourceVertices.reserve(vertexCount);
+    for(std::size_t i=0;i<vertexCount;++i) {
+        if(!std::getline(input,line)) { error="truncated PLY vertex table"; return false; }
+        std::istringstream row(line); std::vector<float> values; float value=0;
+        while(row>>value) { if(!std::isfinite(value)) { error="PLY contains non-finite vertex data"; return false; } values.push_back(value); }
+        if(values.size()<properties.size()) { error="PLY vertex has fewer values than its property declaration"; return false; }
+        MeshVertex vertex; vertex.position[0]=values[static_cast<std::size_t>(ix)]; vertex.position[1]=values[static_cast<std::size_t>(iy)]; vertex.position[2]=values[static_cast<std::size_t>(iz)];
+        if(inx>=0&&iny>=0&&inz>=0) { vertex.normal[0]=values[static_cast<std::size_t>(inx)]; vertex.normal[1]=values[static_cast<std::size_t>(iny)]; vertex.normal[2]=values[static_cast<std::size_t>(inz)]; }
+        if(iu>=0&&iv>=0) { vertex.uv[0]=values[static_cast<std::size_t>(iu)]; vertex.uv[1]=values[static_cast<std::size_t>(iv)]; }
+        sourceVertices.push_back(vertex);
+    }
+    MeshData mesh; initialize_bounds(mesh);
+    for(std::size_t face=0; face<faceCount; ++face) {
+        if(!std::getline(input,line)) { error="truncated PLY face table"; return false; }
+        std::istringstream row(line); std::size_t count=0;
+        if(!(row>>count)||count<3||count>vertexCount||mesh.vertices.size()+(count-2)*3>max_vertices) { error="invalid or oversized PLY face"; return false; }
+        std::vector<std::size_t> indices(count);
+        for(auto& index:indices) if(!(row>>index)||index>=sourceVertices.size()) { error="PLY face index is outside vertex table"; return false; }
+        for(std::size_t tri=1;tri+1<count;++tri) {
+            const std::size_t triIndices[3]={indices[0],indices[tri],indices[tri+1]};
+            const auto& a=sourceVertices[triIndices[0]]; const auto& b=sourceVertices[triIndices[1]]; const auto& c=sourceVertices[triIndices[2]];
+            const Vec3 pa{a.position[0],a.position[1],a.position[2]}, pb{b.position[0],b.position[1],b.position[2]}, pc{c.position[0],c.position[1],c.position[2]};
+            const Vec3 faceNormal=normalize(cross(sub(pb,pa),sub(pc,pa)));
+            for(const auto index:triIndices) { MeshVertex vertex=sourceVertices[index]; if(inx<0||iny<0||inz<0) { vertex.normal[0]=faceNormal.x; vertex.normal[1]=faceNormal.y; vertex.normal[2]=faceNormal.z; } include_vertex(mesh,vertex); mesh.indices.push_back(static_cast<uint32_t>(mesh.vertices.size())); mesh.vertices.push_back(vertex); }
+        }
+    }
+    if(mesh.vertices.empty()) { error="PLY contains no triangle geometry"; return false; }
+    output=std::move(mesh); error.clear(); return true;
 }
 
 bool skin_vertices(const std::vector<MeshVertex>& source,const std::vector<JointInfluence>& influences,

@@ -359,6 +359,10 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 		return nil, errors.New("asset is empty or exceeds 50 MiB limit")
 	}
 	switch kind {
+	case "glb":
+		if err := ValidateGLB(raw); err != nil {
+			return nil, err
+		}
 	case "model", "mesh", "atpm":
 		if _, err := DecodeATPM(raw); err != nil {
 			return nil, err
@@ -376,6 +380,11 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 			return nil, err
 		}
 	default:
+		if strings.EqualFold(kind, "meshpart") && len(raw) >= 4 && string(raw[:4]) == "glTF" {
+			if err := ValidateGLB(raw); err != nil {
+				return nil, err
+			}
+		}
 		// Non-engine catalog assets (including avatar assets) are stored as
 		// bounded opaque payloads. The asset_type remains explicit so clients
 		// can choose the appropriate loader; engine formats stay strictly parsed.
