@@ -15,6 +15,7 @@
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/ObjectLayerPairFilterTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
+#include <algorithm>
 #include <unordered_map>
 #include <thread>
 
@@ -43,19 +44,26 @@ public:
         }
 
         temp_allocator_ = std::make_unique<JPH::TempAllocatorImpl>(10 * 1024 * 1024);
-        job_system_     = std::make_unique<JPH::JobSystemThreadPool>(
-            JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
-            std::max(1u, std::thread::hardware_concurrency() - 1));
+        const unsigned int hardware_threads = std::thread::hardware_concurrency();
+        const int worker_threads = static_cast<int>(hardware_threads > 1 ? hardware_threads - 1 : 1);
+        job_system_ = std::make_unique<JPH::JobSystemThreadPool>(
+            JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, worker_threads);
 
         bp_layer_iface_   = std::make_unique<JPH::BroadPhaseLayerInterfaceTable>(Layers::COUNT, BPLayers::COUNT);
         bp_layer_iface_->MapObjectToBroadPhaseLayer(Layers::NON_MOVING, BPLayers::NON_MOVING);
         bp_layer_iface_->MapObjectToBroadPhaseLayer(Layers::MOVING,     BPLayers::MOVING);
 
-        obj_vs_bp_        = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(
-            *bp_layer_iface_, BPLayers::COUNT, Layers::COUNT);
-        obj_pair_filter_  = std::make_unique<JPH::ObjectLayerPairFilterTable>(Layers::COUNT);
+        // Build the object-layer pair rules first. Jolt 5.7.0 requires this
+        // filter as the third argument when constructing the broad-phase table.
+        obj_pair_filter_ = std::make_unique<JPH::ObjectLayerPairFilterTable>(Layers::COUNT);
         obj_pair_filter_->EnableCollision(Layers::NON_MOVING, Layers::MOVING);
         obj_pair_filter_->EnableCollision(Layers::MOVING,     Layers::MOVING);
+
+        obj_vs_bp_ = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(
+            *bp_layer_iface_,
+            BPLayers::COUNT,
+            *obj_pair_filter_,
+            Layers::COUNT);
 
         system_ = std::make_unique<JPH::PhysicsSystem>();
         system_->Init(1024, 0, 1024, 1024,
@@ -81,7 +89,11 @@ public:
                                       JPH::Quat::sIdentity(), mt, layer);
         bcs.mRestitution = d.restitution;
         bcs.mFriction    = d.friction;
-        if (mt == JPH::EMotionType::Dynamic) bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        bcs.mGravityFactor = d.use_gravity ? 1.0f : 0.0f;
+        if (mt == JPH::EMotionType::Dynamic) {
+            bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+            bcs.mMassPropertiesOverride.mMass = std::max(0.001f, d.mass);
+        }
         const JPH::BodyID id = body_iface_->CreateAndAddBody(bcs, JPH::EActivation::Activate);
         const BodyID out = id.GetIndexAndSequenceNumber();
         map_[out] = id;
@@ -121,8 +133,8 @@ public:
     void shutdown() override {
         map_.clear();
         system_.reset();
-        obj_pair_filter_.reset();
         obj_vs_bp_.reset();
+        obj_pair_filter_.reset();
         bp_layer_iface_.reset();
         job_system_.reset();
         temp_allocator_.reset();
@@ -142,10 +154,15 @@ private:
 } // namespace
 
 std::unique_ptr<PhysicsWorld> create_jolt_physics_world() {
-    auto w = std::make_unique<JoltWorld>();
-    PhysicsConfig probe;
-    if (!w->init(probe)) { w->shutdown(); return nullptr; }
-    w->shutdown();     // caller will re-init
+    // Verify that the linked Jolt runtime can initialize before advertising it
+    // as the selected backend. The caller initializes the returned world again
+    // with its actual PhysicsConfig.
+    auto probe = std::make_unique<JoltWorld>();
+    if (!probe->init(PhysicsConfig{})) {
+        probe->shutdown();
+        return nullptr;
+    }
+    probe->shutdown();
     return std::make_unique<JoltWorld>();
 }
 

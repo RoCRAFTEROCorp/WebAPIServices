@@ -15,7 +15,9 @@
       "cacheVariables": {
         "ALTORIA_BUILD_GUI": "ON",
         "ALTORIA_REQUIRE_QT6": "ON",
-        "ALTORIA_ENABLE_LUAU": "ON"
+        "ALTORIA_ENABLE_LUAU": "ON",
+        "ALTORIA_ENABLE_JOLT": "ON",
+        "ALTORIA_FETCH_JOLT": "ON"
       }
     }
   ],
@@ -25,14 +27,18 @@
       "displayName": "Windows x64 - Release",
       "configurePreset": "windows-msvc-short-path",
       "configuration": "Release",
-      "targets": ["altoria-studio"]
+      "targets": [
+        "altoria-studio"
+      ]
     },
     {
       "name": "windows-msvc-short-path-debug",
       "displayName": "Windows x64 - Debug",
       "configurePreset": "windows-msvc-short-path",
       "configuration": "Debug",
-      "targets": ["altoria-studio"]
+      "targets": [
+        "altoria-studio"
+      ]
     }
   ]
 }

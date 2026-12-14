@@ -37,6 +37,11 @@ if not defined CMAKE_PREFIX_PATH (
     echo.
 )
 
+REM Jolt is fetched from its pinned official release on first configure.
+REM Set ALTORIA_ENABLE_JOLT=OFF to explicitly build with the fallback backend.
+if not defined ALTORIA_ENABLE_JOLT set "ALTORIA_ENABLE_JOLT=ON"
+if not defined ALTORIA_FETCH_JOLT set "ALTORIA_FETCH_JOLT=ON"
+
 echo.
 echo Configuring AltoriaPlay Studio GUI...
 echo CMake:  "%CMAKE_EXE%"
@@ -45,12 +50,12 @@ echo Build:  "%BUILD_DIR%"
 echo Qt:     "%CMAKE_PREFIX_PATH%"
 echo.
 
-"%CMAKE_EXE%" -S "%SOURCE_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DALTORIA_BUILD_GUI=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
+"%CMAKE_EXE%" -S "%SOURCE_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DALTORIA_BUILD_GUI=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON -DALTORIA_ENABLE_JOLT=%ALTORIA_ENABLE_JOLT% -DALTORIA_FETCH_JOLT=%ALTORIA_FETCH_JOLT% -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
 if errorlevel 1 (
     echo.
     echo ERROR: CMake configuration failed.
     echo Ensure Qt 6 MSVC 2022 x64 is installed and CMAKE_PREFIX_PATH points to that kit.
-    echo An Internet connection is also needed on first configure to fetch pinned libcurl/Luau sources.
+    echo An Internet connection is also needed on first configure to fetch pinned libcurl, Luau and Jolt sources.
     exit /b 1
 )
 

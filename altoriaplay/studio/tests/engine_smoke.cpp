@@ -35,6 +35,13 @@ int main() {
         std::cerr << "Physics backend could not initialize\n";
         ok = false;
     } else {
+#ifdef ALTORIA_HAS_JOLT
+        if (std::string(physics->backend_name()) != "Jolt") {
+            std::cerr << "Jolt was compiled in, but the selected physics backend is "
+                      << physics->backend_name() << '\n';
+            ok = false;
+        }
+#endif
         RigidBodyDesc platform;
         platform.type = BodyType::Static;
         platform.shape = ShapeType::Box;

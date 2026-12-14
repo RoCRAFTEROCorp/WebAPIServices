@@ -18,6 +18,7 @@
 #include <QKeyEvent>
 #include <QTimer>
 #include <QDateTime>
+#include <QEventLoop>
 #include <QActionGroup>
 #include <QColorDialog>
 #include <QKeySequence>
@@ -1002,6 +1003,7 @@ private:
 };
 
 StudioWindow::~StudioWindow() {
+    stopStudioPresenceTracking(true);
     if (playing_) stopPlay();
     if (localServerProcess_ && localServerProcess_->state() != QProcess::NotRunning) {
         localServerProcess_->terminate();
@@ -1015,6 +1017,9 @@ StudioWindow::StudioWindow(QWidget* parent) : QMainWindow(parent) {
     playTimer_ = new QTimer(this);
     playTimer_->setInterval(16);
     connect(playTimer_, &QTimer::timeout, this, [this]() { stepPlay(); });
+    presenceHeartbeatTimer_ = new QTimer(this);
+    presenceHeartbeatTimer_->setInterval(15000);
+    connect(presenceHeartbeatTimer_, &QTimer::timeout, this, [this]() { heartbeatStudioPresence(); });
     buildUi();
     buildActions();
     const QString recoveryDirectory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/recovery";
@@ -1045,6 +1050,10 @@ StudioWindow::StudioWindow(QWidget* parent) : QMainWindow(parent) {
     refreshViewport();
     setWindowTitle("AltoriaPlay Studio — Untitled Place");
     resize(1440, 900);
+
+    // Resume the saved account automatically when Studio opens. Presence must
+    // follow the lifetime of the editor, not only the moment of manual login.
+    QTimer::singleShot(0, this, [this]() { restoreSavedPlatformSession(); });
 }
 
 void StudioWindow::buildUi() {
@@ -3103,7 +3112,21 @@ void StudioWindow::appendOutput(const QString& text) {
 }
 
 bool StudioWindow::ensurePlatformClient() {
-    if (platform_ && platform_->isAuthenticated()) return true;
+    if (platform_ && platformSessionReady_ && platform_->isAuthenticated()) {
+        startStudioPresenceTracking();
+        return true;
+    }
+    if (platformSessionValidationPending_) {
+        statusBar()->showMessage("Validating the saved AltoriaPlay session...");
+        return false;
+    }
+    if (platform_) {
+        stopStudioPresenceTracking(false);
+        presenceStartPending_ = false;
+        presenceHeartbeatPending_ = false;
+        platform_.reset();
+    }
+    platformSessionReady_ = false;
 
     apiBase_ = apiBaseUrl();
     std::string tokenValue = altoria::load_studio_token();
@@ -3111,6 +3134,8 @@ bool StudioWindow::ensurePlatformClient() {
         const auto session = altoria::studio_me(utf8(apiBase_), tokenValue);
         if (session.ok) {
             platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(tokenValue));
+            platformSessionReady_ = true;
+            startStudioPresenceTracking();
             return true;
         }
         if (session.http_status == 401) {
@@ -3127,10 +3152,172 @@ bool StudioWindow::ensurePlatformClient() {
     }
 
     loginToPlatform();
-    tokenValue = altoria::load_studio_token();
-    if (tokenValue.empty()) return false;
-    platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(tokenValue));
-    return true;
+    return platform_ && platformSessionReady_ && platform_->isAuthenticated();
+}
+
+void StudioWindow::restoreSavedPlatformSession() {
+    if (platform_ || platformSessionValidationPending_) return;
+    const std::string token = altoria::load_studio_token();
+    if (token.empty()) return; // A user who is not signed in should not be prompted on startup.
+
+    apiBase_ = apiBaseUrl();
+    std::string securityError;
+    if (!altoria::secure_api_base(utf8(apiBase_), securityError)) {
+        appendOutput("Saved AltoriaPlay session was not restored: " + qstr(securityError));
+        return;
+    }
+
+    platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(token));
+    platformSessionValidationPending_ = true;
+    QNetworkReply* reply = platform_->getCurrentUser();
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString error = replyError(reply, body);
+        reply->deleteLater();
+        platformSessionValidationPending_ = false;
+
+        if (error.isEmpty() && status >= 200 && status < 300) {
+            platformSessionReady_ = true;
+            appendOutput("Restored the saved AltoriaPlay account session.");
+            startStudioPresenceTracking();
+            return;
+        }
+
+        if (status == 401) {
+            std::string clearError;
+            if (!altoria::clear_studio_token(clearError))
+                appendOutput("The saved AltoriaPlay token is expired; local cleanup failed: " + qstr(clearError));
+            else
+                appendOutput("The saved AltoriaPlay session expired. Sign in again to restore Studio presence.");
+        } else {
+            appendOutput(QString("Could not restore the saved AltoriaPlay session (HTTP %1): %2. Studio will retry.")
+                .arg(status).arg(error.isEmpty() ? QString::fromUtf8(body) : error));
+        }
+        platformSessionReady_ = false;
+        platform_.reset();
+        if (status != 401) {
+            QTimer::singleShot(30000, this, [this]() { restoreSavedPlatformSession(); });
+        }
+    });
+}
+
+void StudioWindow::startStudioPresenceTracking() {
+    presenceTrackingEnabled_ = true;
+    if (!platform_ || !platformSessionReady_ || !platform_->isAuthenticated() ||
+        !presenceSessionId_.isEmpty() || presenceStartPending_) {
+        return;
+    }
+
+    presenceStartPending_ = true;
+    QNetworkReply* reply = platform_->startStudioPresenceSession();
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString error = replyError(reply, body);
+        reply->deleteLater();
+        presenceStartPending_ = false;
+
+        const QJsonObject data = apiResponseData(body).toObject();
+        const QString sessionId = data.value("session_id").toString();
+        if (error.isEmpty() && status >= 200 && status < 300 && !sessionId.isEmpty()) {
+            if (!presenceTrackingEnabled_) {
+                // The user signed out or closed Studio while the start request
+                // was in flight. Do not leave a newly-created lease behind.
+                QNetworkReply* endReply = platform_
+                    ? platform_->endStudioPresenceSession(sessionId) : nullptr;
+                if (endReply) endReply->deleteLater();
+                return;
+            }
+            presenceSessionId_ = sessionId;
+            const int heartbeatSeconds = std::clamp(
+                data.value("heartbeat_interval_seconds").toInt(15), 5, 30);
+            if (presenceHeartbeatTimer_) {
+                presenceHeartbeatTimer_->setInterval(heartbeatSeconds * 1000);
+                presenceHeartbeatTimer_->start();
+            }
+            appendOutput("AltoriaPlay Studio activity session started; presence is in_studio.");
+            return;
+        }
+
+        if (status == 401) {
+            presenceTrackingEnabled_ = false;
+            presenceSessionId_.clear();
+            if (presenceHeartbeatTimer_) presenceHeartbeatTimer_->stop();
+            platformSessionReady_ = false;
+            appendOutput("Studio presence could not start because the API rejected the saved session (HTTP 401). Sign in again.");
+            return;
+        }
+
+        appendOutput(QString("Studio is signed in, but its presence session could not start (HTTP %1): %2. It will retry.")
+            .arg(status).arg(error.isEmpty() ? QString::fromUtf8(body) : error));
+        if (presenceTrackingEnabled_ && presenceHeartbeatTimer_) {
+            presenceHeartbeatTimer_->setInterval(15000);
+            presenceHeartbeatTimer_->start();
+        }
+    });
+}
+
+void StudioWindow::heartbeatStudioPresence() {
+    if (!presenceTrackingEnabled_ || !platform_ || !platformSessionReady_ || presenceHeartbeatPending_) return;
+    if (presenceSessionId_.isEmpty()) {
+        startStudioPresenceTracking();
+        return;
+    }
+
+    presenceHeartbeatPending_ = true;
+    const QString sessionId = presenceSessionId_;
+    QNetworkReply* reply = platform_->heartbeatStudioPresenceSession(sessionId);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, sessionId]() {
+        const QByteArray body = reply->readAll();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString error = replyError(reply, body);
+        reply->deleteLater();
+        presenceHeartbeatPending_ = false;
+
+        if (error.isEmpty() && status >= 200 && status < 300) return;
+        if (status == 404 && presenceTrackingEnabled_ && presenceSessionId_ == sessionId) {
+            presenceSessionId_.clear();
+            appendOutput("The Studio presence lease expired; opening a new activity session.");
+            startStudioPresenceTracking();
+            return;
+        }
+        if (status == 401) {
+            presenceTrackingEnabled_ = false;
+            presenceSessionId_.clear();
+            if (presenceHeartbeatTimer_) presenceHeartbeatTimer_->stop();
+            platformSessionReady_ = false;
+            appendOutput("Studio presence heartbeat was rejected (HTTP 401). Sign in again to restore presence.");
+            return;
+        }
+
+        // Keep the timer running after transient network/server failures. The
+        // server lease lasts 60 seconds, so subsequent heartbeats can recover.
+        appendOutput(QString("Studio presence heartbeat failed (HTTP %1): %2. Retrying.")
+            .arg(status).arg(error.isEmpty() ? QString::fromUtf8(body) : error));
+    });
+}
+
+void StudioWindow::stopStudioPresenceTracking(bool waitForServer) {
+    presenceTrackingEnabled_ = false;
+    if (presenceHeartbeatTimer_) presenceHeartbeatTimer_->stop();
+    const QString sessionId = presenceSessionId_;
+    presenceSessionId_.clear();
+    if (!waitForServer || sessionId.isEmpty() || !platform_ || !platform_->isAuthenticated()) return;
+
+    QNetworkReply* reply = platform_->endStudioPresenceSession(sessionId);
+    if (!reply) return;
+
+    // Gracefully end the lease on normal application shutdown. Forced exits or
+    // network loss are still handled by the backend's 60-second lease expiry.
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(1500);
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    reply->deleteLater();
 }
 
 QString StudioWindow::apiBaseUrl() const {
@@ -3156,12 +3343,14 @@ void StudioWindow::loginToPlatform() {
 
     const auto result = altoria::studio_login(utf8(apiBase_), utf8(enteredIdentity), utf8(password));
     if (!result.ok || result.token.empty()) {
+        const bool emailIdentity = enteredIdentity.contains('@');
+        const QString identityField = emailIdentity ? "email" : "username";
         const QString explanation = result.http_status == 401
-            ? "The API rejected this username/email and password. Verify that Studio is using the same API host as your working curl request."
+            ? "The API rejected this identifier and password. Verify that Studio is using the same API host and credentials as your working client."
             : "Studio could not complete authentication with the API.";
         QMessageBox::critical(this, "Sign in failed",
-            QString("%1\nHTTP %2\nAPI: %3\n%4")
-                .arg(explanation).arg(result.http_status).arg(apiBase_, qstr(result.body)));
+            QString("%1\nHTTP %2\nAPI: %3\nIdentifier field: %4\n%5")
+                .arg(explanation).arg(result.http_status).arg(apiBase_, identityField, qstr(result.body)));
         return;
     }
 
@@ -3180,25 +3369,29 @@ void StudioWindow::loginToPlatform() {
         QMessageBox::critical(this, "Could not save session", qstr(saveError));
         return;
     }
+    stopStudioPresenceTracking(true);
+    presenceStartPending_ = false;
+    presenceHeartbeatPending_ = false;
+    platformSessionValidationPending_ = false;
     platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, qstr(result.token));
-
-    // The API keeps the legacy presence route for Studio compatibility. Login
-    // remains successful even if presence tracking is temporarily unavailable.
-    const auto presence = altoria::studio_set_presence(utf8(apiBase_), result.token, 2);
-    appendOutput(presence.ok
-        ? "Signed in to AltoriaPlay; Studio presence updated."
-        : "Signed in to AltoriaPlay, but Studio presence could not be updated: " + qstr(presence.body));
+    platformSessionReady_ = true;
+    startStudioPresenceTracking();
+    appendOutput("Signed in to AltoriaPlay. Studio presence tracking is starting.");
     statusBar()->showMessage("Signed in to AltoriaPlay", 4000);
 }
 
 void StudioWindow::logoutFromPlatform() {
     const std::string token = altoria::load_studio_token();
     if (token.empty()) {
+        stopStudioPresenceTracking(false);
+        platformSessionValidationPending_ = false;
+        platformSessionReady_ = false;
         platform_.reset();
         QMessageBox::information(this, "AltoriaPlay", "There is no saved Studio session.");
         return;
     }
 
+    if (presenceHeartbeatTimer_) presenceHeartbeatTimer_->stop();
     const auto result = altoria::studio_logout(utf8(apiBaseUrl()), token);
     if (!result.ok && result.http_status != 401) {
         const auto choice = QMessageBox::question(
@@ -3206,9 +3399,23 @@ void StudioWindow::logoutFromPlatform() {
             QString("The API could not revoke the current session.\nHTTP %1\n%2\n\nClear the session from this computer anyway? The server-side token may remain active until it expires.")
                 .arg(result.http_status).arg(qstr(result.body)),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (choice != QMessageBox::Yes) return;
+        if (choice != QMessageBox::Yes) {
+            presenceTrackingEnabled_ = true;
+            if (!presenceSessionId_.isEmpty() && presenceHeartbeatTimer_) {
+                presenceHeartbeatTimer_->start();
+            } else {
+                startStudioPresenceTracking();
+            }
+            return;
+        }
     }
 
+    presenceTrackingEnabled_ = false;
+    presenceSessionId_.clear();
+    presenceStartPending_ = false;
+    presenceHeartbeatPending_ = false;
+    platformSessionValidationPending_ = false;
+    platformSessionReady_ = false;
     std::string clearError;
     if (!altoria::clear_studio_token(clearError)) {
         QMessageBox::critical(this, "Sign out failed", qstr(clearError));
