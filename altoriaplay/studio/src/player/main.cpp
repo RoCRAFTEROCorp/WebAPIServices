@@ -1107,7 +1107,7 @@ private:
         connect(reply, &QNetworkReply::finished, this, [this, reply] {
             const auto json = parseJson(reply->readAll());
             chatList_->clear();
-            chats_.clear();
+            chats_ = QJsonArray{}; // QJsonArray has no clear() member in Qt 6.
             if (reply->error() == QNetworkReply::NoError) {
                 chats_ = jsonArrayFrom(json);
                 for (const auto& value : chats_) {
