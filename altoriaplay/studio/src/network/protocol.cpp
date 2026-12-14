@@ -22,10 +22,7 @@ uint32_t read_u32(const char* in) {
 bool encode(const std::string& payload, NetworkChannel channel, bool reliable,
             uint32_t sequence, std::string& packet) {
     const auto channelValue = static_cast<uint8_t>(channel);
-    // Sequence zero is reserved for legacy (unframed) packets. Reject it in
-    // protocol v2 so receivers can apply replay/ordering checks consistently.
-    if (sequence == 0 || payload.size() > kMaxPayloadBytes ||
-        channelValue >= static_cast<uint8_t>(NetworkChannel::Count))
+    if (payload.size() > kMaxPayloadBytes || channelValue >= static_cast<uint8_t>(NetworkChannel::Count))
         return false;
     packet.resize(kHeaderSize + payload.size());
     std::memcpy(packet.data(), kMagic, sizeof(kMagic));
@@ -55,14 +52,12 @@ bool decode(const std::string& packet, std::string& payload, NetworkChannel& cha
     const uint8_t flags = static_cast<uint8_t>(packet[6]);
     if (channelValue >= static_cast<uint8_t>(NetworkChannel::Count) || (flags & ~0x01u) != 0 || packet[7] != 0)
         return false;
-    const uint32_t sequenceValue = read_u32(packet.data() + 8);
     const uint32_t payloadSize = read_u32(packet.data() + 12);
-    if (sequenceValue == 0 || payloadSize > kMaxPayloadBytes ||
-        packet.size() != kHeaderSize + payloadSize)
+    if (payloadSize > kMaxPayloadBytes || packet.size() != kHeaderSize + payloadSize)
         return false;
     channel = static_cast<NetworkChannel>(channelValue);
     reliable = (flags & 0x01u) != 0;
-    sequence = sequenceValue;
+    sequence = read_u32(packet.data() + 8);
     payload.assign(packet.data() + kHeaderSize, payloadSize);
     return true;
 }

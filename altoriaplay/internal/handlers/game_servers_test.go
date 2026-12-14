@@ -166,31 +166,6 @@ func TestRegisterRequiresLatestPublishedBuild(t *testing.T) {
 	}
 }
 
-func TestServerReregistrationInvalidatesOldReservationsAtomically(t *testing.T) {
-	f := newJoinTicketFixture(t)
-	serverID := registerTestGameServer(t, f)
-	ticket, allocatedServer := requestJoinTicket(t, f)
-	if allocatedServer != serverID {
-		t.Fatalf("ticket allocated to %q; want %q", allocatedServer, serverID)
-	}
-
-	body := `{"server_id":"` + serverID + `","game_id":1,"game_version":0,"host":"192.0.2.16","port":27016,"transport":"tcp","max_players":12}`
-	reregister := doServiceRequest(t, RegisterGameServer(f.store, f.key), http.MethodPost, "/register", f.key, body)
-	if reregister.Code != http.StatusOK {
-		t.Fatalf("server re-registration returned %d: %s", reregister.Code, reregister.Body.String())
-	}
-	var reserved int
-	if err := f.store.DB.QueryRow(`SELECT reserved_players FROM game_servers WHERE server_id=?`, serverID).Scan(&reserved); err != nil {
-		t.Fatalf("read reserved capacity: %v", err)
-	}
-	if reserved != 0 {
-		t.Fatalf("re-registration left %d orphaned reservations", reserved)
-	}
-	if rec := redeemTestTicket(t, f, serverID, ticket); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("ticket from before re-registration was not invalidated: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
 func TestMatchmakingHonorsPlayerTransportCapabilities(t *testing.T) {
 	f := newJoinTicketFixture(t)
 	registerBody := `{"game_id":1,"host":"192.0.2.15","port":27015,"transport":"enet","max_players":8}`

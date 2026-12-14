@@ -141,46 +141,33 @@ func RegisterGameServer(st *store.Store, serviceKey string) http.HandlerFunc {
 		}
 
 		now := time.Now().Unix()
-		tx, err := st.DB.Begin()
+		res, err := st.DB.Exec(`UPDATE game_servers SET game_version=?,host=?,port=?,transport=?,max_players=?,player_count=0,reserved_players=0,status='online',last_heartbeat=?,updated_at=? WHERE server_id=? AND game_id=?`,
+			body.GameVersion, body.Host, body.Port, body.Transport, body.MaxPlayers, now, now, body.ServerID, body.GameID)
 		if err != nil {
-			errJSON(w, http.StatusServiceUnavailable, "could not register dedicated server")
+			errJSON(w, http.StatusServiceUnavailable, "could not update dedicated server registration")
 			return
 		}
-		defer tx.Rollback()
-
-		// Determine whether this is a fresh identity or a restart using an
-		// existing server ID. Re-registration resets runtime occupancy, so all
-		// pending tickets for that identity must be invalidated in the same
-		// transaction; otherwise clients could hold orphaned reservations.
-		var registeredGameID int64
-		lookupErr := tx.QueryRow(`SELECT game_id FROM game_servers WHERE server_id=?`, body.ServerID).Scan(&registeredGameID)
-		if lookupErr == nil {
-			if registeredGameID != body.GameID {
+		updated, err := res.RowsAffected()
+		if err != nil {
+			errJSON(w, http.StatusInternalServerError, "could not verify server registration")
+			return
+		}
+		if updated == 0 {
+			var exists int
+			lookupErr := st.DB.QueryRow(`SELECT 1 FROM game_servers WHERE server_id=?`, body.ServerID).Scan(&exists)
+			if lookupErr != nil && lookupErr != sql.ErrNoRows {
+				errJSON(w, http.StatusServiceUnavailable, "could not verify server identity")
+				return
+			}
+			if lookupErr == nil {
 				errJSON(w, http.StatusConflict, "server_id is already registered for another game")
 				return
 			}
-			if _, err := tx.Exec(`UPDATE game_servers SET game_version=?,host=?,port=?,transport=?,max_players=?,player_count=0,reserved_players=0,status='online',last_heartbeat=?,updated_at=? WHERE server_id=? AND game_id=?`,
-				body.GameVersion, body.Host, body.Port, body.Transport, body.MaxPlayers, now, now, body.ServerID, body.GameID); err != nil {
-				errJSON(w, http.StatusServiceUnavailable, "could not update dedicated server registration")
-				return
-			}
-			if _, err := tx.Exec(`DELETE FROM game_join_tickets WHERE server_id=?`, body.ServerID); err != nil {
-				errJSON(w, http.StatusServiceUnavailable, "could not invalidate previous server join tickets")
-				return
-			}
-		} else if errors.Is(lookupErr, sql.ErrNoRows) {
-			if _, err := tx.Exec(`INSERT INTO game_servers(server_id,game_id,game_version,host,port,transport,max_players,player_count,reserved_players,status,last_heartbeat,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,0,'online',?,?,?)`,
+			if _, err := st.DB.Exec(`INSERT INTO game_servers(server_id,game_id,game_version,host,port,transport,max_players,player_count,reserved_players,status,last_heartbeat,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,0,'online',?,?,?)`,
 				body.ServerID, body.GameID, body.GameVersion, body.Host, body.Port, body.Transport, body.MaxPlayers, now, now, now); err != nil {
 				errJSON(w, http.StatusServiceUnavailable, "could not register dedicated server")
 				return
 			}
-		} else {
-			errJSON(w, http.StatusServiceUnavailable, "could not verify server identity")
-			return
-		}
-		if err := tx.Commit(); err != nil {
-			errJSON(w, http.StatusServiceUnavailable, "could not commit dedicated server registration")
-			return
 		}
 		ok(w, map[string]any{"server_id": body.ServerID, "heartbeat_interval_seconds": 10, "lease_seconds": int(gameServerHeartbeatTTL.Seconds())})
 	}

@@ -30,6 +30,22 @@ if not defined CMAKE_PREFIX_PATH if defined ALTORIA_QT6_PREFIX set "CMAKE_PREFIX
 if not defined CMAKE_PREFIX_PATH if defined QTDIR set "CMAKE_PREFIX_PATH=%QTDIR%"
 if not defined QTDIR if defined CMAKE_PREFIX_PATH set "QTDIR=%CMAKE_PREFIX_PATH%"
 
+if not defined VULKAN_SDK (
+    echo WARNING: VULKAN_SDK is not set in this terminal.
+    echo Install the LunarG Vulkan SDK, then close and reopen this terminal.
+    echo The SDK installer normally sets VULKAN_SDK automatically.
+    echo.
+) else (
+    if not exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" (
+        echo ERROR: Vulkan headers not found under "%VULKAN_SDK%\Include".
+        exit /b 1
+    )
+    if not exist "%VULKAN_SDK%\Lib\vulkan-1.lib" (
+        echo ERROR: Vulkan loader library not found under "%VULKAN_SDK%\Lib".
+        exit /b 1
+    )
+)
+
 if not defined CMAKE_PREFIX_PATH (
     echo NOTE: CMAKE_PREFIX_PATH is not set.
     echo Install the Qt 6 MSVC 2022 x64 kit and set CMAKE_PREFIX_PATH to its kit folder.
@@ -45,18 +61,19 @@ echo Build:  "%BUILD_DIR%"
 echo Qt:     "%CMAKE_PREFIX_PATH%"
 echo.
 
-"%CMAKE_EXE%" -S "%SOURCE_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DALTORIA_BUILD_GUI=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
+"%CMAKE_EXE%" -S "%SOURCE_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DALTORIA_BUILD_GUI=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON -DALTORIA_FETCH_ENET=ON -DALTORIA_REQUIRE_ENET=ON -DALTORIA_USE_VULKAN=ON -DALTORIA_REQUIRE_VULKAN=ON -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
 if errorlevel 1 (
     echo.
     echo ERROR: CMake configuration failed.
-    echo Ensure Qt 6 MSVC 2022 x64 is installed and CMAKE_PREFIX_PATH points to that kit.
-    echo An Internet connection is also needed on first configure to fetch pinned libcurl/Luau sources.
+    echo Ensure Qt 6 MSVC 2022 x64 and the LunarG Vulkan SDK are installed.
+    echo Ensure VULKAN_SDK is visible in this terminal.
+    echo An Internet connection is needed on first configure to fetch pinned libcurl, ENet and Luau sources.
     exit /b 1
 )
 
 echo.
 echo Building Release...
-"%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target altoria-studio altoria-studio-cli altoria-game-server --parallel
+"%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target altoria-studio altoria-player altoria-studio-cli altoria-game-server --parallel
 if errorlevel 1 (
     echo.
     echo ERROR: AltoriaPlay Studio or dedicated-server build failed.
@@ -76,7 +93,11 @@ if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" (
     echo Deploying Qt runtime libraries into the release package...
     "%QTDIR%\bin\windeployqt.exe" --release --compiler-runtime "%BUILD_DIR%\package\altoria-studio.exe"
     if errorlevel 1 (
-        echo WARNING: windeployqt reported a deployment problem. Check the output above.
+        echo WARNING: windeployqt reported a Studio deployment problem. Check the output above.
+    )
+    if exist "%BUILD_DIR%\package\altoria-player.exe" (
+        "%QTDIR%\bin\windeployqt.exe" --release --compiler-runtime "%BUILD_DIR%\package\altoria-player.exe"
+        if errorlevel 1 echo WARNING: windeployqt reported a Player deployment problem.
     )
 )
 

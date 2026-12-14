@@ -10,7 +10,10 @@ option(ALTORIA_REQUIRE_QT6 "Fail configuration if Qt 6 is unavailable" OFF)
 option(ALTORIA_BUILD_PLAYER "Build the standalone AltoriaPlay Player when Qt 6 is available" ON)
 option(ALTORIA_ENABLE_LUAU "Fetch and embed the official Luau VM in Studio, Player and the dedicated server" ON)
 option(ALTORIA_USE_VULKAN "Build optional Vulkan backend" ON)
+option(ALTORIA_REQUIRE_VULKAN "Fail configuration if Vulkan development files are unavailable" OFF)
 option(ALTORIA_USE_OPENGL "Build optional OpenGL backend" ON)
+option(ALTORIA_FETCH_ENET "Fetch and build ENet when no system package is available" ON)
+option(ALTORIA_REQUIRE_ENET "Fail configuration if ENet support is unavailable" OFF)
 option(ALTORIA_BUILD_TESTS "Build Studio format and DataModel tests" ON)
 
 # Visual Studio/MSBuild creates extra nested projects under the binary tree.
@@ -116,14 +119,61 @@ elseif(APPLE)
     target_link_libraries(altoria_studio_core PUBLIC "-framework Security")
 endif()
 
-# Optional rendering backends. The Qt 6 editor viewport is available without
-# Vulkan/OpenGL SDKs, so these remain optional acceleration paths.
+# Optional rendering backends. Prefer FindVulkan, then make an explicit
+# VULKAN_SDK/VK_SDK_PATH lookup for SDK layouts where CMake's module did not
+# populate Vulkan_LIBRARY/Vulkan_INCLUDE_DIR (common with custom installations).
 if(ALTORIA_USE_VULKAN)
     find_package(Vulkan QUIET)
-    if(Vulkan_FOUND)
+
+    if(NOT Vulkan_FOUND OR NOT TARGET Vulkan::Vulkan)
+        set(_altoria_vulkan_roots "")
+        if(DEFINED ENV{VULKAN_SDK} AND NOT "$ENV{VULKAN_SDK}" STREQUAL "")
+            list(APPEND _altoria_vulkan_roots "$ENV{VULKAN_SDK}")
+        endif()
+        if(DEFINED ENV{VK_SDK_PATH} AND NOT "$ENV{VK_SDK_PATH}" STREQUAL "")
+            list(APPEND _altoria_vulkan_roots "$ENV{VK_SDK_PATH}")
+        endif()
+        if(DEFINED VULKAN_SDK AND NOT "${VULKAN_SDK}" STREQUAL "")
+            list(APPEND _altoria_vulkan_roots "${VULKAN_SDK}")
+        endif()
+
+        find_path(ALTORIA_VULKAN_INCLUDE_DIR
+            NAMES vulkan/vulkan.h
+            HINTS ${_altoria_vulkan_roots}
+            PATH_SUFFIXES Include include)
+        find_library(ALTORIA_VULKAN_LIBRARY
+            NAMES vulkan-1 vulkan
+            HINTS ${_altoria_vulkan_roots}
+            PATH_SUFFIXES Lib lib lib64 lib/x86_64-linux-gnu)
+
+        if(ALTORIA_VULKAN_INCLUDE_DIR AND ALTORIA_VULKAN_LIBRARY)
+            if(NOT TARGET Vulkan::Vulkan)
+                add_library(Vulkan::Vulkan UNKNOWN IMPORTED)
+                set_target_properties(Vulkan::Vulkan PROPERTIES
+                    IMPORTED_LOCATION "${ALTORIA_VULKAN_LIBRARY}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${ALTORIA_VULKAN_INCLUDE_DIR}")
+            endif()
+            set(Vulkan_FOUND TRUE)
+            message(STATUS "Altoria: Vulkan found by SDK fallback: ${ALTORIA_VULKAN_LIBRARY}")
+        endif()
+    endif()
+
+    if(Vulkan_FOUND AND TARGET Vulkan::Vulkan)
         target_sources(altoria_studio_core PRIVATE src/render/vulkan_backend.cpp)
         target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_VULKAN=1)
         target_link_libraries(altoria_studio_core PUBLIC Vulkan::Vulkan)
+        message(STATUS "Altoria: Vulkan backend enabled")
+    elseif(ALTORIA_REQUIRE_VULKAN)
+        message(FATAL_ERROR
+            "Altoria: Vulkan was required but its development files were not found. "
+            "Install the LunarG Vulkan SDK, restart the terminal, and set VULKAN_SDK "
+            "to the SDK root; or pass -DVulkan_INCLUDE_DIR=<...>/Include "
+            "-DVulkan_LIBRARY=<...>/Lib/vulkan-1.lib (Windows).")
+    else()
+        message(WARNING
+            "Altoria: Vulkan SDK not found (headers + loader library). Vulkan backend is disabled. "
+            "Install the LunarG Vulkan SDK and reconfigure, or set VULKAN_SDK. "
+            "The editor can still build with its non-Vulkan renderer.")
     endif()
 endif()
 
@@ -152,28 +202,76 @@ else()
     message(STATUS "Altoria: Jolt Physics not found; built-in physics remains available")
 endif()
 
-# Prefer native package-manager targets (notably vcpkg on Windows), then
-# fall back to pkg-config for system ENet installations.
+# ENet transport discovery order:
+# 1) package-manager CMake config (vcpkg/conan/system package),
+# 2) pkg-config,
+# 3) explicit include/library lookup,
+# 4) optional pinned FetchContent build.
 set(ALTORIA_ENET_TARGET "")
 find_package(ENet CONFIG QUIET)
 if(TARGET ENet::ENet)
     set(ALTORIA_ENET_TARGET ENet::ENet)
+elseif(TARGET ENet::enet)
+    set(ALTORIA_ENET_TARGET ENet::enet)
 elseif(TARGET unofficial::enet::enet)
     set(ALTORIA_ENET_TARGET unofficial::enet::enet)
 elseif(TARGET enet)
     set(ALTORIA_ENET_TARGET enet)
-elseif(PkgConfig_FOUND)
+endif()
+
+if(NOT ALTORIA_ENET_TARGET AND PkgConfig_FOUND)
     pkg_check_modules(ENET QUIET IMPORTED_TARGET enet)
     if(TARGET PkgConfig::ENET)
         set(ALTORIA_ENET_TARGET PkgConfig::ENET)
     endif()
 endif()
+
+if(NOT ALTORIA_ENET_TARGET)
+    find_path(ALTORIA_ENET_DISCOVERED_INCLUDE_DIR NAMES enet/enet.h PATH_SUFFIXES include)
+    find_library(ALTORIA_ENET_DISCOVERED_LIBRARY NAMES enet libenet PATH_SUFFIXES lib lib64)
+    if(ALTORIA_ENET_DISCOVERED_INCLUDE_DIR AND ALTORIA_ENET_DISCOVERED_LIBRARY)
+        add_library(AltoriaENet::ENet UNKNOWN IMPORTED)
+        set_target_properties(AltoriaENet::ENet PROPERTIES
+            IMPORTED_LOCATION "${ALTORIA_ENET_DISCOVERED_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${ALTORIA_ENET_DISCOVERED_INCLUDE_DIR}")
+        if(WIN32)
+            set_property(TARGET AltoriaENet::ENet APPEND PROPERTY
+                INTERFACE_LINK_LIBRARIES "ws2_32;winmm")
+        endif()
+        set(ALTORIA_ENET_TARGET AltoriaENet::ENet)
+    endif()
+endif()
+
+if(NOT ALTORIA_ENET_TARGET AND ALTORIA_FETCH_ENET)
+    include(FetchContent)
+    message(STATUS "Altoria: ENet package not found; fetching upstream ENet v1.3.18")
+    FetchContent_Declare(altoria_enet
+        GIT_REPOSITORY https://github.com/lsalzman/enet.git
+        GIT_TAG v1.3.18
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(altoria_enet)
+    if(TARGET enet)
+        set(ALTORIA_ENET_TARGET enet)
+        set(ALTORIA_ENET_INCLUDE_DIR "${altoria_enet_SOURCE_DIR}/include")
+    endif()
+endif()
+
 if(ALTORIA_ENET_TARGET)
     target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_ENET=1)
     target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_ENET_TARGET})
-    message(STATUS "Altoria: ENet transport enabled")
+    if(ALTORIA_ENET_INCLUDE_DIR)
+        target_include_directories(altoria_studio_core PRIVATE "${ALTORIA_ENET_INCLUDE_DIR}")
+    endif()
+    message(STATUS "Altoria: ENet transport enabled (${ALTORIA_ENET_TARGET})")
+elseif(ALTORIA_REQUIRE_ENET)
+    message(FATAL_ERROR
+        "Altoria: ENet was required but not found. Install ENet (for example: vcpkg install enet), "
+        "enable -DALTORIA_FETCH_ENET=ON with Internet access, or set ENET_INCLUDE_DIR and ENET_LIBRARY.")
 else()
-    message(STATUS "Altoria: ENet not found; built-in TCP networking remains available")
+    message(WARNING
+        "Altoria: ENet unavailable; this build will use TCP only. "
+        "Install ENet, enable -DALTORIA_FETCH_ENET=ON with Internet access, "
+        "or configure with -DALTORIA_REQUIRE_ENET=ON to make missing ENet an error.")
 endif()
 
 # GUI target. Qt 6 is deliberately detected before enabling the desktop app;

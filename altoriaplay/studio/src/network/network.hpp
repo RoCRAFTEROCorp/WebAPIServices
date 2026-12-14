@@ -8,9 +8,6 @@ namespace altoria {
 
 using PeerID = uint32_t;
 constexpr PeerID kInvalidPeer = 0;
-// The TCP backend uses select(); keep the peer cap aligned with the API
-// matchmaking limit (256). The Windows FD_SETSIZE is raised in network.cpp.
-constexpr std::size_t kMaxTcpPeers = 256;
 
 enum class NetworkEventType { Connected, Disconnected, Message };
 enum class NetworkChannel : uint8_t {
