@@ -639,7 +639,7 @@ void main() {
     }
 
     void keyReleaseEvent(QKeyEvent* event) override {
-        if (cameraMoveKeys_.remove(event->key()) > 0) { event->accept(); return; }
+        if (cameraMoveKeys_.remove(event->key())) { event->accept(); return; }
         if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
             event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
             event->key() == Qt::Key_Space || event->key() == Qt::Key_H ||

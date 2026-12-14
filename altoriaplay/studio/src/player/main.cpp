@@ -766,9 +766,14 @@ protected:
     void closeEvent(QCloseEvent* event) override {
         // Closing the Player must also close every detached game window so that
         // its network connection, client VM and platform presence are torn down.
-        const auto sessions = findChildren<GameSessionWindow*>();
-        for (auto* session : sessions) {
-            if (session) session->close();
+        // GameSessionWindow intentionally has no Q_OBJECT macro. Iterate the
+        // QObject children and use RTTI instead of QObject::findChildren<T>(),
+        // whose template requires Q_OBJECT on T in Qt 6.
+        const auto childObjects = children();
+        for (QObject* child : childObjects) {
+            if (auto* session = dynamic_cast<GameSessionWindow*>(child)) {
+                session->close();
+            }
         }
         QMainWindow::closeEvent(event);
     }
