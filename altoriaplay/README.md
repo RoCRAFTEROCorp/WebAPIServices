@@ -1629,8 +1629,7 @@ The API origin is the host root; Studio appends `/altoriaplay-service/...` itsel
 
 ## License
 
-Internal RoCRAFTERO Corp project. Not for redistribution outside the company
-without written permission.
+This project is licensed under the GNU General Public License v3.0, see the LICENSE file on the root folder for more information. (outside the "AltoriaPlay" folder)
 
 
 ## Presence lifecycle
