@@ -1,5 +1,10 @@
 #include "network/network.hpp"
 #include "network/protocol.hpp"
+#ifdef _WIN32
+#  ifndef FD_SETSIZE
+#    define FD_SETSIZE 512
+#  endif
+#endif
 #ifdef ALTORIA_HAS_ENET
 #include "network/enet_backend.hpp"
 #endif
@@ -42,7 +47,6 @@ namespace {
 
 constexpr std::size_t kMaxFrameBytes = netproto::kMaxPayloadBytes + netproto::kHeaderSize;
 constexpr std::size_t kMaxQueuedBytes = 32u * 1024u * 1024u;
-constexpr std::size_t kMaxTcpPeers = 60;
 
 bool wsa_init() {
 #ifdef _WIN32
@@ -180,7 +184,7 @@ public:
             }
 
             it->second.rx.append(buf, size_t(n));
-            if (it->second.rx.size() > (kMaxFrameBytes + 4u)) {
+            if (it->second.rx.size() > (kMaxFrameBytes + 4u + sizeof(buf))) {
                 out.push_back({NetworkEventType::Disconnected, it->second.id, {}});
                 ALTORIA_CLOSE_SOCKET(it->second.fd);
                 it = conns_.erase(it);
@@ -333,7 +337,11 @@ public:
 
         int one = 1;
         setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
-        make_nonblocking(fd_);
+        if (!make_nonblocking(fd_)) {
+            ALTORIA_CLOSE_SOCKET(fd_);
+            fd_ = kInvalidSocket;
+            return false;
+        }
         return true;
     }
 
@@ -368,7 +376,7 @@ public:
             return;
         }
         rx_.append(buf, size_t(n));
-        if (rx_.size() > (kMaxFrameBytes + 4u)) {
+        if (rx_.size() > (kMaxFrameBytes + 4u + sizeof(buf))) {
             shutdown();
             out.push_back({NetworkEventType::Disconnected, 0, {}});
             return;

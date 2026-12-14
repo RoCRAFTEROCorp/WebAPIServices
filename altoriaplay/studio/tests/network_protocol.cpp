@@ -14,6 +14,8 @@ void check(bool condition, const char* message, bool& ok) {
 
 int main() {
     bool ok = true;
+    check(altoria::kMaxTcpPeers == 256,
+          "TCP peer capacity matches the platform matchmaking maximum", ok);
     auto tcpClient = altoria::create_network_client("tcp");
     check(tcpClient && std::string(tcpClient->backend_name()) == "TCP",
           "matchmaking can select TCP explicitly", ok);
@@ -54,6 +56,14 @@ int main() {
     check(!altoria::netproto::encode(std::string(altoria::netproto::kMaxPayloadBytes + 1, 'x'),
                                      altoria::NetworkChannel::Control, true, 1, encoded),
           "reject oversized payload", ok);
+    check(!altoria::netproto::encode("x", altoria::NetworkChannel::Control, true, 0, encoded),
+          "reject reserved zero sequence", ok);
+    std::string zeroSequence;
+    check(altoria::netproto::encode("x", altoria::NetworkChannel::Control, true, 1, zeroSequence),
+          "prepare packet for zero-sequence validation", ok);
+    zeroSequence[8] = zeroSequence[9] = zeroSequence[10] = zeroSequence[11] = 0;
+    check(!altoria::netproto::decode(zeroSequence, decoded, channel, reliable, sequence, false),
+          "reject protocol v2 packet with zero sequence", ok);
 
     altoria::engine::CharacterController character;
     character.respawn(0, 0, 0);
