@@ -8,6 +8,8 @@
 #include <memory>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
 #include <atomic>
 #include <chrono>
 #include <unordered_map>
@@ -35,16 +37,214 @@ std::string doc_to_json(const ATDocument&d){
 }
 struct J {using Arr=std::vector<J>;using Obj=std::map<std::string,J>;std::variant<std::nullptr_t,bool,double,std::string,Arr,Obj> v=nullptr;};
 class Parser {
- const std::string&s;size_t p=0;
- void ws(){while(p<s.size()&&std::isspace((unsigned char)s[p]))++p;}
- bool str(std::string&o){if(p>=s.size()||s[p++]!='"')return false;while(p<s.size()){char c=s[p++];if(c=='"')return true;if(c=='\\'){if(p>=s.size())return false;char e=s[p++];switch(e){case '"':case '\\':case '/':o+=e;break;case 'b':o+='\b';break;case 'f':o+='\f';break;case 'n':o+='\n';break;case 'r':o+='\r';break;case 't':o+='\t';break;case 'u':{if(p+4>s.size())return false;unsigned x=0;for(int i=0;i<4;i++){char h=s[p++];x=x*16+(h>='0'&&h<='9'?h-'0':h>='a'&&h<='f'?h-'a'+10:h>='A'&&h<='F'?h-'A'+10:99);if(x>0xffff)return false;}if(x<0x80)o+=(char)x;else if(x<0x800){o+=(char)(0xc0|(x>>6));o+=(char)(0x80|(x&63));}else{o+=(char)(0xe0|(x>>12));o+=(char)(0x80|((x>>6)&63));o+=(char)(0x80|(x&63));}break;}default:return false;}}else{if((unsigned char)c<0x20)return false;o+=c;}}return false;}
- bool value(J&out,int depth){if(depth>64)return false;ws();if(p>=s.size())return false;char c=s[p];if(c=='"'){std::string x;if(!str(x))return false;out.v=std::move(x);return true;}if(c=='{'){++p;J::Obj o;ws();if(p<s.size()&&s[p]=='}'){++p;out.v=std::move(o);return true;}for(;;){ws();std::string k;if(!str(k))return false;ws();if(p>=s.size()||s[p++]!=':')return false;J x;if(!value(x,depth+1))return false;o.emplace(std::move(k),std::move(x));ws();if(p>=s.size())return false;if(s[p++]=='}')break;if(s[p-1]!=',')return false;}out.v=std::move(o);return true;}if(c=='['){++p;J::Arr a;ws();if(p<s.size()&&s[p]==']'){++p;out.v=std::move(a);return true;}for(;;){J x;if(!value(x,depth+1))return false;a.push_back(std::move(x));ws();if(p>=s.size())return false;if(s[p++]==']')break;if(s[p-1]!=',')return false;}out.v=std::move(a);return true;}if(s.compare(p,4,"true")==0){p+=4;out.v=true;return true;}if(s.compare(p,5,"false")==0){p+=5;out.v=false;return true;}if(s.compare(p,4,"null")==0){p+=4;out.v=nullptr;return true;}size_t b=p;if(c=='-')++p;while(p<s.size()&&(std::isdigit((unsigned char)s[p])||s[p]=='.'||s[p]=='e'||s[p]=='E'||s[p]=='+'||s[p]=='-'))++p;if(p==b)return false;try{out.v=std::stod(s.substr(b,p-b));}catch(...){return false;}return true;}
- public: explicit Parser(const std::string&x):s(x){}bool parse(J&j){if(!value(j,0))return false;ws();return p==s.size();}
+    const std::string& source_;
+    size_t position_ = 0;
+
+    void whitespace() {
+        while (position_ < source_.size()) {
+            const unsigned char ch = static_cast<unsigned char>(source_[position_]);
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') break;
+            ++position_;
+        }
+    }
+
+    static void append_utf8(std::string& output, uint32_t codepoint) {
+        if (codepoint <= 0x7f) {
+            output.push_back(static_cast<char>(codepoint));
+        } else if (codepoint <= 0x7ff) {
+            output.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else if (codepoint <= 0xffff) {
+            output.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else {
+            output.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        }
+    }
+
+    bool hex_quad(uint32_t& value) {
+        if (position_ + 4 > source_.size()) return false;
+        value = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char ch = source_[position_++];
+            uint32_t digit = 0;
+            if (ch >= '0' && ch <= '9') digit = static_cast<uint32_t>(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') digit = static_cast<uint32_t>(ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') digit = static_cast<uint32_t>(ch - 'A' + 10);
+            else return false;
+            value = (value << 4) | digit;
+        }
+        return true;
+    }
+
+    bool string(std::string& output) {
+        if (position_ >= source_.size() || source_[position_++] != '"') return false;
+        while (position_ < source_.size()) {
+            const unsigned char ch = static_cast<unsigned char>(source_[position_++]);
+            if (ch == '"') return true;
+            if (ch < 0x20) return false;
+            if (ch != '\\') {
+                output.push_back(static_cast<char>(ch));
+                continue;
+            }
+            if (position_ >= source_.size()) return false;
+            const char escape = source_[position_++];
+            switch (escape) {
+                case '"': output.push_back('"'); break;
+                case '\\': output.push_back('\\'); break;
+                case '/': output.push_back('/'); break;
+                case 'b': output.push_back('\b'); break;
+                case 'f': output.push_back('\f'); break;
+                case 'n': output.push_back('\n'); break;
+                case 'r': output.push_back('\r'); break;
+                case 't': output.push_back('\t'); break;
+                case 'u': {
+                    uint32_t codepoint = 0;
+                    if (!hex_quad(codepoint)) return false;
+                    if (codepoint >= 0xd800 && codepoint <= 0xdbff) {
+                        if (position_ + 2 > source_.size() || source_[position_] != '\\' || source_[position_ + 1] != 'u') return false;
+                        position_ += 2;
+                        uint32_t low = 0;
+                        if (!hex_quad(low) || low < 0xdc00 || low > 0xdfff) return false;
+                        codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + (low - 0xdc00);
+                    } else if (codepoint >= 0xdc00 && codepoint <= 0xdfff) {
+                        return false;
+                    }
+                    append_utf8(output, codepoint);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    bool number(J& output) {
+        const size_t start = position_;
+        if (position_ < source_.size() && source_[position_] == '-') ++position_;
+        if (position_ >= source_.size()) return false;
+        if (source_[position_] == '0') {
+            ++position_;
+            if (position_ < source_.size() && source_[position_] >= '0' && source_[position_] <= '9') return false;
+        } else {
+            if (source_[position_] < '1' || source_[position_] > '9') return false;
+            while (position_ < source_.size() && source_[position_] >= '0' && source_[position_] <= '9') ++position_;
+        }
+        if (position_ < source_.size() && source_[position_] == '.') {
+            ++position_;
+            const size_t fractionStart = position_;
+            while (position_ < source_.size() && source_[position_] >= '0' && source_[position_] <= '9') ++position_;
+            if (position_ == fractionStart) return false;
+        }
+        if (position_ < source_.size() && (source_[position_] == 'e' || source_[position_] == 'E')) {
+            ++position_;
+            if (position_ < source_.size() && (source_[position_] == '+' || source_[position_] == '-')) ++position_;
+            const size_t exponentStart = position_;
+            while (position_ < source_.size() && source_[position_] >= '0' && source_[position_] <= '9') ++position_;
+            if (position_ == exponentStart) return false;
+        }
+        const std::string token = source_.substr(start, position_ - start);
+        char* end = nullptr;
+        const double parsed = std::strtod(token.c_str(), &end);
+        if (!end || end != token.c_str() + token.size() || !std::isfinite(parsed)) return false;
+        output.v = parsed;
+        return true;
+    }
+
+    bool value(J& output, int depth) {
+        if (depth > 64) return false;
+        whitespace();
+        if (position_ >= source_.size()) return false;
+        const char ch = source_[position_];
+        if (ch == '"') {
+            std::string text;
+            if (!string(text)) return false;
+            output.v = std::move(text);
+            return true;
+        }
+        if (ch == '{') {
+            ++position_;
+            J::Obj object;
+            whitespace();
+            if (position_ < source_.size() && source_[position_] == '}') {
+                ++position_;
+                output.v = std::move(object);
+                return true;
+            }
+            for (;;) {
+                whitespace();
+                std::string key;
+                if (!string(key)) return false;
+                whitespace();
+                if (position_ >= source_.size() || source_[position_++] != ':') return false;
+                J item;
+                if (!value(item, depth + 1)) return false;
+                if (!object.emplace(std::move(key), std::move(item)).second) return false;
+                whitespace();
+                if (position_ >= source_.size()) return false;
+                const char delimiter = source_[position_++];
+                if (delimiter == '}') break;
+                if (delimiter != ',') return false;
+            }
+            output.v = std::move(object);
+            return true;
+        }
+        if (ch == '[') {
+            ++position_;
+            J::Arr array;
+            whitespace();
+            if (position_ < source_.size() && source_[position_] == ']') {
+                ++position_;
+                output.v = std::move(array);
+                return true;
+            }
+            for (;;) {
+                J item;
+                if (!value(item, depth + 1)) return false;
+                array.push_back(std::move(item));
+                whitespace();
+                if (position_ >= source_.size()) return false;
+                const char delimiter = source_[position_++];
+                if (delimiter == ']') break;
+                if (delimiter != ',') return false;
+            }
+            output.v = std::move(array);
+            return true;
+        }
+        if (source_.compare(position_, 4, "true") == 0) {
+            position_ += 4;
+            output.v = true;
+            return true;
+        }
+        if (source_.compare(position_, 5, "false") == 0) {
+            position_ += 5;
+            output.v = false;
+            return true;
+        }
+        if (source_.compare(position_, 4, "null") == 0) {
+            position_ += 4;
+            output.v = nullptr;
+            return true;
+        }
+        return number(output);
+    }
+
+public:
+    explicit Parser(const std::string& source) : source_(source) {}
+    bool parse(J& output) {
+        if (!value(output, 0)) return false;
+        whitespace();
+        return position_ == source_.size();
+    }
 };
 std::string dump_json(const J&j){
  if(std::holds_alternative<std::nullptr_t>(j.v))return "null";
  if(auto*b=std::get_if<bool>(&j.v))return *b?"true":"false";
- if(auto*n=std::get_if<double>(&j.v)){std::ostringstream o;o<<*n;return o.str();}
+ if(auto*n=std::get_if<double>(&j.v)){std::ostringstream o;o<<std::setprecision(std::numeric_limits<double>::max_digits10)<<*n;return o.str();}
  if(auto*s=std::get_if<std::string>(&j.v))return "\""+escape_json(*s)+"\"";
  if(auto*a=std::get_if<J::Arr>(&j.v)){std::string o="[";for(size_t i=0;i<a->size();++i){if(i)o+=",";o+=dump_json((*a)[i]);}return o+"]";}
  auto*o=std::get_if<J::Obj>(&j.v);std::string out="{";bool first=true;for(const auto&kv:*o){if(!first)out+=",";first=false;out+="\""+escape_json(kv.first)+"\":"+dump_json(kv.second);}return out+"}";
@@ -55,7 +255,7 @@ bool validate_instance_hierarchy(const ATDocument& doc, std::string& err);
 bool parse_doc(const std::string&json,ATDocument&doc,std::string&err){J root;Parser p(json);if(!p.parse(root)){err="invalid JSON document";return false;}std::string name,engine;if(!getstr(root,"name",name)||!getstr(root,"engine_version",engine)){err="document name or engine_version missing";return false;}doc=ATDocument{};doc.name=name;getstr(root,"description",doc.description);if(const J* game_id=member(root,"platform_game_id")){if(auto* number=std::get_if<double>(&game_id->v);number && *number>=0 && *number<=9007199254740991.0)doc.platform_game_id=static_cast<uint64_t>(*number);}doc.engine_version=engine;
  if(const J* world=member(root,"world"))doc.world_json=dump_json(*world);
  auto*inst=member(root,"instances");if(!inst){err="instances array missing";return false;}auto*a=std::get_if<J::Arr>(&inst->v);if(!a||a->size()>100000){err="instances must be an array of at most 100000 entries";return false;}
- size_t instance_index=0;for(const auto&v:*a){Instance it;getstr(v,"id",it.id);getstr(v,"parent_id",it.parent_id);if(it.id.empty())it.id="legacy-"+std::to_string(++instance_index);if(!getstr(v,"class",it.class_name)||!getstr(v,"name",it.name)){err="instance class/name missing";return false;}auto*t=member(v,"transform");auto*ta=t?std::get_if<J::Arr>(&t->v):nullptr;if(!ta||ta->size()!=16){err="instance transform must contain 16 numbers";return false;}for(int k=0;k<16;k++){auto*n=std::get_if<double>(&(*ta)[k].v);if(!n||!std::isfinite(*n)){err="invalid transform number";return false;}it.transform[k]=(float)*n;}auto*props=member(v,"properties");if(props){auto*po=std::get_if<J::Obj>(&props->v);if(!po){err="instance properties must be an object";return false;}it.properties_json=dump_json(*props);for(const auto&kv:*po){auto*x=std::get_if<std::string>(&kv.second.v);if(x)it.properties[kv.first]=*x;}}doc.instances.push_back(std::move(it));}
+ size_t instance_index=0;for(const auto&v:*a){Instance it;getstr(v,"id",it.id);getstr(v,"parent_id",it.parent_id);if(it.id.empty())it.id="legacy-"+std::to_string(++instance_index);if(!getstr(v,"class",it.class_name)||!getstr(v,"name",it.name)){err="instance class/name missing";return false;}auto*t=member(v,"transform");auto*ta=t?std::get_if<J::Arr>(&t->v):nullptr;if(!ta||ta->size()!=16){err="instance transform must contain 16 numbers";return false;}for(int k=0;k<16;k++){auto*n=std::get_if<double>(&(*ta)[k].v);if(!n||!std::isfinite(*n)||std::fabs(*n)>std::numeric_limits<float>::max()){err="invalid transform number";return false;}it.transform[k]=static_cast<float>(*n);}auto*props=member(v,"properties");if(props){auto*po=std::get_if<J::Obj>(&props->v);if(!po){err="instance properties must be an object";return false;}it.properties_json=dump_json(*props);for(const auto&kv:*po){auto*x=std::get_if<std::string>(&kv.second.v);if(x)it.properties[kv.first]=*x;}}doc.instances.push_back(std::move(it));}
  auto*assets=member(root,"assets");if(assets){auto*aa=std::get_if<J::Arr>(&assets->v);if(!aa||aa->size()>10000){err="assets must be an array of at most 10000 entries";return false;}for(const auto&v:*aa){Asset a;getstr(v,"kind",a.kind);getstr(v,"id",a.id);getstr(v,"data_b64",a.data_b64);doc.assets.push_back(std::move(a));}}
  if (!validate_instance_hierarchy(doc, err)) return false;
  return true;

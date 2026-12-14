@@ -3,6 +3,8 @@
 #include "formats/atpf.hpp"
 #include "network/network.hpp"
 #include "physics/physics.hpp"
+#include "engine/character.hpp"
+#include "scripting/luau_runtime.hpp"
 
 #include <cstdint>
 #include <chrono>
@@ -56,7 +58,13 @@ private:
         int messages_in_window = 0;
         int violations = 0;
     };
-    void process_message(PeerID peer, const std::string& message);
+    struct PlayerRuntime {
+        engine::CharacterController controller;
+        engine::CharacterInput input{};
+        uint32_t last_input_sequence = 0;
+        bool has_input_sequence = false;
+    };
+    void process_message(PeerID peer, const std::string& message, NetworkChannel channel);
     void broadcast_state();
     void send_welcome(PeerID peer);
     bool is_loopback_bind(const std::string& address) const;
@@ -68,6 +76,13 @@ private:
     DedicatedServerStats stats_;
     std::unordered_set<PeerID> authenticated_peers_;
     std::unordered_map<PeerID, PeerRate> peer_rates_;
+    std::unordered_map<PeerID, PlayerRuntime> players_;
+    std::unique_ptr<LuauPlaySession> server_scripts_;
+    std::string heartbeat_event_id_;
+    std::string stepped_event_id_;
+    float simulation_accumulator_ = 0.0f;
+    float simulation_step_ = 1.0f / 60.0f;
+    float spawn_x_ = 0.0f, spawn_y_ = 0.0f, spawn_z_ = 0.0f;
     bool loaded_ = false;
     bool running_ = false;
     std::string last_error_;

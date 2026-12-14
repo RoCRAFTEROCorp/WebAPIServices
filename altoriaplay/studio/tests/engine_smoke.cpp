@@ -1,5 +1,6 @@
 #include "core/datamodel/datamodel.hpp"
 #include "physics/physics.hpp"
+#include "engine/character.hpp"
 #include "scripting/luau_runtime.hpp"
 
 #include <cmath>
@@ -56,7 +57,44 @@ int main() {
                       << settled.position.y << '\n';
             ok = false;
         }
+        RigidBodyDesc capsule;
+        capsule.type = BodyType::Dynamic;
+        capsule.shape = ShapeType::Capsule;
+        capsule.position = {2.0f, 7.0f, 0.0f};
+        capsule.radius = 0.35f;
+        capsule.capsule_half_height = 0.65f;
+        capsule.linear_damping = 0.1f;
+        const BodyID capsuleId = physics->add_body(capsule);
+        for (int i = 0; i < 600; ++i) physics->step(1.0f / 60.0f);
+        const Transform capsuleSettled = physics->get_transform(capsuleId);
+        if (std::fabs(capsuleSettled.position.y - 3.0f) > 0.12f) {
+            std::cerr << "Dynamic capsule did not settle on platform: y=" << capsuleSettled.position.y << '\n';
+            ok = false;
+        }
+
+        RigidBodyDesc zeroGravity;
+        zeroGravity.type = BodyType::Dynamic;
+        zeroGravity.position = {8.0f, 10.0f, 0.0f};
+        zeroGravity.gravity_scale = 0.0f;
+        const BodyID zeroGravityId = physics->add_body(zeroGravity);
+        for (int i = 0; i < 120; ++i) physics->step(1.0f / 60.0f);
+        const Transform zeroGravityTransform = physics->get_transform(zeroGravityId);
+        if (std::fabs(zeroGravityTransform.position.y - 10.0f) > 0.02f) {
+            std::cerr << "Physics gravity_scale=0 was not respected\n";
+            ok = false;
+        }
         physics->shutdown();
+    }
+
+    engine::CharacterController character;
+    character.respawn(0.0f, 0.0f, 0.0f);
+    engine::CharacterInput moveRight;
+    moveRight.move_x = 1.0f;
+    character.step(0.1f, moveRight, 0.0f);
+    character.resolve_aabb(1.0f, 1.0f, 0.0f, 0.5f, 0.5f, 0.5f);
+    if (character.motion().x > 0.101f || character.motion().velocity_x != 0.0f) {
+        std::cerr << "Character capsule broad-phase collision did not stop movement\n";
+        ok = false;
     }
 
     const bool luauAvailable = LuauRuntime::available();

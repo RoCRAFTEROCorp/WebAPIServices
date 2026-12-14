@@ -1,0 +1,1155 @@
+#include "formats/atpf.hpp"
+#include "network/auth.hpp"
+#include "network/network.hpp"
+#include "network/platform_client.hpp"
+#include "engine/character.hpp"
+#include "scripting/luau_runtime.hpp"
+#include "core/datamodel/datamodel.hpp"
+
+#include <QApplication>
+#include <QByteArray>
+#include <QCloseEvent>
+#include <QColor>
+#include <QComboBox>
+#include <QDir>
+#include <QDockWidget>
+#include <QFile>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QNetworkReply>
+#include <QSet>
+#include <QToolBar>
+#include <QVector3D>
+#include <QVector4D>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMatrix4x4>
+#include <QPointF>
+#include <QVector>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QOpenGLBuffer>
+#include <QOpenGLFunctions>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLWidget>
+#include <QOpenGLVertexArrayObject>
+#include <QSurfaceFormat>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QTabWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+#include <QElapsedTimer>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace {
+using altoria::ATDocument;
+
+QString apiBaseFromEnvironment() {
+    const QByteArray value = qgetenv("ALTORIA_API_URL");
+    return value.isEmpty() ? QStringLiteral("http://localhost:8080") : QString::fromUtf8(value);
+}
+
+QJsonDocument parseJson(const QByteArray& bytes) {
+    QJsonParseError error{};
+    const auto document = QJsonDocument::fromJson(bytes, &error);
+    if (error.error != QJsonParseError::NoError) return {};
+    return document;
+}
+
+QJsonValue apiPayload(const QJsonDocument& document) {
+    if (!document.isObject()) return {};
+    const QJsonObject root = document.object();
+    return root.contains(QStringLiteral("data")) ? root.value(QStringLiteral("data")) : QJsonValue(root);
+}
+
+QJsonObject apiObjectFrom(const QJsonDocument& document) {
+    const QJsonValue payload = apiPayload(document);
+    return payload.isObject() ? payload.toObject() : QJsonObject{};
+}
+
+QJsonArray jsonArrayFrom(const QJsonDocument& document, const QString& field = {}) {
+    if (document.isArray()) return document.array();
+    const QJsonValue payload = apiPayload(document);
+    if (payload.isArray()) return payload.toArray();
+    if (!field.isEmpty() && payload.isObject()) {
+        const QJsonValue value = payload.toObject().value(field);
+        if (value.isArray()) return value.toArray();
+    }
+    return {};
+}
+
+QString gameCacheDirectory() {
+    const QString root = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    QDir dir(root);
+    dir.mkpath(QStringLiteral("games"));
+    return dir.filePath(QStringLiteral("games"));
+}
+
+bool writeAtomically(const QString& path, const QByteArray& data, QString& error) {
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) { error = file.errorString(); return false; }
+    if (file.write(data) != data.size()) { error = file.errorString(); file.cancelWriting(); return false; }
+    if (!file.commit()) { error = file.errorString(); return false; }
+    return true;
+}
+
+class GameViewport final : public QOpenGLWidget, protected QOpenGLFunctions {
+public:
+    explicit GameViewport(QWidget* parent = nullptr) : QOpenGLWidget(parent) {
+        QSurfaceFormat format;
+        format.setRenderableType(QSurfaceFormat::OpenGL);
+        format.setVersion(3, 3);
+        format.setProfile(QSurfaceFormat::CoreProfile);
+        format.setDepthBufferSize(24);
+        setFormat(format);
+        setFocusPolicy(Qt::StrongFocus);
+        setMouseTracking(true);
+    }
+
+    void setDocument(const ATDocument* document) {
+        document_ = document;
+        groundHeight_ = 0.0f;
+        if (!document_) return;
+        for (const auto& instance : document_->instances) {
+            if (instance.class_name == "SpawnLocation") {
+                float halfHeight = 0.5f;
+                const auto size = instance.properties.find("size");
+                if (size != instance.properties.end()) {
+                    const auto parts = QString::fromStdString(size->second).split(',');
+                    if (parts.size() >= 2) halfHeight = std::max(0.1f, std::abs(parts[1].toFloat()) * 0.5f);
+                }
+                groundHeight_ = instance.transform[13] + halfHeight;
+                controller_.respawn(instance.transform[12], groundHeight_, instance.transform[14]);
+                break;
+            }
+        }
+        update();
+    }
+
+    void applyServerSnapshot(const QJsonArray& players, qint64 localPlayerId) {
+        std::unordered_set<qint64> visiblePlayers;
+        for (const auto& value : players) {
+            const QJsonObject player = value.toObject();
+            const qint64 playerId = player.value(QStringLiteral("id")).toVariant().toLongLong();
+            const QJsonArray position = player.value(QStringLiteral("p")).toArray();
+            if (position.size() < 3) continue;
+            const float x = static_cast<float>(position[0].toDouble());
+            const float y = static_cast<float>(position[1].toDouble());
+            const float z = static_cast<float>(position[2].toDouble());
+            if (playerId == localPlayerId) {
+                // The dedicated server is authoritative. Correct position from its
+                // snapshots while retaining the local input prediction between them.
+                const auto& predicted = controller_.motion();
+                const float error = std::sqrt((predicted.x - x) * (predicted.x - x) +
+                    (predicted.y - y) * (predicted.y - y) + (predicted.z - z) * (predicted.z - z));
+                if (error > 1.5f) controller_.set_position(x, y, z);
+                else controller_.set_position(predicted.x + (x - predicted.x) * 0.35f,
+                                              predicted.y + (y - predicted.y) * 0.35f,
+                                              predicted.z + (z - predicted.z) * 0.35f);
+                continue;
+            }
+            visiblePlayers.insert(playerId);
+            auto& avatar = remotePlayers_[playerId];
+            avatar.target = QVector3D(x, y, z);
+            if (!avatar.initialized) {
+                avatar.position = avatar.target;
+                avatar.initialized = true;
+            }
+        }
+        for (auto it = remotePlayers_.begin(); it != remotePlayers_.end();) {
+            if (!visiblePlayers.count(it->first)) it = remotePlayers_.erase(it);
+            else ++it;
+        }
+        update();
+    }
+
+    void step(float dt) {
+        altoria::engine::CharacterInput input;
+        input.move_x = (keys_.contains(Qt::Key_D) ? 1.0f : 0.0f) - (keys_.contains(Qt::Key_A) ? 1.0f : 0.0f);
+        input.move_z = (keys_.contains(Qt::Key_S) ? 1.0f : 0.0f) - (keys_.contains(Qt::Key_W) ? 1.0f : 0.0f);
+        input.camera_yaw = cameraYaw_;
+        input.jump = keys_.contains(Qt::Key_Space);
+        input.sprint = keys_.contains(Qt::Key_Shift);
+        controller_.step(dt, input, groundHeight_);
+        const float interpolation = 1.0f - std::exp(-12.0f * std::clamp(dt, 0.0f, 0.1f));
+        for (auto& entry : remotePlayers_)
+            entry.second.position += (entry.second.target - entry.second.position) * interpolation;
+        update();
+    }
+
+    const altoria::engine::CharacterMotion& motion() const { return controller_.motion(); }
+    ~GameViewport() override {
+        if (context()) {
+            makeCurrent();
+            cubeVao_.destroy();
+            cubeBuffer_.destroy();
+            doneCurrent();
+        }
+    }
+
+    float cameraYaw() const { return cameraYaw_; }
+    float moveX() const {
+        return (keys_.contains(Qt::Key_D) ? 1.0f : 0.0f) - (keys_.contains(Qt::Key_A) ? 1.0f : 0.0f);
+    }
+    float moveZ() const {
+        return (keys_.contains(Qt::Key_S) ? 1.0f : 0.0f) - (keys_.contains(Qt::Key_W) ? 1.0f : 0.0f);
+    }
+    bool jumping() const { return keys_.contains(Qt::Key_Space); }
+    bool sprinting() const { return keys_.contains(Qt::Key_Shift); }
+
+protected:
+    void initializeGL() override {
+        initializeOpenGLFunctions();
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        const char* vertexShader =
+            "#version 330 core\nlayout(location=0) in vec3 aPosition; uniform mat4 uMvp; "
+            "void main(){ gl_Position=uMvp*vec4(aPosition,1.0); }";
+        const char* fragmentShader =
+            "#version 330 core\nout vec4 fragColor; uniform vec4 uColor; "
+            "void main(){ fragColor=uColor; }";
+        if (!program_.addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShader) ||
+            !program_.addShaderFromSourceCode(QOpenGLShader::Fragment, fragmentShader) ||
+            !program_.link()) {
+            shaderError_ = program_.log();
+            return;
+        }
+        static const float cube[] = {
+            -1,-1,-1, 1,-1,-1, 1,1,-1, -1,-1,-1, 1,1,-1, -1,1,-1,
+            -1,-1, 1, 1,1,1, 1,-1,1, -1,-1,1, -1,1,1, 1,1,1,
+            -1,-1,-1, -1,1,-1, -1,1,1, -1,-1,-1, -1,1,1, -1,-1,1,
+             1,-1,-1, 1,-1,1, 1,1,1, 1,-1,-1, 1,1,1, 1,1,-1,
+            -1,-1,-1, -1,-1,1, 1,-1,1, -1,-1,-1, 1,-1,1, 1,-1,-1,
+            -1,1,-1, 1,1,-1, 1,1,1, -1,1,-1, 1,1,1, -1,1,1
+        };
+        cubeVao_.create();
+        cubeVao_.bind();
+        cubeBuffer_.create();
+        cubeBuffer_.bind();
+        cubeBuffer_.setUsagePattern(QOpenGLBuffer::StaticDraw);
+        cubeBuffer_.allocate(cube, static_cast<int>(sizeof(cube)));
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * static_cast<int>(sizeof(float)), nullptr);
+        cubeBuffer_.release();
+        cubeVao_.release();
+    }
+
+    void resizeGL(int width, int height) override {
+        glViewport(0, 0, width, std::max(1, height));
+    }
+
+    void paintGL() override {
+        glClearColor(0.055f, 0.075f, 0.11f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (!program_.isLinked() || !cubeBuffer_.isCreated()) return;
+        const auto& player = controller_.motion();
+        QMatrix4x4 view;
+        const float distance = cameraDistance_;
+        const QVector3D target(player.x, player.y + 1.0f, player.z);
+        const QVector3D eye = target + QVector3D(std::sin(cameraYaw_) * distance * std::cos(cameraElevation_),
+            std::sin(cameraElevation_) * distance, std::cos(cameraYaw_) * distance * std::cos(cameraElevation_));
+        view.lookAt(eye, target, QVector3D(0, 1, 0));
+        QMatrix4x4 projection;
+        projection.perspective(60.0f, float(std::max(1, width())) / float(std::max(1, height())), 0.05f, 10000.0f);
+        const QMatrix4x4 vp = projection * view;
+
+        program_.bind();
+        cubeVao_.bind();
+
+        if (!document_) return;
+        for (const auto& instance : document_->instances) {
+            if (instance.class_name != "Part" && instance.class_name != "MeshPart" &&
+                instance.class_name != "SpawnLocation" && instance.class_name != "Terrain") continue;
+            QMatrix4x4 model;
+            for (int column = 0; column < 4; ++column)
+                for (int row = 0; row < 4; ++row)
+                    model(row, column) = instance.transform[column * 4 + row];
+            const auto size = instance.properties.find("size");
+            float sx = 4.0f, sy = 1.0f, sz = 2.0f;
+            if (size != instance.properties.end()) {
+                const auto parts = QString::fromStdString(size->second).split(',');
+                if (parts.size() >= 3) {
+                    sx = std::clamp(std::abs(parts[0].toFloat()), 0.1f, 10000.0f);
+                    sy = std::clamp(std::abs(parts[1].toFloat()), 0.1f, 10000.0f);
+                    sz = std::clamp(std::abs(parts[2].toFloat()), 0.1f, 10000.0f);
+                }
+            }
+            model.scale(sx * 0.5f, sy * 0.5f, sz * 0.5f);
+            QColor color = instance.class_name == "SpawnLocation" ? QColor("#4d9870") : QColor("#6686ad");
+            program_.setUniformValue("uColor", QVector4D(color.redF(), color.greenF(), color.blueF(), 1.0f));
+            program_.setUniformValue("uMvp", vp * model);
+            glDrawArrays(GL_TRIANGLES, 0, 36);
+        }
+
+        // The local avatar and remote avatars are rendered separately from the place DataModel.
+        QMatrix4x4 avatar;
+        avatar.translate(player.x, player.y + 0.9f, player.z);
+        avatar.scale(0.45f, 0.9f, 0.35f);
+        program_.setUniformValue("uColor", QVector4D(0.25f, 0.62f, 0.95f, 1.0f));
+        program_.setUniformValue("uMvp", vp * avatar);
+        glDrawArrays(GL_TRIANGLES, 0, 36);
+
+        for (const auto& entry : remotePlayers_) {
+            const QVector3D& remote = entry.second.position;
+            QMatrix4x4 model;
+            model.translate(remote.x(), remote.y() + 0.9f, remote.z());
+            model.scale(0.45f, 0.9f, 0.35f);
+            program_.setUniformValue("uColor", QVector4D(0.86f, 0.62f, 0.26f, 1.0f));
+            program_.setUniformValue("uMvp", vp * model);
+            glDrawArrays(GL_TRIANGLES, 0, 36);
+        }
+
+        cubeVao_.release();
+        program_.release();
+    }
+
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_W || event->key() == Qt::Key_A || event->key() == Qt::Key_S ||
+            event->key() == Qt::Key_D || event->key() == Qt::Key_Space || event->key() == Qt::Key_Shift) {
+            keys_.insert(event->key()); event->accept(); return;
+        }
+        QOpenGLWidget::keyPressEvent(event);
+    }
+
+    void keyReleaseEvent(QKeyEvent* event) override {
+        keys_.remove(event->key());
+        QOpenGLWidget::keyReleaseEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::RightButton) { orbiting_ = true; lastMouse_ = event->position(); setCursor(Qt::BlankCursor); event->accept(); return; }
+        QOpenGLWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override {
+        if (orbiting_) {
+            const QPointF delta = event->position() - lastMouse_;
+            cameraYaw_ += float(delta.x()) * 0.008f;
+            cameraElevation_ = std::clamp(cameraElevation_ - float(delta.y()) * 0.006f, 0.08f, 1.35f);
+            lastMouse_ = event->position(); update(); event->accept(); return;
+        }
+        QOpenGLWidget::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::RightButton) { orbiting_ = false; unsetCursor(); event->accept(); return; }
+        QOpenGLWidget::mouseReleaseEvent(event);
+    }
+
+    void wheelEvent(QWheelEvent* event) override {
+        cameraDistance_ = std::clamp(cameraDistance_ * (event->angleDelta().y() > 0 ? 0.88f : 1.14f), 3.0f, 80.0f);
+        update(); event->accept();
+    }
+
+private:
+    const ATDocument* document_ = nullptr;
+    altoria::engine::CharacterController controller_;
+    float groundHeight_ = 0.0f;
+    QSet<int> keys_;
+    QOpenGLShaderProgram program_;
+    QOpenGLVertexArrayObject cubeVao_;
+    QOpenGLBuffer cubeBuffer_{QOpenGLBuffer::VertexBuffer};
+    struct RemoteAvatar { QVector3D position; QVector3D target; bool initialized = false; };
+    std::unordered_map<qint64, RemoteAvatar> remotePlayers_;
+    QString shaderError_;
+    float cameraYaw_ = 0.65f;
+    float cameraElevation_ = 0.38f;
+    float cameraDistance_ = 12.0f;
+    bool orbiting_ = false;
+    QPointF lastMouse_;
+};
+
+class GameSessionWindow final : public QMainWindow {
+public:
+    GameSessionWindow(ATDocument document, qint64 gameId, QString gameName,
+                      QString apiBase, QString token, QWidget* parent = nullptr)
+        : QMainWindow(parent), document_(std::move(document)), gameId_(gameId),
+          apiBase_(std::move(apiBase)), token_(std::move(token)) {
+        setWindowTitle(QStringLiteral("AltoriaPlay Player — %1").arg(gameName));
+        resize(1280, 760);
+        viewport_ = new GameViewport(this);
+        viewport_->setDocument(&document_);
+        setCentralWidget(viewport_);
+        auto* connectionBar = addToolBar(QStringLiteral("Game connection"));
+        hostInput_ = new QLineEdit(QStringLiteral("127.0.0.1"), this);
+        hostInput_->setMaximumWidth(180);
+        portInput_ = new QLineEdit(QStringLiteral("27015"), this);
+        portInput_->setMaximumWidth(72);
+        tokenInput_ = new QLineEdit(this);
+        tokenInput_->setEchoMode(QLineEdit::Password);
+        tokenInput_->setPlaceholderText(QStringLiteral("Server access token (not account token)"));
+        tokenInput_->setMaximumWidth(260);
+        auto* connectButton = new QPushButton(QStringLiteral("Connect"), this);
+        connectionBar->addWidget(new QLabel(QStringLiteral("Server:"), this));
+        connectionBar->addWidget(hostInput_);
+        connectionBar->addWidget(new QLabel(QStringLiteral("Port:"), this));
+        connectionBar->addWidget(portInput_);
+        connectionBar->addWidget(tokenInput_);
+        connectionBar->addWidget(connectButton);
+
+        auto* chatDock = new QDockWidget(QStringLiteral("In-game chat"), this);
+        auto* chatPanel = new QWidget(chatDock);
+        auto* chatLayout = new QVBoxLayout(chatPanel);
+        gameChatHistory_ = new QListWidget(chatPanel);
+        auto* chatCompose = new QHBoxLayout;
+        gameChatInput_ = new QLineEdit(chatPanel);
+        gameChatInput_->setMaxLength(512);
+        gameChatInput_->setPlaceholderText(QStringLiteral("Message everyone in this server"));
+        auto* sendGameChat = new QPushButton(QStringLiteral("Send"), chatPanel);
+        chatCompose->addWidget(gameChatInput_, 1);
+        chatCompose->addWidget(sendGameChat);
+        chatLayout->addWidget(gameChatHistory_, 1);
+        chatLayout->addLayout(chatCompose);
+        chatDock->setWidget(chatPanel);
+        addDockWidget(Qt::RightDockWidgetArea, chatDock);
+        connect(sendGameChat, &QPushButton::clicked, this, [this] { sendInGameChat(); });
+        connect(gameChatInput_, &QLineEdit::returnPressed, this, [this] { sendInGameChat(); });
+
+        connect(connectButton, &QPushButton::clicked, this, [this] {
+            bool ok = false;
+            const uint port = portInput_->text().toUInt(&ok);
+            if (!ok || port == 0 || port > 65535) {
+                statusBar()->showMessage(QStringLiteral("Enter a valid server port."), 4000);
+                return;
+            }
+            connectToGameServer(hostInput_->text().trimmed(), static_cast<quint16>(port), tokenInput_->text());
+        });
+        statusBar()->showMessage(QStringLiteral("WASD: move · Space: jump · Shift: sprint · Right mouse: orbit · Wheel: zoom"));
+        startClientScripts();
+
+        networkClient_ = altoria::create_network_client();
+        frameTimer_.setInterval(16);
+        connect(&frameTimer_, &QTimer::timeout, this, [this] { updateFrame(); });
+        frameClock_.start();
+        frameTimer_.start();
+    }
+
+    void setPresenceSession(QString sessionId) {
+        presenceSessionId_ = std::move(sessionId);
+        if (!presenceSessionId_.isEmpty()) {
+            heartbeatTimer_.setInterval(15000);
+            connect(&heartbeatTimer_, &QTimer::timeout, this, [this] {
+                if (!platform_ || presenceSessionId_.isEmpty()) return;
+                QNetworkReply* reply = platform_->heartbeatActivitySession(presenceSessionId_);
+                if (reply) connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+            });
+            heartbeatTimer_.start();
+        }
+    }
+
+    void attachPlatformClient(altoria::qt::PlatformClient* platform) { platform_ = platform; }
+
+    void connectToGameServer(const QString& host, quint16 port, const QString& serverAccessToken) {
+        if (!networkClient_) return;
+        const std::string hostUtf8 = host.toStdString();
+        if (!networkClient_->connect(hostUtf8, port)) {
+            statusBar()->showMessage(QStringLiteral("Could not connect to game server."), 5000);
+            return;
+        }
+        serverToken_ = serverAccessToken.toStdString();
+        networkConnected_ = true;
+        statusBar()->showMessage(QStringLiteral("Connecting to game server…"));
+    }
+
+protected:
+    void closeEvent(QCloseEvent* event) override {
+        heartbeatTimer_.stop();
+        frameTimer_.stop();
+        if (clientScripts_) { clientScripts_->stop(); clientScripts_.reset(); }
+        if (platform_ && !presenceSessionId_.isEmpty()) {
+            QNetworkReply* reply = platform_->endActivitySession(presenceSessionId_);
+            if (reply) connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+        }
+        if (networkClient_) networkClient_->shutdown();
+        QMainWindow::closeEvent(event);
+    }
+
+private:
+    void startClientScripts() {
+        if (!altoria::LuauRuntime::available()) {
+            statusBar()->showMessage(QStringLiteral("Luau client scripting is unavailable in this build."), 6000);
+            return;
+        }
+        clientScripts_ = std::make_unique<altoria::LuauPlaySession>();
+        std::string error;
+        if (!clientScripts_->begin(document_, altoria::LuauScriptContext::Client, 4, error)) {
+            statusBar()->showMessage(QStringLiteral("Could not start client Luau: %1").arg(QString::fromStdString(error)), 8000);
+            clientScripts_.reset();
+            return;
+        }
+        // LocalScripts execute in the isolated client VM. Script instances are
+        // reserved for the dedicated server and are not run on the player.
+        std::vector<std::pair<std::string, std::string>> localScripts;
+        for (const auto& instance : document_.instances) {
+            if (instance.class_name != "LocalScript") continue;
+            const auto source = instance.properties.find("source");
+            if (source != instance.properties.end() && !source->second.empty())
+                localScripts.emplace_back(instance.name, source->second);
+        }
+        for (const auto& script : localScripts) {
+            const auto result = clientScripts_->start_script(script.first, script.second);
+            if (!result.ok && !result.output.empty())
+                statusBar()->showMessage(QString::fromStdString(result.output), 8000);
+        }
+        if (const auto* runService = altoria::find_service(document_, "RunService")) {
+            for (const auto& child : document_.instances) {
+                if (child.parent_id != runService->id || child.class_name != "BindableEvent") continue;
+                if (child.name == "Heartbeat") heartbeatEventId_ = child.id;
+                else if (child.name == "RenderStepped") renderSteppedEventId_ = child.id;
+            }
+        }
+    }
+
+    void updateFrame() {
+        const qint64 elapsedNs = frameClock_.nsecsElapsed();
+        frameClock_.restart();
+        const float dt = std::clamp(float(elapsedNs) / 1.0e9f, 0.001f, 0.05f);
+        viewport_->step(dt);
+        if (clientScripts_ && clientScripts_->running()) {
+            const auto scheduled = clientScripts_->step(dt);
+            if (!scheduled.ok && !scheduled.output.empty())
+                statusBar()->showMessage(QString::fromStdString(scheduled.output), 8000);
+            if (!heartbeatEventId_.empty()) {
+                const auto heartbeat = clientScripts_->fire_event(heartbeatEventId_, dt);
+                if (!heartbeat.ok && !heartbeat.output.empty())
+                    statusBar()->showMessage(QString::fromStdString(heartbeat.output), 8000);
+            }
+            if (!renderSteppedEventId_.empty()) {
+                const auto render = clientScripts_->fire_event(renderSteppedEventId_, dt);
+                if (!render.ok && !render.output.empty())
+                    statusBar()->showMessage(QString::fromStdString(render.output), 8000);
+            }
+        }
+        if (!networkClient_ || !networkConnected_) return;
+
+        std::vector<altoria::NetworkEvent> events;
+        networkClient_->poll(events);
+        for (const auto& event : events) {
+            if (event.type == altoria::NetworkEventType::Disconnected) {
+                networkConnected_ = false;
+                serverAuthenticated_ = false;
+                statusBar()->showMessage(QStringLiteral("Disconnected from game server."));
+            } else if (event.type == altoria::NetworkEventType::Connected) {
+                // The server's hello message is the point at which the client
+                // submits its dedicated-server access credential.
+            } else if (event.type == altoria::NetworkEventType::Message) {
+                const auto json = parseJson(QByteArray::fromStdString(event.data));
+                if (!json.isObject()) continue;
+                const QJsonObject object = json.object();
+                const QString type = object.value(QStringLiteral("type")).toString();
+                if (type == QStringLiteral("hello") && object.value(QStringLiteral("auth_required")).toBool()) {
+                    sendServerAuthentication();
+                } else if (type == QStringLiteral("welcome")) {
+                    serverAuthenticated_ = true;
+                    localPlayerId_ = object.value(QStringLiteral("player_id")).toVariant().toLongLong();
+                    statusBar()->showMessage(QStringLiteral("Connected · server-authoritative session"));
+                } else if (type == QStringLiteral("state")) {
+                    viewport_->applyServerSnapshot(object.value(QStringLiteral("players")).toArray(), localPlayerId_);
+                } else if (type == QStringLiteral("chat")) {
+                    const qint64 sender = object.value(QStringLiteral("sender_id")).toVariant().toLongLong();
+                    const QString body = object.value(QStringLiteral("body")).toString();
+                    gameChatHistory_->addItem(QStringLiteral("Player %1: %2").arg(sender).arg(body));
+                    gameChatHistory_->scrollToBottom();
+                } else if (type == QStringLiteral("chat_error")) {
+                    statusBar()->showMessage(QStringLiteral("The game server rejected that chat message."), 5000);
+                } else if (type == QStringLiteral("authentication_failed") || type == QStringLiteral("rejected")) {
+                    serverAuthenticated_ = false;
+                    statusBar()->showMessage(QStringLiteral("The game server rejected this session."));
+                }
+            }
+        }
+
+        inputAccumulator_ += dt;
+        if (serverAuthenticated_ && inputAccumulator_ >= 0.05f) {
+            inputAccumulator_ = 0.0f;
+            QJsonObject input;
+            input.insert(QStringLiteral("type"), QStringLiteral("input"));
+            input.insert(QStringLiteral("seq"), double(++inputSequence_));
+            input.insert(QStringLiteral("move_x"), viewport_->moveX());
+            input.insert(QStringLiteral("move_z"), viewport_->moveZ());
+            input.insert(QStringLiteral("camera_yaw"), viewport_->cameraYaw());
+            input.insert(QStringLiteral("jump"), viewport_->jumping());
+            input.insert(QStringLiteral("sprint"), viewport_->sprinting());
+            networkClient_->send_on_channel(QJsonDocument(input).toJson(QJsonDocument::Compact).toStdString(),
+                                            altoria::NetworkChannel::Input, false);
+        }
+    }
+
+    void sendInGameChat() {
+        if (!networkClient_ || !networkConnected_ || !serverAuthenticated_) {
+            statusBar()->showMessage(QStringLiteral("Connect to an authenticated game server before chatting."), 5000);
+            return;
+        }
+        const QString body = gameChatInput_->text().trimmed();
+        if (body.isEmpty()) return;
+        QJsonObject chat;
+        chat.insert(QStringLiteral("type"), QStringLiteral("chat"));
+        chat.insert(QStringLiteral("body"), body);
+        networkClient_->send_on_channel(QJsonDocument(chat).toJson(QJsonDocument::Compact).toStdString(),
+                                        altoria::NetworkChannel::Chat, true);
+        gameChatInput_->clear();
+    }
+
+    void sendServerAuthentication() {
+        if (!networkClient_ || serverToken_.empty()) return;
+        QJsonObject auth;
+        auth.insert(QStringLiteral("type"), QStringLiteral("authenticate"));
+        auth.insert(QStringLiteral("token"), QString::fromStdString(serverToken_));
+        networkClient_->send_on_channel(QJsonDocument(auth).toJson(QJsonDocument::Compact).toStdString(),
+                                        altoria::NetworkChannel::Control, true);
+    }
+
+    ATDocument document_;
+    std::unique_ptr<altoria::LuauPlaySession> clientScripts_;
+    std::string heartbeatEventId_;
+    std::string renderSteppedEventId_;
+    qint64 gameId_ = 0;
+    QString apiBase_;
+    QString token_;
+    QString presenceSessionId_;
+    QString serverTokenText_;
+    std::string serverToken_;
+    bool networkConnected_ = false;
+    bool serverAuthenticated_ = false;
+    qint64 localPlayerId_ = 0;
+    uint32_t inputSequence_ = 0;
+    float inputAccumulator_ = 0.0f;
+    GameViewport* viewport_ = nullptr;
+    QLineEdit* hostInput_ = nullptr;
+    QLineEdit* portInput_ = nullptr;
+    QLineEdit* tokenInput_ = nullptr;
+    QListWidget* gameChatHistory_ = nullptr;
+    QLineEdit* gameChatInput_ = nullptr;
+    altoria::qt::PlatformClient* platform_ = nullptr;
+    std::unique_ptr<altoria::NetworkClient> networkClient_;
+    QTimer frameTimer_;
+    QTimer heartbeatTimer_;
+    QElapsedTimer frameClock_;
+};
+
+class PlayerWindow final : public QMainWindow {
+public:
+    PlayerWindow(QString apiBase, QString token, QWidget* parent = nullptr)
+        : QMainWindow(parent), apiBase_(std::move(apiBase)), token_(std::move(token)) {
+        platform_ = std::make_unique<altoria::qt::PlatformClient>(apiBase_, token_);
+        setWindowTitle(QStringLiteral("AltoriaPlay Player"));
+        resize(980, 680);
+        auto* tabs = new QTabWidget(this);
+        setCentralWidget(tabs);
+
+        auto* gamesPage = new QWidget(tabs);
+        auto* gamesLayout = new QVBoxLayout(gamesPage);
+        gamesList_ = new QListWidget(gamesPage);
+        gameDescription_ = new QLabel(QStringLiteral("Select a game to see its description."), gamesPage);
+        gameDescription_->setWordWrap(true);
+        auto* gameButtons = new QHBoxLayout;
+        auto* refreshGames = new QPushButton(QStringLiteral("Refresh games"), gamesPage);
+        auto* downloadGame = new QPushButton(QStringLiteral("Download"), gamesPage);
+        auto* playGame = new QPushButton(QStringLiteral("Play"), gamesPage);
+        gameButtons->addWidget(refreshGames);
+        gameButtons->addStretch(1);
+        gameButtons->addWidget(downloadGame);
+        gameButtons->addWidget(playGame);
+        gamesLayout->addWidget(gamesList_, 1);
+        gamesLayout->addWidget(gameDescription_);
+        gamesLayout->addLayout(gameButtons);
+        tabs->addTab(gamesPage, QStringLiteral("Games"));
+
+        auto* friendsPage = new QWidget(tabs);
+        auto* friendsLayout = new QVBoxLayout(friendsPage);
+        friendsList_ = new QListWidget(friendsPage);
+        requestsList_ = new QListWidget(friendsPage);
+        auto* friendButtons = new QHBoxLayout;
+        auto* refreshFriends = new QPushButton(QStringLiteral("Refresh friends"), friendsPage);
+        auto* refreshRequests = new QPushButton(QStringLiteral("Incoming requests"), friendsPage);
+        auto* addFriend = new QPushButton(QStringLiteral("Add friend by ID"), friendsPage);
+        auto* messageFriend = new QPushButton(QStringLiteral("Message selected"), friendsPage);
+        auto* acceptRequest = new QPushButton(QStringLiteral("Accept selected"), friendsPage);
+        auto* declineRequest = new QPushButton(QStringLiteral("Decline selected"), friendsPage);
+        friendButtons->addWidget(refreshFriends);
+        friendButtons->addWidget(refreshRequests);
+        friendButtons->addWidget(addFriend);
+        friendButtons->addWidget(messageFriend);
+        friendButtons->addWidget(acceptRequest);
+        friendButtons->addWidget(declineRequest);
+        friendsLayout->addWidget(new QLabel(QStringLiteral("Friends"), friendsPage));
+        friendsLayout->addWidget(friendsList_, 1);
+        friendsLayout->addWidget(new QLabel(QStringLiteral("Incoming requests"), friendsPage));
+        friendsLayout->addWidget(requestsList_, 1);
+        friendsLayout->addLayout(friendButtons);
+        tabs->addTab(friendsPage, QStringLiteral("Friends"));
+
+        auto* chatPage = new QWidget(tabs);
+        auto* chatLayout = new QHBoxLayout(chatPage);
+        auto* chatListLayout = new QVBoxLayout;
+        chatList_ = new QListWidget(chatPage);
+        auto* refreshChats = new QPushButton(QStringLiteral("Refresh chats"), chatPage);
+        auto* createGroupChat = new QPushButton(QStringLiteral("Create group"), chatPage);
+        auto* inviteToChat = new QPushButton(QStringLiteral("Invite friend"), chatPage);
+        chatListLayout->addWidget(chatList_, 1);
+        chatListLayout->addWidget(refreshChats);
+        chatListLayout->addWidget(createGroupChat);
+        chatListLayout->addWidget(inviteToChat);
+        auto* messageLayout = new QVBoxLayout;
+        messagesList_ = new QListWidget(chatPage);
+        auto* composeRow = new QHBoxLayout;
+        messageInput_ = new QLineEdit(chatPage);
+        messageInput_->setPlaceholderText(QStringLiteral("Write a message…"));
+        auto* sendMessage = new QPushButton(QStringLiteral("Send"), chatPage);
+        composeRow->addWidget(messageInput_, 1);
+        composeRow->addWidget(sendMessage);
+        messageLayout->addWidget(messagesList_, 1);
+        messageLayout->addLayout(composeRow);
+        chatLayout->addLayout(chatListLayout, 1);
+        chatLayout->addLayout(messageLayout, 2);
+        tabs->addTab(chatPage, QStringLiteral("Chat"));
+
+        connect(refreshGames, &QPushButton::clicked, this, [this] { loadGames(); });
+        connect(downloadGame, &QPushButton::clicked, this, [this] { downloadSelectedGame(); });
+        connect(playGame, &QPushButton::clicked, this, [this] { playSelectedGame(); });
+        connect(gamesList_, &QListWidget::currentRowChanged, this, [this](int) { updateSelectedGameDescription(); });
+        connect(refreshFriends, &QPushButton::clicked, this, [this] { loadFriends(); });
+        connect(refreshRequests, &QPushButton::clicked, this, [this] { loadFriendRequests(); });
+        connect(addFriend, &QPushButton::clicked, this, [this] { sendFriendRequest(); });
+        connect(messageFriend, &QPushButton::clicked, this, [this] { openSelectedFriendChat(); });
+        connect(acceptRequest, &QPushButton::clicked, this, [this] { acceptSelectedRequest(); });
+        connect(declineRequest, &QPushButton::clicked, this, [this] { declineSelectedRequest(); });
+        connect(refreshChats, &QPushButton::clicked, this, [this] { loadChats(); });
+        connect(createGroupChat, &QPushButton::clicked, this, [this] { createGroupChatDialog(); });
+        connect(inviteToChat, &QPushButton::clicked, this, [this] { inviteFriendToSelectedChat(); });
+        connect(chatList_, &QListWidget::currentRowChanged, this, [this](int) { loadSelectedChatMessages(); });
+        connect(sendMessage, &QPushButton::clicked, this, [this] { sendCurrentMessage(); });
+        connect(messageInput_, &QLineEdit::returnPressed, this, [this] { sendCurrentMessage(); });
+
+        statusBar()->showMessage(QStringLiteral("Signed in to AltoriaPlay."));
+        loadGames(); loadFriends(); loadChats();
+        QNetworkReply* me = platform_->getCurrentUser();
+        if (me) connect(me, &QNetworkReply::finished, this, [this, me] {
+            const auto json = parseJson(me->readAll());
+            if (me->error() == QNetworkReply::NoError && json.isObject()) {
+                const QString username = apiObjectFrom(json).value(QStringLiteral("username")).toString();
+                statusBar()->showMessage(QStringLiteral("Signed in as %1").arg(username));
+            }
+            me->deleteLater();
+        });
+    }
+
+protected:
+    void closeEvent(QCloseEvent* event) override {
+        // Closing the Player must also close every detached game window so that
+        // its network connection, client VM and platform presence are torn down.
+        const auto sessions = findChildren<GameSessionWindow*>();
+        for (auto* session : sessions) {
+            if (session) session->close();
+        }
+        QMainWindow::closeEvent(event);
+    }
+
+private:
+    QJsonArray selectedGameArray() const { return games_; }
+    QJsonObject selectedGame() const {
+        const int index = gamesList_->currentRow();
+        return index >= 0 && index < games_.size() ? games_[index].toObject() : QJsonObject{};
+    }
+    QString gamePath(qint64 gameId) const { return QDir(gameCacheDirectory()).filePath(QStringLiteral("%1.atpf").arg(gameId)); }
+
+    void loadGames() {
+        QNetworkReply* reply = platform_->listGames();
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const QByteArray data = reply->readAll();
+            const auto json = parseJson(data);
+            if (reply->error() != QNetworkReply::NoError || (!json.isArray() && !json.isObject())) {
+                statusBar()->showMessage(QStringLiteral("Could not load games: %1").arg(reply->errorString()));
+                reply->deleteLater(); return;
+            }
+            games_ = jsonArrayFrom(json);
+            gamesList_->clear();
+            for (const auto& value : games_) {
+                const QJsonObject game = value.toObject();
+                const QString label = QStringLiteral("%1  ·  #%2").arg(game.value(QStringLiteral("name")).toString())
+                    .arg(game.value(QStringLiteral("id")).toVariant().toLongLong());
+                gamesList_->addItem(label);
+            }
+            statusBar()->showMessage(QStringLiteral("Loaded %1 published games.").arg(games_.size()));
+            updateSelectedGameDescription();
+            reply->deleteLater();
+        });
+    }
+
+    void updateSelectedGameDescription() {
+        const auto game = selectedGame();
+        gameDescription_->setText(game.isEmpty() ? QStringLiteral("Select a game to see its description.")
+            : game.value(QStringLiteral("description")).toString());
+    }
+
+    void downloadSelectedGame() {
+        const auto game = selectedGame();
+        const qint64 gameId = game.value(QStringLiteral("id")).toVariant().toLongLong();
+        if (gameId <= 0) { QMessageBox::information(this, QStringLiteral("Download"), QStringLiteral("Select a published game first.")); return; }
+        QNetworkReply* reply = platform_->downloadGame(gameId);
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply, gameId] {
+            const QByteArray bytes = reply->readAll();
+            if (reply->error() != QNetworkReply::NoError || bytes.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("Download failed"), reply->errorString());
+                reply->deleteLater(); return;
+            }
+            const QString path = gamePath(gameId);
+            QString fileError;
+            if (!writeAtomically(path, bytes, fileError)) {
+                QMessageBox::warning(this, QStringLiteral("Download failed"), fileError);
+            } else {
+                ATDocument parsed;
+                std::string parseError;
+                if (!altoria::read_atpf(path.toStdString(), parsed, parseError)) {
+                    QFile::remove(path);
+                    QMessageBox::warning(this, QStringLiteral("Invalid place"), QString::fromStdString(parseError));
+                } else {
+                    statusBar()->showMessage(QStringLiteral("Downloaded and validated %1.atpf").arg(gameId), 5000);
+                }
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void playSelectedGame() {
+        const auto game = selectedGame();
+        const qint64 gameId = game.value(QStringLiteral("id")).toVariant().toLongLong();
+        if (gameId <= 0) { QMessageBox::information(this, QStringLiteral("Player"), QStringLiteral("Select a game first.")); return; }
+        const QString path = gamePath(gameId);
+        if (!QFile::exists(path)) {
+            QMessageBox::information(this, QStringLiteral("Player"), QStringLiteral("Download this game before playing it."));
+            downloadSelectedGame(); return;
+        }
+        ATDocument document;
+        std::string error;
+        if (!altoria::read_atpf(path.toStdString(), document, error)) {
+            QMessageBox::warning(this, QStringLiteral("Invalid place"), QString::fromStdString(error)); return;
+        }
+        auto* session = new GameSessionWindow(std::move(document), gameId,
+            game.value(QStringLiteral("name")).toString(), apiBase_, token_, this);
+        session->setWindowFlag(Qt::Window, true);
+        session->attachPlatformClient(platform_.get());
+        session->setAttribute(Qt::WA_DeleteOnClose);
+        session->show();
+
+        QNetworkReply* reply = platform_->startGamePresenceSession(gameId);
+        if (reply) connect(reply, &QNetworkReply::finished, session, [session, reply] {
+            const auto json = parseJson(reply->readAll());
+            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
+                session->setPresenceSession(apiObjectFrom(json).value(QStringLiteral("session_id")).toString());
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void loadFriends() {
+        QNetworkReply* reply = platform_->listFriends();
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto json = parseJson(reply->readAll());
+            friendsList_->clear();
+            if (reply->error() == QNetworkReply::NoError) {
+                for (const auto& value : jsonArrayFrom(json)) {
+                    const auto friendInfo = value.toObject();
+                    auto* item = new QListWidgetItem(QStringLiteral("%1  (#%2)")
+                        .arg(friendInfo.value(QStringLiteral("display_name")).toString(friendInfo.value(QStringLiteral("username")).toString()))
+                        .arg(friendInfo.value(QStringLiteral("id")).toVariant().toLongLong()), friendsList_);
+                    item->setData(Qt::UserRole, friendInfo.value(QStringLiteral("id")));
+                }
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void loadFriendRequests() {
+        QNetworkReply* reply = platform_->listIncomingFriendRequests();
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto json = parseJson(reply->readAll());
+            requestsList_->clear();
+            if (reply->error() == QNetworkReply::NoError) {
+                for (const auto& value : jsonArrayFrom(json)) {
+                    const auto request = value.toObject();
+                    auto* item = new QListWidgetItem(QStringLiteral("Request #%1 from user #%2")
+                        .arg(request.value(QStringLiteral("id")).toVariant().toLongLong())
+                        .arg(request.value(QStringLiteral("from_user_id")).toVariant().toLongLong()), requestsList_);
+                    item->setData(Qt::UserRole, request.value(QStringLiteral("id")));
+                }
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void sendFriendRequest() {
+        bool ok = false;
+        const qint64 userId = QInputDialog::getInt(this, QStringLiteral("Add friend"),
+            QStringLiteral("AltoriaPlay user ID:"), 1, 1, 2147483647, 1, &ok);
+        if (!ok) return;
+        QNetworkReply* reply = platform_->sendFriendRequest(userId);
+        if (reply) connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError)
+                QMessageBox::warning(this, QStringLiteral("Friend request"), reply->errorString());
+            else statusBar()->showMessage(QStringLiteral("Friend request sent."), 4000);
+            reply->deleteLater();
+        });
+    }
+
+    void acceptSelectedRequest() {
+        auto* item = requestsList_->currentItem();
+        if (!item) return;
+        const qint64 id = item->data(Qt::UserRole).toLongLong();
+        QNetworkReply* reply = platform_->acceptFriendRequest(id);
+        if (reply) connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError)
+                QMessageBox::warning(this, QStringLiteral("Friend request"), reply->errorString());
+            else { loadFriends(); loadFriendRequests(); }
+            reply->deleteLater();
+        });
+    }
+
+    void declineSelectedRequest() {
+        auto* item = requestsList_->currentItem();
+        if (!item) return;
+        const qint64 requestId = item->data(Qt::UserRole).toLongLong();
+        QNetworkReply* reply = platform_->declineFriendRequest(requestId);
+        if (reply) connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError)
+                QMessageBox::warning(this, QStringLiteral("Friend request"), reply->errorString());
+            else loadFriendRequests();
+            reply->deleteLater();
+        });
+    }
+
+    void openSelectedFriendChat() {
+        auto* item = friendsList_->currentItem();
+        if (!item) return;
+        const qint64 userId = item->data(Qt::UserRole).toLongLong();
+        QNetworkReply* reply = platform_->openDirectMessage(userId);
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto json = parseJson(reply->readAll());
+            if (reply->error() != QNetworkReply::NoError || !json.isObject()) {
+                QMessageBox::warning(this, QStringLiteral("Direct message"), reply->errorString());
+                reply->deleteLater(); return;
+            }
+            const qint64 chatId = apiObjectFrom(json).value(QStringLiteral("id")).toVariant().toLongLong();
+            if (chatId > 0) {
+                loadChats();
+                currentChatId_ = chatId;
+                loadMessagesForChat(chatId);
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void createGroupChatDialog() {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, QStringLiteral("Create group chat"),
+            QStringLiteral("Group name:"), QLineEdit::Normal, {}, &ok).trimmed();
+        if (!ok || name.isEmpty()) return;
+        const QString rawMembers = QInputDialog::getText(this, QStringLiteral("Create group chat"),
+            QStringLiteral("Participant user IDs, separated by commas (include your friends):"),
+            QLineEdit::Normal, {}, &ok);
+        if (!ok) return;
+        QJsonArray members;
+        const auto tokens = rawMembers.split(',', Qt::SkipEmptyParts);
+        for (const QString& token : tokens) {
+            bool valid = false;
+            const qint64 userId = token.trimmed().toLongLong(&valid);
+            if (valid && userId > 0) members.append(userId);
+        }
+        if (members.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("Create group chat"),
+                QStringLiteral("Enter at least one valid participant ID."));
+            return;
+        }
+        QNetworkReply* reply = platform_->createGroupChat(name, QJsonDocument(members).toJson(QJsonDocument::Compact));
+        if (!reply) {
+            QMessageBox::warning(this, QStringLiteral("Create group chat"), QStringLiteral("The group request could not be created."));
+            return;
+        }
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError)
+                QMessageBox::warning(this, QStringLiteral("Create group chat"), reply->errorString());
+            else loadChats();
+            reply->deleteLater();
+        });
+    }
+
+    void inviteFriendToSelectedChat() {
+        if (currentChatId_ <= 0) {
+            QMessageBox::information(this, QStringLiteral("Invite friend"), QStringLiteral("Select a group conversation first."));
+            return;
+        }
+        bool ok = false;
+        const qint64 userId = QInputDialog::getInt(this, QStringLiteral("Invite friend"),
+            QStringLiteral("AltoriaPlay user ID:"), 1, 1, 2147483647, 1, &ok);
+        if (!ok) return;
+        QNetworkReply* reply = platform_->inviteFriendToChat(currentChatId_, userId);
+        if (reply) connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError)
+                QMessageBox::warning(this, QStringLiteral("Invite friend"), reply->errorString());
+            else statusBar()->showMessage(QStringLiteral("Friend invited to conversation."), 4000);
+            reply->deleteLater();
+        });
+    }
+
+    void loadChats() {
+        QNetworkReply* reply = platform_->listChats();
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto json = parseJson(reply->readAll());
+            chatList_->clear();
+            chats_.clear();
+            if (reply->error() == QNetworkReply::NoError) {
+                chats_ = jsonArrayFrom(json);
+                for (const auto& value : chats_) {
+                    const auto chat = value.toObject();
+                    auto* item = new QListWidgetItem(QStringLiteral("%1  ·  #%2")
+                        .arg(chat.value(QStringLiteral("name")).toString(chat.value(QStringLiteral("kind")).toString()))
+                        .arg(chat.value(QStringLiteral("id")).toVariant().toLongLong()), chatList_);
+                    item->setData(Qt::UserRole, chat.value(QStringLiteral("id")));
+                }
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void loadSelectedChatMessages() {
+        auto* item = chatList_->currentItem();
+        messagesList_->clear();
+        if (!item) return;
+        currentChatId_ = item->data(Qt::UserRole).toLongLong();
+        loadMessagesForChat(currentChatId_);
+    }
+
+    void loadMessagesForChat(qint64 chatId) {
+        messagesList_->clear();
+        if (chatId <= 0) return;
+        QNetworkReply* reply = platform_->listChatMessages(chatId);
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply, chatId] {
+            const auto json = parseJson(reply->readAll());
+            if (reply->error() == QNetworkReply::NoError && currentChatId_ == chatId) {
+                for (const auto& value : jsonArrayFrom(json)) {
+                    const auto message = value.toObject();
+                    const qint64 senderId = message.value(QStringLiteral("sender_id")).toVariant().toLongLong();
+                    const QString author = message.value(QStringLiteral("username")).toString(
+                        QStringLiteral("User #%1").arg(senderId));
+                    messagesList_->addItem(QStringLiteral("%1: %2").arg(author, message.value(QStringLiteral("body")).toString()));
+                }
+                messagesList_->scrollToBottom();
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void sendCurrentMessage() {
+        if (currentChatId_ <= 0 || messageInput_->text().trimmed().isEmpty()) return;
+        QNetworkReply* reply = platform_->sendChatMessage(currentChatId_, messageInput_->text());
+        if (!reply) return;
+        const QString sentText = messageInput_->text();
+        messageInput_->clear();
+        connect(reply, &QNetworkReply::finished, this, [this, reply, sentText] {
+            if (reply->error() != QNetworkReply::NoError)
+                QMessageBox::warning(this, QStringLiteral("Chat"), reply->errorString());
+            else loadSelectedChatMessages();
+            reply->deleteLater();
+        });
+    }
+
+    QString apiBase_;
+    QString token_;
+    std::unique_ptr<altoria::qt::PlatformClient> platform_;
+    QListWidget* gamesList_ = nullptr;
+    QListWidget* friendsList_ = nullptr;
+    QListWidget* requestsList_ = nullptr;
+    QListWidget* chatList_ = nullptr;
+    QListWidget* messagesList_ = nullptr;
+    QLabel* gameDescription_ = nullptr;
+    QLineEdit* messageInput_ = nullptr;
+    QJsonArray games_;
+    QJsonArray chats_;
+    qint64 currentChatId_ = 0;
+};
+
+bool authenticate(QString& apiBase, QString& token) {
+    std::string validationError;
+    if (!altoria::secure_api_base(apiBase.toStdString(), validationError)) {
+        QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay API"), QString::fromStdString(validationError));
+        return false;
+    }
+    std::string saved = altoria::load_player_token();
+    if (!saved.empty()) {
+        const auto me = altoria::studio_me(apiBase.toStdString(), saved);
+        if (me.ok) { token = QString::fromStdString(saved); return true; }
+        std::string ignored;
+        altoria::clear_player_token(ignored);
+    }
+
+    bool ok = false;
+    const QString identity = QInputDialog::getText(nullptr, QStringLiteral("Sign in to AltoriaPlay"),
+        QStringLiteral("Username or email:"), QLineEdit::Normal, {}, &ok).trimmed();
+    if (!ok || identity.isEmpty()) return false;
+    const QString password = QInputDialog::getText(nullptr, QStringLiteral("Sign in to AltoriaPlay"),
+        QStringLiteral("Password:"), QLineEdit::Password, {}, &ok);
+    if (!ok || password.isEmpty()) return false;
+    const auto login = altoria::studio_login(apiBase.toStdString(), identity.toStdString(), password.toStdString());
+    if (!login.ok || login.token.empty()) {
+        QMessageBox::warning(nullptr, QStringLiteral("Sign in failed"),
+            QString::fromStdString(login.body.empty() ? "Login was not accepted." : login.body));
+        return false;
+    }
+    std::string saveError;
+    if (!altoria::save_player_token(login.token, saveError)) {
+        QMessageBox::warning(nullptr, QStringLiteral("Secure storage"), QString::fromStdString(saveError));
+    }
+    token = QString::fromStdString(login.token);
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    QApplication app(argc, argv);
+    QCoreApplication::setOrganizationName(QStringLiteral("AltoriaPlay"));
+    QCoreApplication::setApplicationName(QStringLiteral("Player"));
+
+    QString apiBase = apiBaseFromEnvironment();
+    const QByteArray apiEnv = qgetenv("ALTORIA_API_URL");
+    if (apiEnv.isEmpty()) {
+        bool change = false;
+        const QString configured = QInputDialog::getText(nullptr, QStringLiteral("AltoriaPlay API"),
+            QStringLiteral("API base URL (set ALTORIA_API_URL to skip this prompt):"),
+            QLineEdit::Normal, apiBase, &change);
+        if (change && !configured.trimmed().isEmpty()) apiBase = configured.trimmed();
+    }
+    QString token;
+    if (!authenticate(apiBase, token)) return 0;
+
+    PlayerWindow window(apiBase, token);
+    window.show();
+    return app.exec();
+}

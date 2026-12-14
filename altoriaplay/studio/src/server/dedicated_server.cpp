@@ -1,11 +1,15 @@
 #include "server/dedicated_server.hpp"
 #include "core/datamodel/datamodel.hpp"
+#include "scripting/luau_runtime.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <limits>
 #include <iterator>
 #include <sstream>
 
@@ -35,6 +39,24 @@ float number_property(const Instance& instance, const char* key, float fallback)
     return end && *end == '\0' && std::isfinite(value) ? value : fallback;
 }
 
+Vec3 size_half_extents(const Instance& instance) {
+    const auto it = instance.properties.find("size");
+    const std::string value = it == instance.properties.end() ? "4,1,2" : it->second;
+    std::istringstream dims(value);
+    char comma1 = 0, comma2 = 0;
+    float x = 4.0f, y = 1.0f, z = 2.0f;
+    if (!(dims >> x >> comma1 >> y >> comma2 >> z) || comma1 != ',' || comma2 != ',' ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return {2.0f, 0.5f, 1.0f};
+    return {std::max(0.025f, std::fabs(x) * 0.5f),
+            std::max(0.025f, std::fabs(y) * 0.5f),
+            std::max(0.025f, std::fabs(z) * 0.5f)};
+}
+
+std::string property_value(const Instance& instance, const char* key) {
+    const auto it = instance.properties.find(key);
+    return it == instance.properties.end() ? std::string{} : it->second;
+}
+
 std::string json_string_field(const std::string& json, const std::string& field) {
     const std::string needle = "\"" + field + "\"";
     const auto key = json.find(needle);
@@ -46,14 +68,118 @@ std::string json_string_field(const std::string& json, const std::string& field)
     if (cursor >= json.size() || json[cursor] != '"') return {};
     ++cursor;
     std::string result;
+    auto appendUtf8 = [&](uint32_t codepoint) {
+        if (codepoint <= 0x7f) result.push_back(static_cast<char>(codepoint));
+        else if (codepoint <= 0x7ff) {
+            result.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+            result.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else if (codepoint <= 0xffff) {
+            result.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+            result.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            result.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else {
+            result.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+            result.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+            result.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            result.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        }
+    };
+    auto readHexQuad = [&](uint32_t& value) {
+        if (cursor + 4 > json.size()) return false;
+        value = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char ch = json[cursor++];
+            uint32_t digit = 0;
+            if (ch >= '0' && ch <= '9') digit = static_cast<uint32_t>(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') digit = static_cast<uint32_t>(ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') digit = static_cast<uint32_t>(ch - 'A' + 10);
+            else return false;
+            value = (value << 4) | digit;
+        }
+        return true;
+    };
     while (cursor < json.size()) {
-        const char ch = json[cursor++];
+        const unsigned char ch = static_cast<unsigned char>(json[cursor++]);
         if (ch == '"') return result;
-        // Protocol string fields are deliberately ASCII and do not accept escapes.
-        if (ch == '\\' || static_cast<unsigned char>(ch) < 0x20) return {};
-        result.push_back(ch);
+        if (ch < 0x20) return {};
+        if (ch != '\\') { result.push_back(static_cast<char>(ch)); continue; }
+        if (cursor >= json.size()) return {};
+        const char escape = json[cursor++];
+        switch (escape) {
+            case '"': result.push_back('"'); break;
+            case '\\': result.push_back('\\'); break;
+            case '/': result.push_back('/'); break;
+            case 'b': result.push_back('\b'); break;
+            case 'f': result.push_back('\f'); break;
+            case 'n': result.push_back('\n'); break;
+            case 'r': result.push_back('\r'); break;
+            case 't': result.push_back('\t'); break;
+            case 'u': {
+                uint32_t codepoint = 0;
+                if (!readHexQuad(codepoint)) return {};
+                if (codepoint >= 0xd800 && codepoint <= 0xdbff) {
+                    if (cursor + 2 > json.size() || json[cursor] != '\\' || json[cursor + 1] != 'u') return {};
+                    cursor += 2;
+                    uint32_t low = 0;
+                    if (!readHexQuad(low) || low < 0xdc00 || low > 0xdfff) return {};
+                    codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + (low - 0xdc00);
+                } else if (codepoint >= 0xdc00 && codepoint <= 0xdfff) return {};
+                appendUtf8(codepoint);
+                break;
+            }
+            default: return {};
+        }
     }
     return {};
+}
+
+
+float json_number_field(const std::string& json, const std::string& field, float fallback) {
+    const std::string needle = "\"" + field + "\"";
+    const auto key = json.find(needle);
+    if (key == std::string::npos) return fallback;
+    auto cursor = json.find(':', key + needle.size());
+    if (cursor == std::string::npos) return fallback;
+    ++cursor;
+    while (cursor < json.size() && (json[cursor] == ' ' || json[cursor] == '\t' || json[cursor] == '\r' || json[cursor] == '\n')) ++cursor;
+    char* end = nullptr;
+    const float value = std::strtof(json.c_str() + cursor, &end);
+    if (end == json.c_str() + cursor || !std::isfinite(value)) return fallback;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != ',' && *end != '}' && *end != ']') return fallback;
+    return value;
+}
+
+uint32_t json_u32_field(const std::string& json, const std::string& field, uint32_t fallback) {
+    const std::string needle = "\"" + field + "\"";
+    const auto key = json.find(needle);
+    if (key == std::string::npos) return fallback;
+    auto cursor = json.find(':', key + needle.size());
+    if (cursor == std::string::npos) return fallback;
+    ++cursor;
+    while (cursor < json.size() && (json[cursor] == ' ' || json[cursor] == '\t' ||
+           json[cursor] == '\r' || json[cursor] == '\n')) ++cursor;
+    if (cursor >= json.size() || json[cursor] < '0' || json[cursor] > '9') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(json.c_str() + cursor, &end, 10);
+    if (errno == ERANGE || end == json.c_str() + cursor || parsed > std::numeric_limits<uint32_t>::max()) return fallback;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != ',' && *end != '}' && *end != ']') return fallback;
+    return static_cast<uint32_t>(parsed);
+}
+
+bool json_bool_field(const std::string& json, const std::string& field, bool fallback) {
+    const std::string needle = "\"" + field + "\"";
+    const auto key = json.find(needle);
+    if (key == std::string::npos) return fallback;
+    auto cursor = json.find(':', key + needle.size());
+    if (cursor == std::string::npos) return fallback;
+    ++cursor;
+    while (cursor < json.size() && (json[cursor] == ' ' || json[cursor] == '\t' || json[cursor] == '\r' || json[cursor] == '\n')) ++cursor;
+    if (json.compare(cursor, 4, "true") == 0) return true;
+    if (json.compare(cursor, 5, "false") == 0) return false;
+    return fallback;
 }
 
 bool constant_time_equal(const std::string& a, const std::string& b) {
@@ -109,9 +235,21 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
     }
 
     config_ = config;
+    last_error_.clear();
     stats_ = {};
     authenticated_peers_.clear();
     peer_rates_.clear();
+    players_.clear();
+    simulation_accumulator_ = 0.0f;
+    simulation_step_ = 1.0f / config.tick_rate;
+    spawn_x_ = spawn_y_ = spawn_z_ = 0.0f;
+    for (const auto& instance : document_.instances) {
+        if (instance.class_name != "SpawnLocation") continue;
+        spawn_x_ = instance.transform[12];
+        spawn_y_ = instance.transform[13] + size_half_extents(instance).y;
+        spawn_z_ = instance.transform[14];
+        break;
+    }
     physics_ = create_physics_world();
     if (!physics_ || !physics_->init(PhysicsConfig{{0, -9.81f, 0}, 1.0f / config_.tick_rate, 2})) {
         error = "could not initialize physics backend";
@@ -123,20 +261,75 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
         if (instance.class_name != "Part" && instance.class_name != "MeshPart" && instance.class_name != "SpawnLocation") continue;
         RigidBodyDesc body;
         const auto anchored = instance.properties.find("anchored");
-        body.type = (anchored != instance.properties.end() && anchored->second == "true") ? BodyType::Static : BodyType::Dynamic;
+        const auto anchoredUpper = instance.properties.find("Anchored");
+        const bool isAnchored = instance.class_name == "SpawnLocation" ||
+            (anchored != instance.properties.end() && anchored->second == "true") ||
+            (anchoredUpper != instance.properties.end() && anchoredUpper->second == "true");
+        body.type = isAnchored ? BodyType::Static : BodyType::Dynamic;
         body.use_gravity = body.type == BodyType::Dynamic;
         body.position = {instance.transform[12], instance.transform[13], instance.transform[14]};
-        std::istringstream dims(instance.properties.count("size") ? instance.properties.at("size") : "4,1,2");
-        char comma = ',';
-        float sx = 4, sy = 1, sz = 2;
-        if (dims >> sx >> comma >> sy >> comma >> sz)
-            body.half_extents = {std::max(0.05f, std::fabs(sx) * 0.5f), std::max(0.05f, std::fabs(sy) * 0.5f), std::max(0.05f, std::fabs(sz) * 0.5f)};
+        body.half_extents = size_half_extents(instance);
+        const std::string shape = property_value(instance, "shape");
+        if (shape == "sphere" || shape == "Sphere") body.shape = ShapeType::Sphere;
+        else if (shape == "capsule" || shape == "Capsule") body.shape = ShapeType::Capsule;
+        body.radius = std::clamp(number_property(instance, "radius", body.shape == ShapeType::Capsule ? body.half_extents.x : 0.5f), 0.01f, 10000.0f);
+        body.capsule_half_height = std::clamp(number_property(instance, "capsule_half_height", body.half_extents.y), 0.0f, 10000.0f);
         body.mass = std::max(0.01f, number_property(instance, "mass", 1.0f));
         body.restitution = std::clamp(number_property(instance, "restitution", 0.15f), 0.0f, 1.0f);
         body.friction = std::clamp(number_property(instance, "friction", 0.65f), 0.0f, 1.0f);
+        body.linear_damping = std::clamp(number_property(instance, "linear_damping", 0.05f), 0.0f, 20.0f);
+        body.angular_damping = std::clamp(number_property(instance, "angular_damping", 0.05f), 0.0f, 20.0f);
+        body.gravity_scale = std::clamp(number_property(instance, "gravity_scale", 1.0f), -10.0f, 10.0f);
         const BodyID id = physics_->add_body(body);
         if (id != kInvalidBody) bodies_.emplace_back(instance.id, id);
     }
+    // A dedicated server runs Script instances only. LocalScript instances are
+    // never trusted/executed on the authoritative host.
+    server_scripts_.reset();
+    heartbeat_event_id_.clear();
+    stepped_event_id_.clear();
+    if (auto* runService = find_service(document_, "RunService")) {
+        const std::string runServiceId = runService->id;
+        for (const auto& child : document_.instances) {
+            if (child.parent_id != runServiceId || child.class_name != "BindableEvent") continue;
+            if (child.name == "Heartbeat") heartbeat_event_id_ = child.id;
+            else if (child.name == "Stepped") stepped_event_id_ = child.id;
+        }
+        auto ensureSignal = [&](const char* name, std::string& id) {
+            if (!id.empty()) return;
+            Instance signal;
+            signal.id = generate_instance_id();
+            signal.parent_id = runServiceId;
+            signal.class_name = "BindableEvent";
+            signal.name = name;
+            signal.properties["engine_signal"] = "true";
+            id = signal.id;
+            document_.instances.push_back(std::move(signal));
+        };
+        ensureSignal("Heartbeat", heartbeat_event_id_);
+        ensureSignal("Stepped", stepped_event_id_);
+    }
+    if (LuauRuntime::available()) {
+        server_scripts_ = std::make_unique<LuauPlaySession>();
+        std::string runtimeError;
+        if (!server_scripts_->begin(document_, LuauScriptContext::Server, 4, runtimeError)) {
+            last_error_ = "server Luau VM unavailable: " + runtimeError;
+            server_scripts_.reset();
+        } else {
+            // Copy sources before execution because scripts can mutate the DataModel.
+            std::vector<std::pair<std::string, std::string>> startupScripts;
+            for (const auto& instance : document_.instances) {
+                if (instance.class_name != "Script") continue;
+                const std::string source = property_value(instance, "source");
+                if (!source.empty()) startupScripts.emplace_back(instance.name, source);
+            }
+            for (const auto& script : startupScripts) {
+                const ScriptResult result = server_scripts_->start_script(script.first, script.second);
+                if (!result.ok && !result.output.empty()) last_error_ = result.output;
+            }
+        }
+    }
+
     network_ = create_network_server();
     if (!network_ || !network_->listen(config_.port, config_.bind_address)) {
         error = "could not bind TCP/ENet listen socket on " + config_.bind_address + ":" + std::to_string(config_.port);
@@ -146,7 +339,6 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
     stats_.physics_bodies = bodies_.size();
     running_ = true;
     error.clear();
-    last_error_.clear();
     return true;
 }
 
@@ -154,15 +346,6 @@ void DedicatedServer::tick(float elapsed_seconds) {
     if (!running_ || !physics_ || !network_) return;
     const auto tickStart = std::chrono::steady_clock::now();
     const float dt = std::clamp(std::isfinite(elapsed_seconds) ? elapsed_seconds : 0.0f, 0.0f, 0.25f);
-    physics_->step(dt);
-    for (const auto& pair : bodies_) {
-        if (auto* instance = find_instance(document_, pair.first)) {
-            const auto transform = physics_->get_transform(pair.second);
-            instance->transform[12] = transform.position.x;
-            instance->transform[13] = transform.position.y;
-            instance->transform[14] = transform.position.z;
-        }
-    }
 
     std::vector<NetworkEvent> events;
     network_->poll(events);
@@ -177,32 +360,102 @@ void DedicatedServer::tick(float elapsed_seconds) {
                 } else {
                     authenticated_peers_.insert(event.peer);
                     ++stats_.players_connected;
+                    PlayerRuntime player;
+                    player.controller.respawn(spawn_x_, spawn_y_, spawn_z_);
+                    players_.emplace(event.peer, std::move(player));
                     send_welcome(event.peer);
                 }
             } else {
-                network_->send(event.peer, "{\"type\":\"hello\",\"protocol\":1,\"auth_required\":true}");
+                network_->send(event.peer, "{\"type\":\"hello\",\"protocol\":2,\"auth_required\":true}");
             }
         } else if (event.type == NetworkEventType::Disconnected) {
             if (authenticated_peers_.erase(event.peer) > 0 && stats_.players_connected > 0) --stats_.players_connected;
             peer_rates_.erase(event.peer);
+            players_.erase(event.peer);
         } else if (event.type == NetworkEventType::Message) {
             ++stats_.messages_received;
-            process_message(event.peer, event.data);
+            process_message(event.peer, event.data, event.channel);
         }
     }
-    ++stats_.ticks;
-    if (stats_.ticks % 3 == 0) broadcast_state();
+
+    // Bounded fixed-step simulation. A long host stall may drop excess accumulated
+    // time instead of allowing an unbounded catch-up spiral.
+    simulation_accumulator_ = std::min(simulation_accumulator_ + dt, simulation_step_ * 8.0f);
+    int simulatedSteps = 0;
+    while (simulation_accumulator_ >= simulation_step_ && simulatedSteps < 8) {
+        if (server_scripts_ && server_scripts_->running()) {
+            const ScriptResult scheduled = server_scripts_->step(simulation_step_);
+            if (!scheduled.ok && !scheduled.output.empty()) last_error_ = scheduled.output;
+            if (!stepped_event_id_.empty()) {
+                const ScriptResult stepped = server_scripts_->fire_event(stepped_event_id_, simulation_step_);
+                if (!stepped.ok && !stepped.output.empty()) last_error_ = stepped.output;
+            }
+        }
+        physics_->step(simulation_step_);
+        // Refresh authoritative colliders after the physics step, then resolve
+        // player capsules against solid scene AABBs (in addition to the spawn floor).
+        for (const auto& pair : bodies_) {
+            auto* instance = find_instance(document_, pair.first);
+            if (!instance || property_value(*instance, "can_collide") == "false" ||
+                property_value(*instance, "CanCollide") == "false") continue;
+            const Transform transform = physics_->get_transform(pair.second);
+            const Vec3 half = size_half_extents(*instance);
+            for (auto& entry : players_) {
+                entry.second.controller.resolve_aabb(transform.position.x, transform.position.y,
+                    transform.position.z, half.x, half.y, half.z);
+            }
+        }
+        for (auto& entry : players_) {
+            entry.second.controller.step(simulation_step_, entry.second.input, spawn_y_);
+            // Resolve once more after movement so fast input cannot tunnel through
+            // thin static AABBs at the authoritative tick rate.
+            for (const auto& pair : bodies_) {
+                auto* instance = find_instance(document_, pair.first);
+                if (!instance || property_value(*instance, "can_collide") == "false" ||
+                    property_value(*instance, "CanCollide") == "false") continue;
+                const Transform transform = physics_->get_transform(pair.second);
+                const Vec3 half = size_half_extents(*instance);
+                entry.second.controller.resolve_aabb(transform.position.x, transform.position.y,
+                    transform.position.z, half.x, half.y, half.z);
+            }
+        }
+        if (server_scripts_ && server_scripts_->running() && !heartbeat_event_id_.empty()) {
+            const ScriptResult heartbeat = server_scripts_->fire_event(heartbeat_event_id_, simulation_step_);
+            if (!heartbeat.ok && !heartbeat.output.empty()) last_error_ = heartbeat.output;
+        }
+        simulation_accumulator_ -= simulation_step_;
+        ++simulatedSteps;
+        ++stats_.ticks;
+        if (stats_.ticks % 3 == 0) broadcast_state();
+    }
+
+    for (const auto& pair : bodies_) {
+        if (auto* instance = find_instance(document_, pair.first)) {
+            const auto transform = physics_->get_transform(pair.second);
+            instance->transform[12] = transform.position.x;
+            instance->transform[13] = transform.position.y;
+            instance->transform[14] = transform.position.z;
+        }
+    }
+
     const double duration = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tickStart).count();
     stats_.max_tick_time_ms = std::max(stats_.max_tick_time_ms, duration);
-    stats_.average_tick_time_ms += (duration - stats_.average_tick_time_ms) / static_cast<double>(stats_.ticks);
+    if (simulatedSteps > 0) {
+        const double sample = duration / static_cast<double>(simulatedSteps);
+        stats_.average_tick_time_ms += (sample - stats_.average_tick_time_ms) /
+            static_cast<double>(std::max<uint64_t>(1, stats_.ticks));
+    }
 }
 
 void DedicatedServer::send_welcome(PeerID peer) {
     if (!network_) return;
-    network_->send(peer, "{\"type\":\"welcome\",\"protocol\":1,\"tick_rate\":" + std::to_string(config_.tick_rate) + "}");
+    std::ostringstream out;
+    out << "{\"type\":\"welcome\",\"protocol\":2,\"tick_rate\":"
+        << config_.tick_rate << ",\"player_id\":" << peer << ",\"server_authoritative\":true}";
+    network_->send_on_channel(peer, out.str(), NetworkChannel::Control, true);
 }
 
-void DedicatedServer::process_message(PeerID peer, const std::string& message) {
+void DedicatedServer::process_message(PeerID peer, const std::string& message, NetworkChannel channel) {
     if (!network_) return;
     if (message.size() > 16u * 1024u) {
         ++stats_.rejected_messages;
@@ -210,6 +463,7 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message) {
         network_->kick(peer);
         const bool wasAuthenticated = authenticated_peers_.erase(peer) > 0;
         peer_rates_.erase(peer);
+        players_.erase(peer);
         if (wasAuthenticated && stats_.players_connected > 0) --stats_.players_connected;
         return;
     }
@@ -231,12 +485,19 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message) {
                 network_->kick(peer);
                 if (authenticated_peers_.erase(peer) > 0 && stats_.players_connected > 0) --stats_.players_connected;
                 peer_rates_.erase(peer);
+                players_.erase(peer);
             }
             return;
         }
     }
 
     if (!authenticated_peers_.count(peer)) {
+        if (channel != NetworkChannel::Control) {
+            ++stats_.rejected_messages;
+            network_->kick(peer);
+            peer_rates_.erase(peer);
+            return;
+        }
         const std::string type = json_string_field(message, "type");
         const std::string token = json_string_field(message, "token");
         if (type != "authenticate" || !constant_time_equal(token, config_.authentication_token)) {
@@ -245,6 +506,7 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message) {
             network_->send(peer, "{\"type\":\"authentication_failed\"}");
             network_->kick(peer);
             peer_rates_.erase(peer);
+            players_.erase(peer);
             return;
         }
         if (authenticated_peers_.size() >= static_cast<std::size_t>(config_.max_players)) {
@@ -252,17 +514,62 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message) {
             network_->send(peer, "{\"type\":\"rejected\",\"reason\":\"server_full\"}");
             network_->kick(peer);
             peer_rates_.erase(peer);
+            players_.erase(peer);
             return;
         }
         authenticated_peers_.insert(peer);
         ++stats_.players_connected;
+        PlayerRuntime player;
+        player.controller.respawn(spawn_x_, spawn_y_, spawn_z_);
+        players_.emplace(peer, std::move(player));
         send_welcome(peer);
         return;
     }
 
     const std::string type = json_string_field(message, "type");
-    if (type == "ping") {
-        network_->send(peer, "{\"type\":\"pong\",\"tick\":" + std::to_string(stats_.ticks) + "}");
+    if (type == "input") {
+        if (channel != NetworkChannel::Input || players_.find(peer) == players_.end()) {
+            ++stats_.rejected_messages;
+            return;
+        }
+        auto& player = players_.at(peer);
+        const uint32_t sequence = json_u32_field(message, "seq", 0);
+        if ((player.has_input_sequence && sequence <= player.last_input_sequence) || sequence == 0) {
+            ++stats_.rejected_messages;
+            return;
+        }
+        player.last_input_sequence = sequence;
+        player.has_input_sequence = true;
+        player.input.move_x = std::clamp(json_number_field(message, "move_x", 0.0f), -1.0f, 1.0f);
+        player.input.move_z = std::clamp(json_number_field(message, "move_z", 0.0f), -1.0f, 1.0f);
+        player.input.camera_yaw = std::clamp(json_number_field(message, "camera_yaw", 0.0f), -1000.0f, 1000.0f);
+        player.input.jump = json_bool_field(message, "jump", false);
+        player.input.sprint = json_bool_field(message, "sprint", false);
+    } else if (type == "chat") {
+        if (channel != NetworkChannel::Chat) {
+            ++stats_.rejected_messages;
+            return;
+        }
+        std::string body = json_string_field(message, "body");
+        if (body.size() > 512) {
+            ++stats_.rejected_messages;
+            network_->send_on_channel(peer, "{\"type\":\"chat_error\",\"reason\":\"message_too_long\"}", NetworkChannel::Chat, true);
+            return;
+        }
+        for (char& ch : body) {
+            if (ch == '\t') ch = ' ';
+            else if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+        }
+        const auto first = body.find_first_not_of(" \r\n\t");
+        if (first == std::string::npos) return;
+        const auto last = body.find_last_not_of(" \r\n\t");
+        body = body.substr(first, last - first + 1);
+        if (body.empty()) return;
+        const std::string payload = "{\"type\":\"chat\",\"sender_id\":" +
+            std::to_string(peer) + ",\"body\":\"" + json_escape(body) + "\"}";
+        network_->broadcast_on_channel(payload, NetworkChannel::Chat, true);
+    } else if (type == "ping") {
+        network_->send_on_channel(peer, "{\"type\":\"pong\",\"tick\":" + std::to_string(stats_.ticks) + "}", NetworkChannel::Control, true);
     } else if (type == "snapshot") {
         std::ostringstream out;
         out << "{\"type\":\"snapshot\",\"place\":\"" << json_escape(document_.name)
@@ -288,7 +595,7 @@ void DedicatedServer::broadcast_state() {
     if (!network_ || authenticated_peers_.empty()) return;
     std::ostringstream out;
     out.precision(6);
-    out << "{\"type\":\"state\",\"tick\":" << stats_.ticks << ",\"entities\":[";
+    out << "{\"type\":\"state\",\"protocol\":2,\"tick\":" << stats_.ticks << ",\"entities\":[";
     bool first = true;
     for (const auto& pair : bodies_) {
         const auto* instance = find_instance(document_, pair.first);
@@ -298,9 +605,20 @@ void DedicatedServer::broadcast_state() {
         out << "{\"id\":\"" << json_escape(instance->id) << "\",\"p\":["
             << instance->transform[12] << ',' << instance->transform[13] << ',' << instance->transform[14] << "]}";
     }
+    out << "],\"players\":[";
+    first = true;
+    for (const auto& entry : players_) {
+        const auto& motion = entry.second.controller.motion();
+        if (!first) out << ',';
+        first = false;
+        out << "{\"id\":" << entry.first << ",\"p\":["
+            << motion.x << ',' << motion.y << ',' << motion.z << "],\"v\":["
+            << motion.velocity_x << ',' << motion.velocity_y << ',' << motion.velocity_z
+            << "],\"state\":" << static_cast<int>(motion.state) << "}";
+    }
     out << "]}";
     const std::string payload = out.str();
-    for (const PeerID peer : authenticated_peers_) network_->send(peer, payload);
+    network_->broadcast_on_channel(payload, NetworkChannel::Snapshot, false);
 }
 
 void DedicatedServer::shutdown() {
@@ -313,10 +631,15 @@ void DedicatedServer::shutdown() {
             last_error_ = "server place persistence failed: " + error;
         }
     }
+    if (server_scripts_) { server_scripts_->stop(); server_scripts_.reset(); }
+    heartbeat_event_id_.clear();
+    stepped_event_id_.clear();
     if (network_) { network_->shutdown(); network_.reset(); }
     if (physics_) { physics_->shutdown(); physics_.reset(); }
     authenticated_peers_.clear();
     peer_rates_.clear();
+    players_.clear();
+    simulation_accumulator_ = 0.0f;
     bodies_.clear();
     stats_.physics_bodies = 0;
 }

@@ -9,7 +9,7 @@ using BodyID = uint64_t;
 constexpr BodyID kInvalidBody = 0;
 
 enum class BodyType  { Static, Dynamic };
-enum class ShapeType { Sphere, Box };
+enum class ShapeType { Sphere, Box, Capsule };
 
 struct Vec3 { float x = 0, y = 0, z = 0; };
 
@@ -29,12 +29,19 @@ struct RigidBodyDesc {
     float     restitution  = 0.2f;
     float     friction     = 0.5f;
     bool      use_gravity  = true;
+    // Capsule is aligned to the Y axis; half_height is the cylindrical section,
+    // excluding the hemispherical caps.
+    float     capsule_half_height = 0.5f;
+    float     linear_damping = 0.05f;
+    float     angular_damping = 0.05f;
+    float     gravity_scale = 1.0f;
 };
 
 struct PhysicsConfig {
     Vec3  gravity    {0, -9.81f, 0};
     float fixed_step = 1.0f / 60.0f;
     int   substeps   = 1;
+    int   max_catchup_steps = 8;
 };
 
 class PhysicsWorld {

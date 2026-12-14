@@ -2,6 +2,8 @@
 #include "formats/atpf.hpp"
 
 #include <filesystem>
+#include <fstream>
+#include <cstdint>
 #include <iostream>
 #include <string>
 
@@ -38,6 +40,29 @@ static bool check_roundtrip(const fs::path& path,
     return true;
 }
 
+
+static bool write_raw_atpf(const fs::path& path, const std::string& json) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write("ATPF", 4);
+    const uint32_t version = 1;
+    const uint32_t size = static_cast<uint32_t>(json.size());
+    for (uint32_t value : {version, size}) {
+        char bytes[4] = {static_cast<char>(value & 0xff), static_cast<char>((value >> 8) & 0xff),
+                         static_cast<char>((value >> 16) & 0xff), static_cast<char>((value >> 24) & 0xff)};
+        out.write(bytes, 4);
+    }
+    out.write(json.data(), static_cast<std::streamsize>(json.size()));
+    return static_cast<bool>(out);
+}
+
+static bool expect_atpf_rejected(const fs::path& path, const std::string& json) {
+    if (!write_raw_atpf(path, json)) return false;
+    altoria::ATDocument decoded;
+    std::string error;
+    return !altoria::read_atpf(path.string(), decoded, error) && !error.empty();
+}
+
 int main() {
     using namespace altoria;
     const fs::path dir = fs::temp_directory_path() / "altoria-studio-format-tests";
@@ -64,6 +89,36 @@ int main() {
     ok &= check_roundtrip(dir / "roundtrip.atml", write_atml, read_atml, document);
     ok &= check_roundtrip(dir / "roundtrip.atpm", write_atpm, read_atpm, document);
     ok &= check_roundtrip(dir / "roundtrip.atxm", write_atxm, read_atxm, document);
+
+    // Strict JSON parsing: duplicate keys, malformed numeric tokens and float
+    // overflow must not be silently accepted; valid UTF-16 surrogate pairs decode.
+    if (!expect_atpf_rejected(dir / "duplicate-key.atpf",
+            "{\"name\":\"a\",\"name\":\"b\",\"engine_version\":\"1\",\"instances\":[]}")) {
+        std::cerr << "ATPF parser accepted duplicate JSON object keys\n";
+        ok = false;
+    }
+    if (!expect_atpf_rejected(dir / "bad-number.atpf",
+            "{\"name\":\"a\",\"engine_version\":\"1\",\"platform_game_id\":1-2,\"instances\":[]}")) {
+        std::cerr << "ATPF parser accepted a malformed JSON number\n";
+        ok = false;
+    }
+    if (!expect_atpf_rejected(dir / "float-overflow.atpf",
+            "{\"name\":\"a\",\"engine_version\":\"1\",\"instances\":[{\"class\":\"Part\",\"name\":\"p\",\"transform\":[1e100,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]}")) {
+        std::cerr << "ATPF parser accepted a transform outside float range\n";
+        ok = false;
+    }
+    const std::string unicodeJson = "{\"name\":\"Rocket \\ud83d\\ude80\",\"engine_version\":\"1\",\"instances\":[]}";
+    if (!write_raw_atpf(dir / "unicode.atpf", unicodeJson)) {
+        ok = false;
+    } else {
+        ATDocument unicodeDoc;
+        std::string unicodeError;
+        if (!read_atpf((dir / "unicode.atpf").string(), unicodeDoc, unicodeError) ||
+            unicodeDoc.name != std::string("Rocket ") + "\xF0\x9F\x9A\x80") {
+            std::cerr << "ATPF parser failed valid UTF-16 surrogate pair decoding: " << unicodeError << '\n';
+            ok = false;
+        }
+    }
 
     // Hierarchy validation must reject broken references and cycles before writing.
     ATDocument invalid = document;

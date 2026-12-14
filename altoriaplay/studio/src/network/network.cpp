@@ -1,9 +1,13 @@
 #include "network/network.hpp"
+#include "network/protocol.hpp"
 #ifdef ALTORIA_HAS_ENET
 #include "network/enet_backend.hpp"
 #endif
 
 #include <cstring>
+#include <array>
+#include <algorithm>
+#include <cstdio>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +39,10 @@
 
 namespace altoria {
 namespace {
+
+constexpr std::size_t kMaxFrameBytes = netproto::kMaxPayloadBytes + netproto::kHeaderSize;
+constexpr std::size_t kMaxQueuedBytes = 32u * 1024u * 1024u;
+constexpr std::size_t kMaxTcpPeers = 60;
 
 bool wsa_init() {
 #ifdef _WIN32
@@ -69,7 +77,7 @@ bool would_block() {
 
 // Length-prefix framing: [ u32_be length ][ payload ]
 bool encode_frame(const std::string& msg, std::string& out) {
-    if (msg.size() > (16u * 1024u * 1024u)) return false;
+    if (msg.size() > kMaxFrameBytes) return false;
     out.resize(4 + msg.size());
     const uint32_t n = static_cast<uint32_t>(msg.size());
     out[0] = char((n >> 24) & 0xFF);
@@ -92,6 +100,9 @@ struct Conn {
     PeerID      id = 0;
     std::string rx;
     std::string tx;
+    uint32_t tx_sequence = 1;
+    std::array<uint32_t, static_cast<std::size_t>(NetworkChannel::Count)> rx_sequences{};
+    std::array<bool, static_cast<std::size_t>(NetworkChannel::Count)> rx_seen{};
 };
 
 // -------------------- Server --------------------
@@ -139,7 +150,8 @@ public:
             for (;;) {
                 socket_t fd = accept(listen_fd_, nullptr, nullptr);
                 if (fd == kInvalidSocket) break;
-                make_nonblocking(fd);
+                if (conns_.size() >= kMaxTcpPeers) { ALTORIA_CLOSE_SOCKET(fd); continue; }
+                if (!make_nonblocking(fd)) { ALTORIA_CLOSE_SOCKET(fd); continue; }
                 Conn c;
                 c.fd = fd;
                 c.id = next_peer_++;
@@ -168,7 +180,7 @@ public:
             }
 
             it->second.rx.append(buf, size_t(n));
-            if (it->second.rx.size() > (16u * 1024u * 1024u + 4u)) {
+            if (it->second.rx.size() > (kMaxFrameBytes + 4u)) {
                 out.push_back({NetworkEventType::Disconnected, it->second.id, {}});
                 ALTORIA_CLOSE_SOCKET(it->second.fd);
                 it = conns_.erase(it);
@@ -177,11 +189,29 @@ public:
             bool invalidFrame = false;
             while (it->second.rx.size() >= 4) {
                 const uint32_t len = decode_len(it->second.rx.data());
-                if (len > 16u * 1024u * 1024u) { invalidFrame = true; break; }
+                if (len > kMaxFrameBytes) { invalidFrame = true; break; }
                 if (it->second.rx.size() < 4 + len) break;
-                std::string msg = it->second.rx.substr(4, len);
+                std::string packet = it->second.rx.substr(4, len);
                 it->second.rx.erase(0, 4 + len);
-                out.push_back({NetworkEventType::Message, it->second.id, std::move(msg)});
+                std::string msg;
+                NetworkChannel channel = NetworkChannel::Control;
+                bool reliable = true;
+                uint32_t sequence = 0;
+                if (!netproto::decode(packet, msg, channel, reliable, sequence)) {
+                    invalidFrame = true;
+                    break;
+                }
+                if (sequence != 0) {
+                    const auto channelIndex = static_cast<std::size_t>(channel);
+                    if (channelIndex >= it->second.rx_sequences.size() ||
+                        (it->second.rx_seen[channelIndex] && sequence <= it->second.rx_sequences[channelIndex])) {
+                        invalidFrame = true;
+                        break;
+                    }
+                    it->second.rx_seen[channelIndex] = true;
+                    it->second.rx_sequences[channelIndex] = sequence;
+                }
+                out.push_back({NetworkEventType::Message, it->second.id, std::move(msg), channel, sequence});
             }
             if (invalidFrame) {
                 out.push_back({NetworkEventType::Disconnected, it->second.id, {}});
@@ -195,20 +225,43 @@ public:
     }
 
     void send(PeerID peer, const std::string& msg) override {
+        send_on_channel(peer, msg, NetworkChannel::Control, true);
+    }
+
+    void send_on_channel(PeerID peer, const std::string& msg,
+                         NetworkChannel channel, bool reliable) override {
         auto it = conns_.find(peer);
         if (it == conns_.end()) return;
-        std::string frame;
-        if (!encode_frame(msg, frame)) return;
+        std::string packet, frame;
+        if (!netproto::encode(msg, channel, reliable, it->second.tx_sequence++, packet) ||
+            !encode_frame(packet, frame)) return;
+        if (it->second.tx.size() + frame.size() > kMaxQueuedBytes) {
+            ALTORIA_CLOSE_SOCKET(it->second.fd);
+            conns_.erase(it);
+            return;
+        }
         it->second.tx.append(frame);
         flush_writes();
     }
 
     void broadcast(const std::string& msg, PeerID exclude) override {
-        std::string frame;
-        if (!encode_frame(msg, frame)) return;
-        for (auto& [id, c] : conns_) {
-            if (id == exclude) continue;
-            c.tx.append(frame);
+        broadcast_on_channel(msg, NetworkChannel::Control, true, exclude);
+    }
+
+    void broadcast_on_channel(const std::string& msg, NetworkChannel channel,
+                              bool reliable, PeerID exclude) override {
+        for (auto it = conns_.begin(); it != conns_.end();) {
+            if (it->first == exclude) { ++it; continue; }
+            std::string packet, frame;
+            const bool encoded = netproto::encode(msg, channel, reliable, it->second.tx_sequence++, packet) &&
+                                 encode_frame(packet, frame);
+            if (!encoded || it->second.tx.size() + frame.size() > kMaxQueuedBytes) {
+                ALTORIA_CLOSE_SOCKET(it->second.fd);
+                it = conns_.erase(it);
+                continue;
+            }
+            it->second.tx.append(frame);
+            ++it;
         }
         flush_writes();
     }
@@ -230,11 +283,17 @@ public:
 
 private:
     void flush_writes() {
-        for (auto& [id, c] : conns_) {
-            (void)id;
-            if (c.tx.empty()) continue;
-            const int sent = int(::send(c.fd, c.tx.data(), int(c.tx.size()), 0));
-            if (sent > 0) c.tx.erase(0, size_t(sent));
+        for (auto it = conns_.begin(); it != conns_.end();) {
+            auto& c = it->second;
+            if (c.tx.empty()) { ++it; continue; }
+#ifdef MSG_NOSIGNAL
+            const int sent = int(::send(c.fd, c.tx.data(), int(std::min(c.tx.size(), std::size_t(1u << 20))), MSG_NOSIGNAL));
+#else
+            const int sent = int(::send(c.fd, c.tx.data(), int(std::min(c.tx.size(), std::size_t(1u << 20))), 0));
+#endif
+            if (sent > 0) { c.tx.erase(0, size_t(sent)); ++it; }
+            else if (sent < 0 && would_block()) { ++it; }
+            else { ALTORIA_CLOSE_SOCKET(c.fd); it = conns_.erase(it); }
         }
     }
 
@@ -285,8 +344,12 @@ public:
         fd_set rd;
         FD_ZERO(&rd);
         FD_SET(fd_, &rd);
+        fd_set wr;
+        FD_ZERO(&wr);
+        if (!tx_.empty()) FD_SET(fd_, &wr);
         timeval tv{};
-        const int ready = select(int(fd_ + 1), &rd, nullptr, nullptr, &tv);
+        const int ready = select(int(fd_ + 1), &rd, &wr, nullptr, &tv);
+        if (ready > 0 && FD_ISSET(fd_, &wr)) flush_writes();
         if (ready <= 0) return;
         if (!FD_ISSET(fd_, &rd)) return;
 
@@ -305,43 +368,87 @@ public:
             return;
         }
         rx_.append(buf, size_t(n));
-        if (rx_.size() > (16u * 1024u * 1024u + 4u)) {
+        if (rx_.size() > (kMaxFrameBytes + 4u)) {
             shutdown();
             out.push_back({NetworkEventType::Disconnected, 0, {}});
             return;
         }
         while (rx_.size() >= 4) {
             const uint32_t len = decode_len(rx_.data());
-            if (len > 16u * 1024u * 1024u) {
+            if (len > kMaxFrameBytes) {
                 shutdown();
                 out.push_back({NetworkEventType::Disconnected, 0, {}});
                 return;
             }
             if (rx_.size() < 4 + len) break;
-            std::string msg = rx_.substr(4, len);
+            std::string packet = rx_.substr(4, len);
             rx_.erase(0, 4 + len);
-            out.push_back({NetworkEventType::Message, kInvalidPeer, std::move(msg)});
+            std::string msg;
+            NetworkChannel channel = NetworkChannel::Control;
+            bool reliable = true;
+            uint32_t sequence = 0;
+            if (!netproto::decode(packet, msg, channel, reliable, sequence)) {
+                shutdown();
+                out.push_back({NetworkEventType::Disconnected, kInvalidPeer, {}});
+                return;
+            }
+            if (sequence != 0) {
+                const auto channelIndex = static_cast<std::size_t>(channel);
+                if (channelIndex >= rx_sequences_.size() ||
+                    (rx_seen_[channelIndex] && sequence <= rx_sequences_[channelIndex])) {
+                    shutdown();
+                    out.push_back({NetworkEventType::Disconnected, kInvalidPeer, {}});
+                    return;
+                }
+                rx_seen_[channelIndex] = true;
+                rx_sequences_[channelIndex] = sequence;
+            }
+            out.push_back({NetworkEventType::Message, kInvalidPeer, std::move(msg), channel, sequence});
         }
     }
 
     void send(const std::string& msg) override {
+        send_on_channel(msg, NetworkChannel::Control, true);
+    }
+
+    void send_on_channel(const std::string& msg, NetworkChannel channel, bool reliable) override {
         if (fd_ == kInvalidSocket) return;
-        std::string frame;
-        if (!encode_frame(msg, frame)) return;
-        (void)::send(fd_, frame.data(), int(frame.size()), 0);
+        std::string packet, frame;
+        if (!netproto::encode(msg, channel, reliable, tx_sequence_++, packet) || !encode_frame(packet, frame)) return;
+        if (tx_.size() + frame.size() > kMaxQueuedBytes) { shutdown(); return; }
+        tx_.append(frame);
+        flush_writes();
     }
 
     void shutdown() override {
         if (fd_ != kInvalidSocket) { ALTORIA_CLOSE_SOCKET(fd_); fd_ = kInvalidSocket; }
         rx_.clear();
+        tx_.clear();
+        tx_sequence_ = 1;
+        rx_sequences_.fill(0);
+        rx_seen_.fill(false);
     }
 
     bool is_connected() const override { return fd_ != kInvalidSocket; }
     const char* backend_name() const override { return "TCP"; }
 
 private:
+    void flush_writes() {
+        if (fd_ == kInvalidSocket || tx_.empty()) return;
+#ifdef MSG_NOSIGNAL
+        const int sent = int(::send(fd_, tx_.data(), int(std::min(tx_.size(), std::size_t(1u << 20))), MSG_NOSIGNAL));
+#else
+        const int sent = int(::send(fd_, tx_.data(), int(std::min(tx_.size(), std::size_t(1u << 20))), 0));
+#endif
+        if (sent > 0) tx_.erase(0, size_t(sent));
+        else if (sent < 0 && !would_block()) shutdown();
+    }
     socket_t    fd_ = kInvalidSocket;
     std::string rx_;
+    std::string tx_;
+    uint32_t tx_sequence_ = 1;
+    std::array<uint32_t, static_cast<std::size_t>(NetworkChannel::Count)> rx_sequences_{};
+    std::array<bool, static_cast<std::size_t>(NetworkChannel::Count)> rx_seen_{};
 };
 
 } // namespace

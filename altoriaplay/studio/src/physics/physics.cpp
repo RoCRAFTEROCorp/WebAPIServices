@@ -19,19 +19,39 @@ class BuiltinPhysicsWorld final : public PhysicsWorld {
 public:
     bool init(const PhysicsConfig& cfg) override {
         cfg_ = cfg;
-        if (cfg_.fixed_step <= 0) cfg_.fixed_step = 1.0f / 60.0f;
-        if (cfg_.substeps   <= 0) cfg_.substeps   = 1;
+        if (!std::isfinite(cfg_.fixed_step) || cfg_.fixed_step <= 0.0f) cfg_.fixed_step = 1.0f / 60.0f;
+        cfg_.fixed_step = std::clamp(cfg_.fixed_step, 1.0f / 240.0f, 1.0f / 10.0f);
+        cfg_.substeps = std::clamp(cfg_.substeps, 1, 8);
+        cfg_.max_catchup_steps = std::clamp(cfg_.max_catchup_steps, 1, 16);
+        if (!std::isfinite(cfg_.gravity.x)) cfg_.gravity.x = 0.0f;
+        if (!std::isfinite(cfg_.gravity.y)) cfg_.gravity.y = -9.81f;
+        if (!std::isfinite(cfg_.gravity.z)) cfg_.gravity.z = 0.0f;
+        accumulator_ = 0.0f;
         return true;
     }
 
     BodyID add_body(const RigidBodyDesc& desc) override {
         Body b;
-        b.id        = next_id_++;
-        b.desc      = desc;
-        b.position  = desc.position;
-        b.velocity  = {0, 0, 0};
+        if (!std::isfinite(desc.position.x) || !std::isfinite(desc.position.y) ||
+            !std::isfinite(desc.position.z)) return kInvalidBody;
+        b.id = next_id_++;
+        b.desc = desc;
+        b.desc.mass = std::isfinite(desc.mass) ? std::clamp(desc.mass, 0.001f, 1000000.0f) : 1.0f;
+        b.desc.radius = std::isfinite(desc.radius) ? std::clamp(desc.radius, 0.01f, 10000.0f) : 0.5f;
+        b.desc.capsule_half_height = std::isfinite(desc.capsule_half_height)
+            ? std::clamp(desc.capsule_half_height, 0.0f, 10000.0f) : 0.5f;
+        b.desc.half_extents.x = std::isfinite(desc.half_extents.x) ? std::clamp(std::fabs(desc.half_extents.x), 0.01f, 10000.0f) : 0.5f;
+        b.desc.half_extents.y = std::isfinite(desc.half_extents.y) ? std::clamp(std::fabs(desc.half_extents.y), 0.01f, 10000.0f) : 0.5f;
+        b.desc.half_extents.z = std::isfinite(desc.half_extents.z) ? std::clamp(std::fabs(desc.half_extents.z), 0.01f, 10000.0f) : 0.5f;
+        b.desc.restitution = std::isfinite(desc.restitution) ? std::clamp(desc.restitution, 0.0f, 1.0f) : 0.2f;
+        b.desc.friction = std::isfinite(desc.friction) ? std::clamp(desc.friction, 0.0f, 1.0f) : 0.5f;
+        b.desc.linear_damping = std::isfinite(desc.linear_damping) ? std::clamp(desc.linear_damping, 0.0f, 20.0f) : 0.05f;
+        b.desc.angular_damping = std::isfinite(desc.angular_damping) ? std::clamp(desc.angular_damping, 0.0f, 20.0f) : 0.05f;
+        b.desc.gravity_scale = std::isfinite(desc.gravity_scale) ? std::clamp(desc.gravity_scale, -10.0f, 10.0f) : 1.0f;
+        b.position = desc.position;
+        b.velocity = {0, 0, 0};
         b.is_static = (desc.type == BodyType::Static);
-        b.inv_mass  = b.is_static ? 0.0f : (desc.mass > 0.0f ? 1.0f / desc.mass : 0.0f);
+        b.inv_mass = b.is_static ? 0.0f : 1.0f / b.desc.mass;
         bodies_[b.id] = b;
         return b.id;
     }
@@ -39,9 +59,16 @@ public:
     void remove_body(BodyID id) override { bodies_.erase(id); }
 
     void step(float dt) override {
-        if (dt <= 0) return;
-        const float h = dt / static_cast<float>(cfg_.substeps);
-        for (int i = 0; i < cfg_.substeps; ++i) step_once(h);
+        if (!std::isfinite(dt) || dt <= 0.0f) return;
+        accumulator_ = std::min(accumulator_ + std::min(dt, 0.25f),
+                                cfg_.fixed_step * static_cast<float>(cfg_.max_catchup_steps));
+        int steps = 0;
+        while (accumulator_ >= cfg_.fixed_step && steps < cfg_.max_catchup_steps) {
+            const float h = cfg_.fixed_step / static_cast<float>(cfg_.substeps);
+            for (int i = 0; i < cfg_.substeps; ++i) step_once(h);
+            accumulator_ -= cfg_.fixed_step;
+            ++steps;
+        }
     }
 
     Transform get_transform(BodyID id) const override {
@@ -62,7 +89,7 @@ public:
 
     size_t      body_count()   const override { return bodies_.size(); }
     const char* backend_name() const override { return "Built-in"; }
-    void        shutdown()           override { bodies_.clear(); }
+    void        shutdown()           override { bodies_.clear(); accumulator_ = 0.0f; }
 
 private:
     void step_once(float h) {
@@ -71,13 +98,14 @@ private:
             (void)id;
             if (b.is_static) continue;
             if (b.desc.use_gravity) {
-                b.velocity.x += cfg_.gravity.x * h;
-                b.velocity.y += cfg_.gravity.y * h;
-                b.velocity.z += cfg_.gravity.z * h;
+                b.velocity.x += cfg_.gravity.x * b.desc.gravity_scale * h;
+                b.velocity.y += cfg_.gravity.y * b.desc.gravity_scale * h;
+                b.velocity.z += cfg_.gravity.z * b.desc.gravity_scale * h;
             }
-            // light horizontal damping
-            b.velocity.x *= 0.99f;
-            b.velocity.z *= 0.99f;
+            const float damping = std::exp(-b.desc.linear_damping * h);
+            b.velocity.x *= damping;
+            b.velocity.y *= damping;
+            b.velocity.z *= damping;
 
             b.position.x += b.velocity.x * h;
             b.position.y += b.velocity.y * h;
@@ -88,9 +116,9 @@ private:
         for (auto& [id, b] : bodies_) {
             (void)id;
             if (b.is_static) continue;
-            const float rest_y = (b.desc.shape == ShapeType::Sphere)
-                               ? b.desc.radius
-                               : b.desc.half_extents.y;
+            const float rest_y = b.desc.shape == ShapeType::Sphere ? b.desc.radius
+                : b.desc.shape == ShapeType::Capsule ? b.desc.radius + b.desc.capsule_half_height
+                : b.desc.half_extents.y;
             if (b.position.y < rest_y) {
                 b.position.y = rest_y;
                 if (b.velocity.y < 0) {
@@ -118,6 +146,10 @@ private:
         if (body.desc.shape == ShapeType::Sphere) {
             const float radius = std::max(0.01f, body.desc.radius);
             return {radius, radius, radius};
+        }
+        if (body.desc.shape == ShapeType::Capsule) {
+            const float radius = std::max(0.01f, body.desc.radius);
+            return {radius, radius + std::max(0.0f, body.desc.capsule_half_height), radius};
         }
         return {std::max(0.01f, body.desc.half_extents.x),
                 std::max(0.01f, body.desc.half_extents.y),
@@ -159,6 +191,7 @@ private:
     }
 
     PhysicsConfig cfg_{};
+    float accumulator_ = 0.0f;
     BodyID next_id_ = 1;
     std::unordered_map<BodyID, Body> bodies_;
 };

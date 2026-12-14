@@ -176,6 +176,28 @@ public:
         format.setDepthBufferSize(24);
         format.setStencilBufferSize(8);
         setFormat(format);
+        cameraTimer_.setInterval(16);
+        QObject::connect(&cameraTimer_, &QTimer::timeout, this, [this] {
+            constexpr float dt = 1.0f / 60.0f;
+            const float zoomAlpha = 1.0f - std::exp(-12.0f * dt);
+            zoom_ += (targetZoom_ - zoom_) * zoomAlpha;
+            const QVector3D right(std::cos(cameraYaw_), 0.0f, -std::sin(cameraYaw_));
+            const QVector3D forward(-std::sin(cameraYaw_), 0.0f, -std::cos(cameraYaw_));
+            const QVector3D cameraUp(-std::sin(cameraYaw_) * std::sin(cameraElevation_),
+                                     std::cos(cameraElevation_),
+                                     -std::cos(cameraYaw_) * std::sin(cameraElevation_));
+            const float speed = std::clamp(cameraDistance() * 0.9f, 4.0f, 120.0f) * dt;
+            QVector3D movement;
+            if (cameraMoveKeys_.contains(Qt::Key_W)) movement += forward;
+            if (cameraMoveKeys_.contains(Qt::Key_S)) movement -= forward;
+            if (cameraMoveKeys_.contains(Qt::Key_D)) movement += right;
+            if (cameraMoveKeys_.contains(Qt::Key_A)) movement -= right;
+            if (cameraMoveKeys_.contains(Qt::Key_E)) movement += cameraUp;
+            if (cameraMoveKeys_.contains(Qt::Key_Q)) movement -= cameraUp;
+            if (movement.lengthSquared() > 0.0f) cameraTarget_ += movement.normalized() * speed;
+            if (!cameraMoveKeys_.isEmpty() || std::abs(targetZoom_ - zoom_) > 0.0005f) update();
+        });
+        cameraTimer_.start();
     }
 
     ~SceneViewport() override {
@@ -420,7 +442,7 @@ void main() {
     }
 
     void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::RightButton) { orbiting_ = true; lastMouse_ = event->position(); event->accept(); return; }
+        if (event->button() == Qt::RightButton) { orbiting_ = true; lastMouse_ = event->position(); setCursor(Qt::BlankCursor); event->accept(); return; }
         if (event->button() == Qt::MiddleButton) { panning_ = true; lastMouse_ = event->position(); event->accept(); return; }
         if (event->button() != Qt::LeftButton || !document_) { QOpenGLWidget::mousePressEvent(event); return; }
         const QPointF point = event->position();
@@ -486,15 +508,18 @@ void main() {
             lastMouse_ = now; update(); event->accept(); return;
         }
         if (orbiting_) {
-            cameraYaw_ += static_cast<float>(delta.x()) * 0.008f;
-            cameraElevation_ = std::clamp(cameraElevation_ - static_cast<float>(delta.y()) * 0.006f, 0.08f, 1.48f);
+            cameraYaw_ = std::remainder(cameraYaw_ + static_cast<float>(delta.x()) * 0.0065f, 6.28318530718f);
+            cameraElevation_ = std::clamp(cameraElevation_ - static_cast<float>(delta.y()) * 0.0055f, 0.06f, 1.50f);
             lastMouse_ = now; update(); return;
         }
         if (panning_) {
             const float unitsPerPixel = cameraDistance() * 0.0018f;
             const QVector3D right(std::cos(cameraYaw_), 0, -std::sin(cameraYaw_));
+            const QVector3D cameraUp(-std::sin(cameraYaw_) * std::sin(cameraElevation_),
+                                     std::cos(cameraElevation_),
+                                     -std::cos(cameraYaw_) * std::sin(cameraElevation_));
             cameraTarget_ += right * static_cast<float>(-delta.x() * unitsPerPixel);
-            cameraTarget_ += QVector3D(0, 1, 0) * static_cast<float>(delta.y() * unitsPerPixel);
+            cameraTarget_ += cameraUp * static_cast<float>(delta.y() * unitsPerPixel);
             lastMouse_ = now; update(); return;
         }
         if (dragging_ && document_) {
@@ -578,17 +603,29 @@ void main() {
             dragging_ = false; activeAxis_ = -1;
             if (brushStroke_) { brushStroke_ = false; if (onTerrainStrokeEnd) onTerrainStrokeEnd(); }
         }
-        if (event->button() == Qt::RightButton) orbiting_ = false;
+        if (event->button() == Qt::RightButton) { orbiting_ = false; unsetCursor(); }
         if (event->button() == Qt::MiddleButton) panning_ = false;
         QOpenGLWidget::mouseReleaseEvent(event);
     }
 
     void wheelEvent(QWheelEvent* event) override {
-        zoom_ = std::clamp(zoom_ * (event->angleDelta().y() > 0 ? 1.12f : 0.89f), 0.12f, 12.0f);
-        update(); event->accept();
+        const float notches = static_cast<float>(event->angleDelta().y()) / 120.0f;
+        targetZoom_ = std::clamp(targetZoom_ * std::pow(1.12f, notches), 0.12f, 12.0f);
+        event->accept();
     }
 
     void keyPressEvent(QKeyEvent* event) override {
+        const int key = event->key();
+        if ((event->modifiers() & Qt::AltModifier) &&
+            (key == Qt::Key_W || key == Qt::Key_A || key == Qt::Key_S || key == Qt::Key_D ||
+             key == Qt::Key_Q || key == Qt::Key_E)) {
+            cameraMoveKeys_.insert(key); event->accept(); return;
+        }
+        if (key == Qt::Key_F && !selectedIds_.empty()) {
+            cameraTarget_ = selectionPivot();
+            targetZoom_ = std::clamp(42.0f / std::max(3.0f, cameraDistance() * 0.65f), 0.12f, 12.0f);
+            event->accept(); update(); return;
+        }
         if (event->key() == Qt::Key_1) setTool(Tool::Select);
         else if (event->key() == Qt::Key_2) setTool(Tool::Move);
         else if (event->key() == Qt::Key_3) setTool(Tool::Rotate);
@@ -602,6 +639,7 @@ void main() {
     }
 
     void keyReleaseEvent(QKeyEvent* event) override {
+        if (cameraMoveKeys_.remove(event->key()) > 0) { event->accept(); return; }
         if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
             event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
             event->key() == Qt::Key_Space || event->key() == Qt::Key_H ||
@@ -996,10 +1034,13 @@ private:
     bool orbiting_ = false;
     bool panning_ = false;
     float zoom_ = 1.0f;
+    float targetZoom_ = 1.0f;
     float cameraYaw_ = 0.75f;
     float cameraElevation_ = 0.68f;
     QVector3D cameraTarget_{0, 0, 0};
     QPointF lastMouse_;
+    QSet<int> cameraMoveKeys_;
+    QTimer cameraTimer_;
 };
 
 StudioWindow::~StudioWindow() {

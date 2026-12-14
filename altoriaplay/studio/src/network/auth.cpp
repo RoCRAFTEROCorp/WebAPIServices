@@ -207,4 +207,51 @@ bool clear_studio_token(std::string&e){
  if(system("secret-tool clear application AltoriaPlay attribute session >/dev/null 2>&1")){e="Secret Service delete failed";return false;}return true;
 #endif
 }
+
+// Player credentials use a separate keyring entry so logging in to Player does
+// not replace the independently managed Studio session.
+bool save_player_token(const std::string& token, std::string& error) {
+ if (token.empty()) { error = "empty token"; return false; }
+#ifdef _WIN32
+ CREDENTIALA credential{}; credential.Type=CRED_TYPE_GENERIC;
+ credential.TargetName=(LPSTR)"AltoriaPlay.Player.Session";
+ credential.CredentialBlob=(LPBYTE)token.data();
+ credential.CredentialBlobSize=(DWORD)token.size(); credential.Persist=CRED_PERSIST_LOCAL_MACHINE;
+ credential.UserName=(LPSTR)"AltoriaPlay";
+ if(!CredWriteA(&credential,0)){error="Credential Manager write failed";return false;} return true;
+#elif defined(__APPLE__)
+ std::string command="security add-generic-password -U -a AltoriaPlay -s AltoriaPlay.Player.Session -w "+shell_quote(token)+" >/dev/null 2>&1";
+ if(system(command.c_str())){error="Keychain write failed";return false;} return true;
+#else
+ std::string command="printf '%s' "+shell_quote(token)+" | secret-tool store --label='AltoriaPlay Player' application AltoriaPlay attribute player_session >/dev/null 2>&1";
+ if(system(command.c_str())){error="Secret Service unavailable; install secret-tool";return false;} return true;
+#endif
+}
+std::string load_player_token() {
+#ifdef _WIN32
+ PCREDENTIALA credential=nullptr;
+ if(!CredReadA("AltoriaPlay.Player.Session",CRED_TYPE_GENERIC,0,&credential))return {};
+ std::string token(reinterpret_cast<const char*>(credential->CredentialBlob), static_cast<size_t>(credential->CredentialBlobSize));
+ CredFree(credential); return token;
+#else
+ FILE* file=nullptr;
+ #ifdef __APPLE__
+ file=popen("security find-generic-password -a AltoriaPlay -s AltoriaPlay.Player.Session -w 2>/dev/null","r");
+ #else
+ file=popen("secret-tool lookup application AltoriaPlay attribute player_session 2>/dev/null","r");
+ #endif
+ if(!file)return {};
+ char buffer[8192]; std::string token; while(fgets(buffer,sizeof buffer,file))token+=buffer; pclose(file);
+ while(!token.empty()&&(token.back()=='\n'||token.back()=='\r'))token.pop_back(); return token;
+#endif
+}
+bool clear_player_token(std::string& error) {
+#ifdef _WIN32
+ if(!CredDeleteA("AltoriaPlay.Player.Session",CRED_TYPE_GENERIC,0)&&GetLastError()!=ERROR_NOT_FOUND){error="Credential Manager delete failed";return false;} return true;
+#elif defined(__APPLE__)
+ if(system("security delete-generic-password -a AltoriaPlay -s AltoriaPlay.Player.Session >/dev/null 2>&1")){error="Keychain delete failed";return false;} return true;
+#else
+ if(system("secret-tool clear application AltoriaPlay attribute player_session >/dev/null 2>&1")){error="Secret Service delete failed";return false;} return true;
+#endif
+}
 }

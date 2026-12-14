@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
@@ -85,13 +86,26 @@ public:
         d.half_extents.z = std::isfinite(d.half_extents.z) ? std::clamp(std::fabs(d.half_extents.z), 0.01f, 10000.0f) : 0.5f;
         d.restitution = std::isfinite(d.restitution) ? std::clamp(d.restitution, 0.0f, 1.0f) : 0.2f;
         d.friction = std::isfinite(d.friction) ? std::clamp(d.friction, 0.0f, 1.0f) : 0.5f;
+        d.capsule_half_height = std::isfinite(d.capsule_half_height) ? std::clamp(d.capsule_half_height, 0.0f, 10000.0f) : 0.5f;
+        d.linear_damping = std::isfinite(d.linear_damping) ? std::clamp(d.linear_damping, 0.0f, 20.0f) : 0.05f;
+        d.angular_damping = std::isfinite(d.angular_damping) ? std::clamp(d.angular_damping, 0.0f, 20.0f) : 0.05f;
+        d.gravity_scale = std::isfinite(d.gravity_scale) ? std::clamp(d.gravity_scale, -10.0f, 10.0f) : 1.0f;
         JPH::ShapeRefC shape;
         if (d.shape == ShapeType::Sphere) {
-            JPH::SphereShapeSettings s(d.radius);
-            shape = s.Create().Get();
+            JPH::SphereShapeSettings settings(d.radius);
+            auto result = settings.Create();
+            if (result.HasError()) return kInvalidBody;
+            shape = result.Get();
+        } else if (d.shape == ShapeType::Capsule) {
+            JPH::CapsuleShapeSettings settings(d.capsule_half_height, d.radius);
+            auto result = settings.Create();
+            if (result.HasError()) return kInvalidBody;
+            shape = result.Get();
         } else {
-            JPH::BoxShapeSettings s(JPH::Vec3(d.half_extents.x, d.half_extents.y, d.half_extents.z));
-            shape = s.Create().Get();
+            JPH::BoxShapeSettings settings(JPH::Vec3(d.half_extents.x, d.half_extents.y, d.half_extents.z));
+            auto result = settings.Create();
+            if (result.HasError()) return kInvalidBody;
+            shape = result.Get();
         }
         const JPH::EMotionType mt = (d.type == BodyType::Static) ? JPH::EMotionType::Static
                                                                  : JPH::EMotionType::Dynamic;
@@ -100,7 +114,9 @@ public:
                                       JPH::Quat::sIdentity(), mt, layer);
         bcs.mRestitution = d.restitution;
         bcs.mFriction = d.friction;
-        bcs.mGravityFactor = d.use_gravity ? 1.0f : 0.0f;
+        bcs.mGravityFactor = d.use_gravity ? d.gravity_scale : 0.0f;
+        bcs.mLinearDamping = d.linear_damping;
+        bcs.mAngularDamping = d.angular_damping;
         if (mt == JPH::EMotionType::Dynamic) {
             bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
             bcs.mMassPropertiesOverride.mMass = d.mass;

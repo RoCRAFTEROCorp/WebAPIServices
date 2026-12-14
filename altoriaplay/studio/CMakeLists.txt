@@ -7,7 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(ALTORIA_BUILD_GUI "Build the Qt 6 desktop Studio" ON)
 option(ALTORIA_REQUIRE_QT6 "Fail configuration if Qt 6 is unavailable" OFF)
-option(ALTORIA_ENABLE_LUAU "Fetch and embed the official Luau VM in the GUI Studio" ON)
+option(ALTORIA_BUILD_PLAYER "Build the standalone AltoriaPlay Player when Qt 6 is available" ON)
+option(ALTORIA_ENABLE_LUAU "Fetch and embed the official Luau VM in Studio, Player and the dedicated server" ON)
 option(ALTORIA_USE_VULKAN "Build optional Vulkan backend" ON)
 option(ALTORIA_USE_OPENGL "Build optional OpenGL backend" ON)
 option(ALTORIA_BUILD_TESTS "Build Studio format and DataModel tests" ON)
@@ -90,8 +91,10 @@ add_library(altoria_studio_core STATIC
     src/tools/editor.cpp
     src/formats/atpf.cpp
     src/publish/publisher.cpp
+    src/render/renderer_factory.cpp
     src/physics/physics.cpp
     src/network/network.cpp
+    src/network/protocol.cpp
     src/network/asset_client.cpp
     src/network/auth.cpp
     src/engine/editor_features.cpp
@@ -148,13 +151,26 @@ else()
     message(STATUS "Altoria: Jolt Physics not found; built-in physics remains available")
 endif()
 
-if(PkgConfig_FOUND)
-    pkg_check_modules(ENET QUIET enet)
+# Prefer native package-manager targets (notably vcpkg on Windows), then
+# fall back to pkg-config for system ENet installations.
+set(ALTORIA_ENET_TARGET "")
+find_package(ENet CONFIG QUIET)
+if(TARGET ENet::ENet)
+    set(ALTORIA_ENET_TARGET ENet::ENet)
+elseif(TARGET unofficial::enet::enet)
+    set(ALTORIA_ENET_TARGET unofficial::enet::enet)
+elseif(TARGET enet)
+    set(ALTORIA_ENET_TARGET enet)
+elseif(PkgConfig_FOUND)
+    pkg_check_modules(ENET QUIET IMPORTED_TARGET enet)
+    if(TARGET PkgConfig::ENET)
+        set(ALTORIA_ENET_TARGET PkgConfig::ENET)
+    endif()
 endif()
-if(ENET_FOUND)
+if(ALTORIA_ENET_TARGET)
     target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_ENET=1)
-    target_include_directories(altoria_studio_core PRIVATE ${ENET_INCLUDE_DIRS})
-    target_link_libraries(altoria_studio_core PUBLIC ${ENET_LIBRARIES})
+    target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_ENET_TARGET})
+    message(STATUS "Altoria: ENet transport enabled")
 else()
     message(STATUS "Altoria: ENet not found; built-in TCP networking remains available")
 endif()
@@ -185,10 +201,10 @@ if(ALTORIA_BUILD_GUI)
     endif()
 endif()
 
-# Luau is the official open-source Luau compiler/VM, pinned to a release tag.
-# Fetch it only for the GUI app, so headless CI and Linux CLI builds do not need
-# to download the scripting dependency.
-if(ALTORIA_QT6_FOUND AND ALTORIA_ENABLE_LUAU)
+# Luau is shared by Studio, Player and the headless dedicated server. Fetch it
+# independently of Qt so a production server can execute server Script instances
+# without installing the desktop editor. Offline/minimal builds may disable it.
+if(ALTORIA_ENABLE_LUAU)
     include(FetchContent)
     set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
     set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -213,7 +229,7 @@ if(ALTORIA_QT6_FOUND AND ALTORIA_ENABLE_LUAU)
     target_link_libraries(altoria_studio_core PUBLIC Luau.Compiler Luau.VM)
 else()
     target_sources(altoria_studio_core PRIVATE src/scripting/luau_runtime.cpp)
-    message(STATUS "Altoria: Luau VM is not embedded in this build (requires Qt GUI + ALTORIA_ENABLE_LUAU=ON).")
+    message(STATUS "Altoria: Luau VM disabled; server and client script execution will be unavailable.")
 endif()
 
 # Keep the CLI commands for automation/developers, separate from the desktop UI.
@@ -238,6 +254,15 @@ if(ALTORIA_QT6_FOUND)
         target_compile_definitions(altoria-studio PRIVATE ALTORIA_HAS_QT_MULTIMEDIA=1)
     endif()
     target_compile_definitions(altoria-studio PRIVATE ALTORIA_STUDIO_GUI=1)
+
+    if(ALTORIA_BUILD_PLAYER)
+        qt_add_executable(altoria-player
+            src/player/main.cpp
+            src/network/platform_client.cpp)
+        target_include_directories(altoria-player PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(altoria-player PRIVATE altoria_studio_core Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets)
+        target_compile_definitions(altoria-player PRIVATE ALTORIA_PLAYER_APP=1)
+    endif()
 else()
     # Preserve the historical target name for builds without Qt, but be clear
     # that it is the CLI utility and not the interactive Studio application.
@@ -256,8 +281,14 @@ function(altoria_copy_settings_after_build target_name)
 endfunction()
 altoria_copy_settings_after_build(altoria-studio)
 altoria_copy_settings_after_build(altoria-studio-cli)
+if(TARGET altoria-player)
+    altoria_copy_settings_after_build(altoria-player)
+endif()
 
 install(TARGETS altoria-studio altoria-studio-cli altoria-game-server RUNTIME DESTINATION .)
+if(TARGET altoria-player)
+    install(TARGETS altoria-player RUNTIME DESTINATION .)
+endif()
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/BaseSettings.xml" DESTINATION .)
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/STUDIO_ROADMAP.md"
@@ -277,5 +308,8 @@ if(ALTORIA_BUILD_TESTS)
         add_executable(altoria-studio-roadmap-tests tests/roadmap_features.cpp)
         target_link_libraries(altoria-studio-roadmap-tests PRIVATE altoria_studio_core)
         add_test(NAME altoria-studio-roadmap-features COMMAND altoria-studio-roadmap-tests)
+        add_executable(altoria-studio-network-tests tests/network_protocol.cpp)
+        target_link_libraries(altoria-studio-network-tests PRIVATE altoria_studio_core)
+        add_test(NAME altoria-studio-network-protocol COMMAND altoria-studio-network-tests)
     endif()
 endif()

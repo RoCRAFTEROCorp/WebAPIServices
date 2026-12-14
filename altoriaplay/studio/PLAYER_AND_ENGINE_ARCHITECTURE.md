@@ -1,9 +1,10 @@
 # AltoriaPlay Player and engine modernization architecture
 
 This document defines the implementation boundary for the standalone Player and
-the next Studio/server rewrite. It deliberately distinguishes working code from
-planned systems: the current repository does not yet contain a packaged Player,
-a production replication protocol, or a complete Vulkan renderer.
+the Studio/server rewrite. The repository now contains a Qt Player source target
+and a versioned transport foundation, but not a packaged release, production
+replication protocol, or complete Vulkan viewport renderer. See
+`SEVEN_PHASE_IMPLEMENTATION_REPORT.md` for the precise status of this delivery.
 
 ## Product boundaries
 
@@ -26,11 +27,12 @@ a production replication protocol, or a complete Vulkan renderer.
 2. Player loads `/auth/me`, `/games`, and the selected game's metadata.
 3. Player downloads the published ATPF and verifies its header, document
    structure and content digest before loading it.
-4. Player requests a join ticket from the hosting/control-plane API. The current
-   repository does not yet define this endpoint; do not send the long-lived
-   bearer token to a game server as a substitute.
-5. The client connects using a short-lived, game-scoped ticket and negotiates
-   protocol version, capabilities and content build.
+4. The current Go API documentation does not define a join-ticket endpoint.
+   The current Player asks the user for a separate server access token; the
+   account bearer token is never forwarded to the game server. A signed,
+   short-lived matchmaking ticket remains a required platform/backend feature.
+5. The client connects using the separate server credential. Full capability
+   negotiation and content-build negotiation remain future protocol work.
 6. After a successful join, Player starts
    `POST /presence/sessions/games/{game_id}/start`, heartbeats the returned
    session every 15 seconds, and ends it on orderly exit.
@@ -40,19 +42,14 @@ a production replication protocol, or a complete Vulkan renderer.
 
 ## Transport protocol v2
 
-The existing transport uses TCP length-prefix framing and has an optional ENet
-backend. The receive path now rejects frames larger than the existing 16 MiB
-protocol limit and bounds buffered incomplete input to one maximum frame plus
-its four-byte header.
-
-The next protocol revision should use an explicit binary envelope:
-
-- magic and protocol major/minor;
-- message type and channel;
-- flags (reliable, compressed, encrypted);
-- monotonically increasing sequence number;
-- payload length and bounded payload;
-- optional acknowledgement/window metadata.
+The transport now wraps application payloads in the ATN2 binary envelope for
+new messages and retains TCP length-prefix framing. The envelope contains magic,
+protocol major, channel, reliability flags, sequence number and bounded payload
+length (maximum 16 MiB). The decoder can accept legacy frames where configured.
+The TCP path bounds incomplete receive buffers and the ENet adapter maps the
+five logical channels to actual ENet channels, reliability modes and per-channel
+sequence counters. Capability negotiation, compression, cryptographic
+protection, acknowledgements and send-window metadata remain future work.
 
 Recommended ENet channels:
 - 0: reliable ordered control, authentication and scene lifecycle;
@@ -89,20 +86,20 @@ parameters, applies the configured gravity factor and mass, and advances through
 a bounded fixed-step accumulator. The built-in solver remains a deterministic
 development fallback only; it is not feature-equivalent to Jolt.
 
-The next physics milestone is a character controller using a capsule shape,
-swept movement, slope limits, step offset, ground probing, jump buffering,
-coyote time, and explicit grounded/falling/swimming/climbing states. Do not
-implement player movement by directly editing a rigid body's transform.
+The shared controller now includes acceleration, air control, sprint, jump
+buffering, coyote time, gravity and a conservative AABB collision resolver. The
+Jolt body adapter supports capsules and damping properties. This is still a
+foundation: swept capsule movement, slope/step handling, robust ground probing
+and the full grounded/falling/swimming/climbing state model remain future work.
 
 ## Rendering
 
 Keep the Qt/OpenGL editor viewport as the compatibility path while the renderer
-API is expanded. The existing Vulkan backend is only an instance/device probe,
-not a complete renderer. A production Vulkan backend requires a window surface,
-swapchain, command pools/buffers, synchronization, render passes or dynamic
-rendering, descriptor/resource lifetime management, shader pipeline, depth
-buffer, resize/recreation and device-loss handling. Build it incrementally and
-keep a feature-capability table so Studio does not select an incomplete backend.
+API is expanded. The Vulkan backend now creates a device, graphics queue,
+command resources, synchronization, an RGBA8 off-screen image, render pass and
+framebuffer. It still has no window surface/swapchain, mesh pipeline, shader
+materials, depth buffer, presentation or Qt viewport integration. Studio's
+interactive viewport continues to use Qt/OpenGL.
 
 ## Platform social integration added in this revision
 
@@ -131,3 +128,16 @@ not assume a returned reply means the operation succeeded.
   visual tests pass on supported GPU/driver combinations.
 - The API contract is versioned; any join-ticket or matchmaking endpoint is
   implemented in Go before Player depends on it.
+
+
+## Implemented code status
+
+The repository includes `altoria-player` as a Qt source target, separate client
+LocalScript and dedicated-server Script execution contexts, a basic client
+viewport/session, server-side movement input simulation, chat relay, and the
+ATN2 channel envelope. These are implementation foundations; they do not imply
+full DataModel replication, Roblox API parity, secure matchmaking, production
+anti-cheat, full Jolt character-controller behavior or full Vulkan presentation.
+The reproducible headless build and its four CTest suites pass. Optional GUI and
+third-party backends must be compiled and integration-tested on machines with
+their SDKs installed.

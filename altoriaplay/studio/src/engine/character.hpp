@@ -7,15 +7,31 @@
 
 namespace altoria::engine {
 
-enum class HumanoidState { Idle, Running, Jumping, Falling, Dead };
-struct CharacterInput { float move_x=0.0f, move_z=0.0f; bool jump=false; };
-struct CharacterMotion { float x=0.0f,y=0.0f,z=0.0f; float vertical_velocity=0.0f; bool grounded=true; HumanoidState state=HumanoidState::Idle; };
+enum class HumanoidState { Idle, Running, Jumping, Falling, Swimming, Climbing, Dead };
+struct CharacterInput {
+    float move_x = 0.0f;
+    float move_z = 0.0f;
+    float camera_yaw = 0.0f;
+    bool jump = false;
+    bool sprint = false;
+};
+struct CharacterMotion {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float velocity_x = 0.0f, velocity_y = 0.0f, velocity_z = 0.0f;
+    float vertical_velocity = 0.0f; // Compatibility alias for velocity_y.
+    bool grounded = true;
+    HumanoidState state = HumanoidState::Idle;
+};
 
 class CharacterController {
 public:
     void configure(float walk_speed,float jump_power,float max_health);
+    void configure_movement(float acceleration, float air_control, float gravity, float sprint_multiplier);
     void set_position(float x,float y,float z);
     void step(float dt,const CharacterInput& input,float ground_height=0.0f);
+    // Resolve the upright player capsule (feet-based position) against a solid AABB.
+    void resolve_aabb(float center_x, float center_y, float center_z,
+                      float half_x, float half_y, float half_z);
     void take_damage(float amount);
     void heal(float amount);
     void respawn(float x,float y,float z);
@@ -28,7 +44,12 @@ private:
     float jump_power_=50.0f;
     float max_health_=100.0f;
     float health_=100.0f;
-    float gravity_=28.0f;
+    float gravity_ = 28.0f;
+    float acceleration_ = 72.0f;
+    float air_control_ = 0.28f;
+    float sprint_multiplier_ = 1.5f;
+    float jump_buffer_time_ = 0.0f;
+    float coyote_time_ = 0.0f;
     CharacterMotion motion_{};
 };
 

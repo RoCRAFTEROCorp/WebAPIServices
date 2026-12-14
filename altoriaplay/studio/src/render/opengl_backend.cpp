@@ -17,11 +17,12 @@ public:
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
         win_ = glfwCreateWindow(cfg.width, cfg.height, cfg.title.c_str(), nullptr, nullptr);
-        if (!win_) return false;
+        if (!win_) { glfwTerminate(); return false; }
         glfwMakeContextCurrent(win_);
         if (cfg.vsync) glfwSwapInterval(1);
 #else
-        std::fprintf(stderr, "[opengl] GLFW not found - headless mode\n");
+        (void)cfg;
+        return false;
 #endif
         return true;
     }
@@ -34,7 +35,7 @@ public:
     void resize(uint32_t w, uint32_t h) override { cfg_.width = w; cfg_.height = h; }
     void shutdown() override {
 #ifdef HAS_GLFW
-        if (win_) glfwDestroyWindow(win_);
+        if (win_) { glfwDestroyWindow(win_); win_ = nullptr; }
         glfwTerminate();
 #endif
     }
