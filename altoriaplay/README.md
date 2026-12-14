@@ -224,6 +224,20 @@ message framing. ENet provides the optional reliable UDP networking backend.
 
 ### Installing the optional libraries
 
+**Windows (Visual Studio 2022 x64 + vcpkg)**
+
+```powershell
+# Set this to the directory where you cloned vcpkg.
+$env:VCPKG_ROOT = 'C:\dev\vcpkg'
+& "$env:VCPKG_ROOT\vcpkg.exe" install joltphysics:x64-windows
+Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+```
+
+The last command must return `True`. From `altoriaplay\studio`, run
+`BUILD-WINDOWS.bat`. It detects `VCPKG_ROOT` (or `C:\dev\vcpkg` / `%USERPROFILE%\vcpkg`),
+passes the vcpkg toolchain to the first CMake configure, and requires the
+`Jolt::Jolt` target. Use a fresh build directory after changing the toolchain.
+
 **Debian / Ubuntu**
 
 ```bash

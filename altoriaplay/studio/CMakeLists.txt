@@ -14,6 +14,7 @@ option(ALTORIA_REQUIRE_VULKAN "Fail configuration if Vulkan development files ar
 option(ALTORIA_USE_OPENGL "Build optional OpenGL backend" ON)
 option(ALTORIA_FETCH_ENET "Fetch and build ENet when no system package is available" ON)
 option(ALTORIA_REQUIRE_ENET "Fail configuration if ENet support is unavailable" OFF)
+option(ALTORIA_REQUIRE_JOLT "Fail configuration if Jolt Physics is unavailable" OFF)
 option(ALTORIA_BUILD_TESTS "Build Studio format and DataModel tests" ON)
 
 # Visual Studio/MSBuild creates extra nested projects under the binary tree.
@@ -192,12 +193,21 @@ if(ALTORIA_USE_OPENGL)
     endif()
 endif()
 
-# Optional Jolt and ENet integrations.
+# Jolt Physics integration. vcpkg exports the package as Jolt::Jolt and
+# requires the vcpkg toolchain to be supplied on the first CMake configure.
 find_package(Jolt CONFIG QUIET)
 if(Jolt_FOUND AND TARGET Jolt::Jolt)
     target_sources(altoria_studio_core PRIVATE src/physics/jolt-backend.cpp)
     target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_JOLT=1)
     target_link_libraries(altoria_studio_core PUBLIC Jolt::Jolt)
+    message(STATUS "Altoria: Jolt Physics found, enabling Jolt backend")
+elseif(ALTORIA_REQUIRE_JOLT)
+    message(FATAL_ERROR
+        "Altoria: Jolt Physics was required but its CMake package/target was not found. "
+        "For vcpkg, install joltphysics:x64-windows and configure with "
+        "-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake "
+        "and -DVCPKG_TARGET_TRIPLET=x64-windows. Then use a fresh build directory. "
+        "Expected imported target: Jolt::Jolt.")
 else()
     message(STATUS "Altoria: Jolt Physics not found; built-in physics remains available")
 endif()

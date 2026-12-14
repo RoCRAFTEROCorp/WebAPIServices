@@ -50,9 +50,30 @@ cmake -S . -B build `
   -DALTORIA_REQUIRE_ENET=ON
 ```
 
-### 3. Configuración de producción en Windows
+### 3. Jolt Physics en Windows (vcpkg)
 
-Desde `altoriaplay\studio`, el script `BUILD-WINDOWS.bat` exige Qt 6, Vulkan y ENet. ENet se descarga si no hay un paquete local. El primer configure necesita Internet también para las demás dependencias fijadas por el proyecto.
+`BUILD-WINDOWS.bat` necesita conocer el toolchain de vcpkg. Instalar el paquete no es suficiente si CMake se configura sin `CMAKE_TOOLCHAIN_FILE`.
+
+En PowerShell, una vez que vcpkg esté clonado y preparado:
+
+```powershell
+$env:VCPKG_ROOT = 'C:\dev\vcpkg'
+& "$env:VCPKG_ROOT\vcpkg.exe" install joltphysics:x64-windows
+```
+
+Comprueba que existe el toolchain:
+
+```powershell
+Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+```
+
+Debe devolver `True`. `BUILD-WINDOWS.bat` detecta por defecto `C:\dev\vcpkg` o `%USERPROFILE%\vcpkg`, instala/valida `joltphysics:x64-windows` y pasa el toolchain a CMake. El script usa un build directory nuevo (`%LOCALAPPDATA%\AltoriaPlayStudioBuild-vcpkg`) porque CMake fija el toolchain durante la primera configuración.
+
+La integración oficial de vcpkg se consume con `find_package(Jolt CONFIG REQUIRED)` y el target `Jolt::Jolt`.
+
+### 4. Configuración de producción en Windows
+
+Desde `altoriaplay\studio`, el script `BUILD-WINDOWS.bat` exige Qt 6, Vulkan, ENet y Jolt. ENet se descarga si no hay un paquete local. El primer configure necesita Internet también para las demás dependencias fijadas por el proyecto.
 
 Para configurar manualmente todo en modo estricto:
 

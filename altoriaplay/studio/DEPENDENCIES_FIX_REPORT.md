@@ -35,3 +35,16 @@ esta revisión confirma el camino de build sin dependencias y la detección
 configurable, pero no afirma que el backend Vulkan/ENet esté compilado en los
 binarios de esta sesión. Para ello, instala el SDK Vulkan y permite que CMake
 encuentre o descargue ENet, después realiza una compilación limpia.
+
+## Corrección adicional: Jolt en BUILD-WINDOWS.bat
+
+- Causa: el script anterior no pasaba `CMAKE_TOOLCHAIN_FILE` a CMake, así que
+  `find_package(Jolt CONFIG QUIET)` no podía ver el paquete instalado en vcpkg.
+- Ahora detecta `VCPKG_ROOT` (o ubicaciones habituales), valida el toolchain e
+  instala/valida `joltphysics:x64-windows` antes de configurar.
+- El script configura un directorio de compilación nuevo para evitar un
+  `CMakeCache.txt` creado sin el toolchain.
+- CMake incorpora `ALTORIA_REQUIRE_JOLT`; el script lo activa para que la
+  compilación falle con un mensaje explícito si no aparece `Jolt::Jolt`.
+- Verificación de este parche: revisión estática del flujo de CMake y del BAT.
+  No se ejecutó el BAT de Windows ni se compiló Jolt en este entorno Linux.

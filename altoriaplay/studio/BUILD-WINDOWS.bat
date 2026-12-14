@@ -8,7 +8,30 @@ for %%I in ("%~dp0.") do set "SOURCE_DIR=%%~fI"
 if defined ALTORIA_STUDIO_BUILD_DIR (
     set "BUILD_DIR=%ALTORIA_STUDIO_BUILD_DIR%"
 ) else (
-    set "BUILD_DIR=%LOCALAPPDATA%\AltoriaPlayStudioBuild"
+    REM Use a fresh build tree because CMAKE_TOOLCHAIN_FILE must be selected
+    REM on the first configure and cannot safely be added to an old cache.
+    set "BUILD_DIR=%LOCALAPPDATA%\AltoriaPlayStudioBuild-vcpkg"
+)
+
+REM Discover vcpkg even when this .bat is started by double-clicking it.
+if not defined VCPKG_ROOT if exist "C:\dev\vcpkg\scripts\buildsystems\vcpkg.cmake" set "VCPKG_ROOT=C:\dev\vcpkg"
+if not defined VCPKG_ROOT if exist "%USERPROFILE%\vcpkg\scripts\buildsystems\vcpkg.cmake" set "VCPKG_ROOT=%USERPROFILE%\vcpkg"
+if not defined VCPKG_ROOT (
+    echo ERROR: vcpkg was not found.
+    echo Install vcpkg or set VCPKG_ROOT to its root folder.
+    echo Example: set VCPKG_ROOT=C:\dev\vcpkg
+    exit /b 1
+)
+if not exist "%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" (
+    echo ERROR: vcpkg toolchain file not found:
+    echo "%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake"
+    echo Check VCPKG_ROOT. It must point to the vcpkg root folder.
+    exit /b 1
+)
+if not exist "%VCPKG_ROOT%\vcpkg.exe" (
+    echo ERROR: vcpkg.exe was not found in "%VCPKG_ROOT%".
+    echo Run bootstrap-vcpkg.bat inside the vcpkg folder.
+    exit /b 1
 )
 set "CMAKE_EXE="
 for /f "delims=" %%I in ('where cmake 2^>nul') do if not defined CMAKE_EXE set "CMAKE_EXE=%%I"
@@ -23,6 +46,15 @@ if not defined CMAKE_EXE (
 if not exist "%SOURCE_DIR%\CMakeLists.txt" (
     echo ERROR: CMakeLists.txt was not found in "%SOURCE_DIR%".
     echo Place this script in altoriaplay\studio.
+    exit /b 1
+)
+
+echo.
+echo Ensuring Jolt Physics is installed for x64-windows...
+"%VCPKG_ROOT%\vcpkg.exe" install joltphysics:x64-windows
+if errorlevel 1 (
+    echo ERROR: vcpkg could not install joltphysics:x64-windows.
+    echo Check your Internet connection and vcpkg installation.
     exit /b 1
 )
 
@@ -61,12 +93,12 @@ echo Build:  "%BUILD_DIR%"
 echo Qt:     "%CMAKE_PREFIX_PATH%"
 echo.
 
-"%CMAKE_EXE%" -S "%SOURCE_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DALTORIA_BUILD_GUI=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON -DALTORIA_FETCH_ENET=ON -DALTORIA_REQUIRE_ENET=ON -DALTORIA_USE_VULKAN=ON -DALTORIA_REQUIRE_VULKAN=ON -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
+"%CMAKE_EXE%" -S "%SOURCE_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DALTORIA_BUILD_GUI=ON -DALTORIA_BUILD_PLAYER=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON -DALTORIA_FETCH_ENET=ON -DALTORIA_REQUIRE_ENET=ON -DALTORIA_REQUIRE_JOLT=ON -DALTORIA_USE_VULKAN=ON -DALTORIA_REQUIRE_VULKAN=ON -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
 if errorlevel 1 (
     echo.
     echo ERROR: CMake configuration failed.
-    echo Ensure Qt 6 MSVC 2022 x64 and the LunarG Vulkan SDK are installed.
-    echo Ensure VULKAN_SDK is visible in this terminal.
+    echo Ensure Qt 6 MSVC 2022 x64, the LunarG Vulkan SDK, and vcpkg are installed.
+    echo Ensure VULKAN_SDK is visible in this terminal and Jolt was installed for x64-windows.
     echo An Internet connection is needed on first configure to fetch pinned libcurl, ENet and Luau sources.
     exit /b 1
 )
@@ -102,7 +134,7 @@ if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" (
 )
 
 echo.
-echo SUCCESS: AltoriaPlay Studio, CLI and local dedicated server built.
+echo SUCCESS: AltoriaPlay Studio, Player, CLI and local dedicated server built with required Jolt.
 echo Release package:
 echo "%BUILD_DIR%\package"
 echo.
