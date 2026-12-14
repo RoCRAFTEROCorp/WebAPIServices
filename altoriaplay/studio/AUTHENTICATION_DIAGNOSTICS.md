@@ -40,8 +40,14 @@ request with the host and payload displayed/sent by Studio.
   silently delete the saved credential.
 - Adds a sign-out command that attempts to revoke the server token and then
   clears the local credential, with a warning if only local sign-out is possible.
-- Attempts to update Studio presence after login. A presence failure is logged
-  separately and does not undo a successful authentication.
+- Starts an authenticated Studio activity session after login and when a saved
+  login is restored on editor startup.
+- Renews that lease using the server-provided heartbeat interval for as long as
+  the editor remains open, and ends the session on normal editor shutdown or
+  sign-out. If Studio crashes or loses the network, the server expires the
+  60-second lease automatically.
+- A presence failure is logged separately and does not undo a successful
+  authentication.
 
 ## Diagnosing a remaining 401
 
