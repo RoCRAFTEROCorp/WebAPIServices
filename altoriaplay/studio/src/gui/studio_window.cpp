@@ -3156,12 +3156,14 @@ void StudioWindow::loginToPlatform() {
 
     const auto result = altoria::studio_login(utf8(apiBase_), utf8(enteredIdentity), utf8(password));
     if (!result.ok || result.token.empty()) {
+        const bool emailIdentity = enteredIdentity.contains('@');
+        const QString identityField = emailIdentity ? "email" : "username";
         const QString explanation = result.http_status == 401
-            ? "The API rejected this username/email and password. Verify that Studio is using the same API host as your working curl request."
+            ? "The API rejected this identifier and password. Verify that Studio is using the same API host and credentials as your working client."
             : "Studio could not complete authentication with the API.";
         QMessageBox::critical(this, "Sign in failed",
-            QString("%1\nHTTP %2\nAPI: %3\n%4")
-                .arg(explanation).arg(result.http_status).arg(apiBase_, qstr(result.body)));
+            QString("%1\nHTTP %2\nAPI: %3\nIdentifier field: %4\n%5")
+                .arg(explanation).arg(result.http_status).arg(apiBase_, identityField, qstr(result.body)));
         return;
     }
 
