@@ -26,10 +26,8 @@ request with the host and payload displayed/sent by Studio.
 
 ## Current Studio behavior
 
-- Sends an email address only in the `email` field, or a username only in
-  the `username` field. This avoids older API deployments treating an email
-  placed in `username` as a username-only lookup. The bundled backend accepts
-  both forms because it falls back from an empty `username` to `email`.
+- Sends the login identity as both `username` and `email` for compatibility
+  with older deployments, while preserving the current backend contract.
 - Uses complete JSON string escaping rather than deleting control characters.
 - Trims the identity field only; passwords are not trimmed or normalized.
 - Displays HTTP status, response body, and the actual API base URL on failure.
@@ -40,22 +38,15 @@ request with the host and payload displayed/sent by Studio.
   silently delete the saved credential.
 - Adds a sign-out command that attempts to revoke the server token and then
   clears the local credential, with a warning if only local sign-out is possible.
-- Starts an authenticated Studio activity session after login and when a saved
-  login is restored on editor startup.
-- Renews that lease using the server-provided heartbeat interval for as long as
-  the editor remains open, and ends the session on normal editor shutdown or
-  sign-out. If Studio crashes or loses the network, the server expires the
-  60-second lease automatically.
-- A presence failure is logged separately and does not undo a successful
-  authentication.
+- Attempts to update Studio presence after login. A presence failure is logged
+  separately and does not undo a successful authentication.
 
 ## Diagnosing a remaining 401
 
 1. Check that the API host printed by Studio is exactly the same host used by
    the successful `curl` request.
-2. Check the identifier field in the successful request. Studio sends an
-   address containing `@` in `email`; otherwise it sends the value in
-   `username`. The password is sent unchanged.
+2. Check the identifier field in the successful request. Studio sends the same
+   value in both `username` and `email`.
 3. Keep the password byte-for-byte identical. Do not remove intentional leading
    or trailing spaces.
 4. If Studio reports HTTP 200 from login but `/auth/me` fails, inspect the

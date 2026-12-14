@@ -73,10 +73,6 @@ private:
     void runSelectedScript();
     void appendOutput(const QString& text);
     bool ensurePlatformClient();
-    void restoreSavedPlatformSession();
-    void startStudioPresenceTracking();
-    void heartbeatStudioPresence();
-    void stopStudioPresenceTracking(bool waitForServer = false);
     void loginToPlatform();
     void logoutFromPlatform();
     void createOnlineGame();
@@ -129,12 +125,6 @@ private:
     QString scriptEditUndoId_;
     QString apiBase_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
-    QString presenceSessionId_;
-    bool platformSessionReady_ = false;
-    bool platformSessionValidationPending_ = false;
-    bool presenceTrackingEnabled_ = false;
-    bool presenceStartPending_ = false;
-    bool presenceHeartbeatPending_ = false;
     std::unique_ptr<platform::ProjectRecoveryStore> recoveryStore_;
     bool dirty_ = false;
     std::vector<ATDocument> undoStack_;
@@ -155,7 +145,6 @@ private:
     std::map<std::string, float> playVerticalVelocity_;
     QTimer* playTimer_ = nullptr;
     QTimer* autoSaveTimer_ = nullptr;
-    QTimer* presenceHeartbeatTimer_ = nullptr;
     QProcess* localServerProcess_ = nullptr;
     QSoundEffect* previewSound_ = nullptr;
     engine::SnapSettings snapSettings_{};

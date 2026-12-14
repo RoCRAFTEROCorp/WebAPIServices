@@ -13,8 +13,8 @@ and automation commands.
 - Qt 6 MSVC 2022 x64 development kit, including **Widgets**, **Network**,
   **OpenGL** and **OpenGLWidgets**. The MinGW Qt kit is not compatible with
   MSVC builds.
-- Git and Internet access on first configuration to fetch the pinned libcurl,
-  official Luau 0.750 source, and (by default) Jolt Physics v5.7.0.
+- Git and Internet access on first configuration if CMake must fetch libcurl
+  or the pinned official Luau 0.750 source.
 
 Install Qt using the Qt online installer, selecting a Qt 6 `msvc2022_64` kit.
 Do not select a MinGW kit for this Visual Studio build.
@@ -50,7 +50,6 @@ $env:CMAKE_PREFIX_PATH = 'C:\Qt.12.1\msvc2022_64'
 $build = "$env:LOCALAPPDATA\AltoriaPlayStudioBuild"
 cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 `
   -DALTORIA_BUILD_GUI=ON -DALTORIA_REQUIRE_QT6=ON -DALTORIA_ENABLE_LUAU=ON `
-  -DALTORIA_ENABLE_JOLT=ON -DALTORIA_FETCH_JOLT=ON `
   -DLUAU_EXTERN_C=ON -DLUAU_BUILD_SHARED=OFF
 cmake --build $build --config Release --target altoria-studio --parallel
 ```
@@ -76,49 +75,3 @@ A developer can configure without the Qt kit by leaving
 `ALTORIA_REQUIRE_QT6=OFF`. CMake then builds the CLI target named
 `altoria-studio` and prints a warning that the desktop GUI is disabled. This is
 not the full graphical application.
-
-## Jolt Physics
-
-The Studio build includes the Jolt adapter in `src/physics/jolt-backend.cpp`.
-CMake first checks for an installed `Jolt` package; if it is not present and
-`ALTORIA_FETCH_JOLT=ON`, it fetches the official `v5.7.0` release from
-`jrouwe/JoltPhysics` using its `Build` CMake subdirectory. Jolt is linked as a
-static library and selected automatically by `create_physics_world()`.
-
-The standard `BUILD-WINDOWS.bat` enables both `ALTORIA_ENABLE_JOLT` and
-`ALTORIA_FETCH_JOLT`. The first configure therefore needs Git and network
-access. The dependency is stored in the CMake FetchContent cache and is not
-downloaded again on every incremental build.
-
-To build without Jolt, run from `cmd.exe`:
-
-```bat
-set ALTORIA_ENABLE_JOLT=OFF
-BUILD-WINDOWS.bat
-```
-
-To use an already installed Jolt package without downloading it, set
-`ALTORIA_ENABLE_JOLT=ON` and `ALTORIA_FETCH_JOLT=OFF`, and pass the package
-location through `Jolt_DIR` or `CMAKE_PREFIX_PATH`.
-
-The `altoria-studio-engine-smoke` test checks that `backend_name()` is `Jolt`
-when `ALTORIA_HAS_JOLT` is compiled in. This catches builds that accidentally
-fall back to the built-in physics implementation.
-
-
-### MSVC runtime consistency (Jolt)
-
-The top-level CMake configuration sets `CMP0091` to `NEW` and selects
-`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL` before
-`project()`. This keeps Studio and its dependencies on `/MD` (`/MDd` in Debug).
-For the fetched Jolt build, `USE_STATIC_MSVC_RUNTIME_LIBRARY=OFF` is forced;
-otherwise Jolt's upstream default is `/MT`, which produces `LNK2038` runtime
-mismatch errors when linking `altoria-studio.exe`.
-
-If an older build tree has already compiled Jolt with `/MT`, delete its generated
-Jolt build directory once and rebuild:
-
-```bat
-rmdir /s /q "%LOCALAPPDATA%\AltoriaPlayStudioBuild\_deps\altoria_jolt-build"
-BUILD-WINDOWS.bat
-```

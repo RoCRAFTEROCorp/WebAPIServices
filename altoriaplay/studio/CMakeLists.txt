@@ -1,13 +1,4 @@
 cmake_minimum_required(VERSION 3.24)
-
-# Keep every MSVC target (Studio, Qt-facing code, and FetchContent dependencies)
-# on the dynamic Visual C++ runtime. Qt's MSVC kits and the rest of this build
-# use /MD (/MDd for Debug); setting this before project() is required by CMP0091.
-cmake_policy(SET CMP0091 NEW)
-set(CMAKE_MSVC_RUNTIME_LIBRARY
-    "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
-    CACHE STRING "MSVC runtime used by all Altoria Studio targets" FORCE)
-
 project(AltoriaStudio VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -147,70 +138,14 @@ if(ALTORIA_USE_OPENGL)
     endif()
 endif()
 
-# Jolt Physics integration.
-# Prefer a system/package-manager install, but fetch a pinned official release
-# when requested. This keeps local builds reproducible and avoids silently
-# selecting the simple built-in backend on the standard Windows build path.
-option(ALTORIA_ENABLE_JOLT "Enable the Jolt Physics backend when available" ON)
-option(ALTORIA_FETCH_JOLT "Fetch Jolt Physics automatically when no package is installed" ON)
-set(ALTORIA_JOLT_VERSION "v5.7.0" CACHE STRING "Pinned Jolt Physics release used by FetchContent")
-
-if(ALTORIA_ENABLE_JOLT)
-    find_package(Jolt CONFIG QUIET)
-
-    if(NOT TARGET Jolt::Jolt AND NOT TARGET Jolt AND ALTORIA_FETCH_JOLT)
-        include(FetchContent)
-
-        # Altoria uses the static Jolt library. It does not need Jolt's optional
-        # object-stream serialization or GPU compute backends.
-        set(JPH_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-        # Jolt defaults to /MT on MSVC. Altoria/Qt are built with /MD, so
-        # force Jolt to inherit the same dynamic runtime to avoid LNK2038.
-        set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL
-            "Use the static MSVC runtime library for Jolt" FORCE)
-        set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
-        set(USE_DX12 OFF CACHE BOOL "" FORCE)
-        set(USE_VK OFF CACHE BOOL "" FORCE)
-        set(USE_MTL OFF CACHE BOOL "" FORCE)
-        set(USE_CPU_COMPUTE OFF CACHE BOOL "" FORCE)
-
-        message(STATUS "Altoria: fetching Jolt Physics ${ALTORIA_JOLT_VERSION}")
-        FetchContent_Declare(altoria_jolt
-            GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
-            GIT_TAG ${ALTORIA_JOLT_VERSION}
-            GIT_SHALLOW TRUE
-            SOURCE_SUBDIR Build)
-        FetchContent_MakeAvailable(altoria_jolt)
-    endif()
-
-    if(TARGET Jolt::Jolt)
-        set(ALTORIA_JOLT_TARGET Jolt::Jolt)
-    elseif(TARGET Jolt)
-        set(ALTORIA_JOLT_TARGET Jolt)
-    endif()
-
-    if(ALTORIA_JOLT_TARGET)
-        # Make the runtime contract explicit on the fetched Jolt target as well.
-        # This is harmless for non-MSVC generators and prevents accidental
-        # /MT vs /MD mismatches in Visual Studio builds.
-        if(MSVC)
-            if(TARGET Jolt)
-                set_property(TARGET Jolt PROPERTY MSVC_RUNTIME_LIBRARY
-                    "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-            endif()
-            message(STATUS "Altoria: MSVC runtime unified on /MD (/MDd for Debug), including fetched Jolt")
-        endif()
-        target_sources(altoria_studio_core PRIVATE src/physics/jolt-backend.cpp)
-        target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_JOLT=1)
-        target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_JOLT_TARGET})
-        message(STATUS "Altoria: Jolt Physics backend enabled (${ALTORIA_JOLT_TARGET})")
-    else()
-        message(WARNING
-            "Altoria: Jolt Physics is enabled but no Jolt package/target was found. "
-            "Set ALTORIA_FETCH_JOLT=ON or provide Jolt_DIR; using built-in physics.")
-    endif()
+# Optional Jolt and ENet integrations.
+find_package(Jolt CONFIG QUIET)
+if(Jolt_FOUND AND TARGET Jolt::Jolt)
+    target_sources(altoria_studio_core PRIVATE src/physics/jolt-backend.cpp)
+    target_compile_definitions(altoria_studio_core PUBLIC ALTORIA_HAS_JOLT=1)
+    target_link_libraries(altoria_studio_core PUBLIC Jolt::Jolt)
 else()
-    message(STATUS "Altoria: Jolt Physics disabled; using built-in physics")
+    message(STATUS "Altoria: Jolt Physics not found; built-in physics remains available")
 endif()
 
 if(PkgConfig_FOUND)
@@ -328,7 +263,6 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/STUDIO_ROADMAP.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/STUDIO_NEXT_IMPLEMENTATION_PLAN.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/AUTHENTICATION_DIAGNOSTICS.md"
-    "${CMAKE_CURRENT_SOURCE_DIR}/JOLT_SETUP.md"
     DESTINATION docs)
 
 if(ALTORIA_BUILD_TESTS)

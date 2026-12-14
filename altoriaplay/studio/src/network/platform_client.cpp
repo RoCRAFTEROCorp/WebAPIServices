@@ -13,10 +13,8 @@ PlatformClient::PlatformClient(QString apiBase, QString token)
 }
 
 QNetworkReply* PlatformClient::request(const QByteArray& method, const QString& path,
-                                       const QByteArray& body, const QByteArray& contentType,
-                                       int transferTimeoutMs) {
+                                       const QByteArray& body, const QByteArray& contentType) {
     QNetworkRequest req(QUrl(apiBase_ + path));
-    if (transferTimeoutMs > 0) req.setTransferTimeout(transferTimeoutMs);
     req.setRawHeader("Accept", "application/json, application/atpf, application/octet-stream");
     req.setRawHeader("User-Agent", "AltoriaPlay-Studio/2.0");
     if (!token_.isEmpty()) req.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
@@ -26,26 +24,6 @@ QNetworkReply* PlatformClient::request(const QByteArray& method, const QString& 
     if (method == "POST") return manager_.post(req, body);
     if (method == "PUT") return manager_.put(req, body);
     return manager_.sendCustomRequest(req, method, body);
-}
-
-QNetworkReply* PlatformClient::getCurrentUser() {
-    return request("GET", "/altoriaplay-service/auth/me", {}, {}, 10000);
-}
-
-QNetworkReply* PlatformClient::startStudioPresenceSession() {
-    return request("POST", "/altoriaplay-service/presence/sessions/studio/start", "{}", "application/json", 10000);
-}
-
-QNetworkReply* PlatformClient::heartbeatStudioPresenceSession(const QString& sessionId) {
-    const QString safeId = QString::fromLatin1(QUrl::toPercentEncoding(sessionId));
-    return request("POST", QString("/altoriaplay-service/presence/sessions/%1/heartbeat").arg(safeId),
-                   "{}", "application/json", 10000);
-}
-
-QNetworkReply* PlatformClient::endStudioPresenceSession(const QString& sessionId) {
-    const QString safeId = QString::fromLatin1(QUrl::toPercentEncoding(sessionId));
-    return request("DELETE", QString("/altoriaplay-service/presence/sessions/%1").arg(safeId),
-                   "{}", "application/json", 10000);
 }
 
 QNetworkReply* PlatformClient::listGames() {
