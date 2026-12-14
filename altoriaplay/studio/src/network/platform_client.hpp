@@ -16,6 +16,24 @@ public:
     QString apiBase() const { return apiBase_; }
 
     QNetworkReply* getCurrentUser();
+    QNetworkReply* getPublicProfile(qint64 userId);
+    QNetworkReply* getMyProfile();
+    QNetworkReply* listFriends();
+    QNetworkReply* sendFriendRequest(qint64 userId);
+    QNetworkReply* listIncomingFriendRequests();
+    QNetworkReply* acceptFriendRequest(qint64 requestId);
+    QNetworkReply* declineFriendRequest(qint64 requestId);
+
+    QNetworkReply* listChats();
+    QNetworkReply* openDirectMessage(qint64 userId);
+    QNetworkReply* createGroupChat(const QString& name, const QByteArray& participantIdsJson);
+    QNetworkReply* inviteFriendToChat(qint64 chatId, qint64 userId);
+    QNetworkReply* listChatMessages(qint64 chatId, qint64 beforeMessageId = 0);
+    QNetworkReply* sendChatMessage(qint64 chatId, const QString& content);
+
+    QNetworkReply* startGamePresenceSession(qint64 gameId);
+    QNetworkReply* heartbeatActivitySession(const QString& sessionId);
+    QNetworkReply* endActivitySession(const QString& sessionId);
     QNetworkReply* startStudioPresenceSession();
     QNetworkReply* heartbeatStudioPresenceSession(const QString& sessionId);
     QNetworkReply* endStudioPresenceSession(const QString& sessionId);

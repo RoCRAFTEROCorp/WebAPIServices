@@ -17,6 +17,8 @@
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <unordered_map>
 #include <thread>
+#include <algorithm>
+#include <cmath>
 
 namespace altoria {
 namespace {
@@ -42,10 +44,17 @@ public:
             JPH::RegisterTypes();
         }
 
+        cfg_ = cfg;
+        if (!std::isfinite(cfg_.fixed_step) || cfg_.fixed_step <= 0.0f)
+            cfg_.fixed_step = 1.0f / 60.0f;
+        cfg_.fixed_step = std::clamp(cfg_.fixed_step, 1.0f / 240.0f, 1.0f / 10.0f);
+        cfg_.substeps = std::clamp(cfg_.substeps, 1, 8);
+        accumulator_ = 0.0f;
         temp_allocator_ = std::make_unique<JPH::TempAllocatorImpl>(10 * 1024 * 1024);
-        job_system_     = std::make_unique<JPH::JobSystemThreadPool>(
-            JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
-            std::max(1u, std::thread::hardware_concurrency() - 1));
+        const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+        const int workerThreads = static_cast<int>(std::max(1u, hardwareThreads > 1 ? hardwareThreads - 1 : 1u));
+        job_system_ = std::make_unique<JPH::JobSystemThreadPool>(
+            JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, workerThreads);
 
         bp_layer_iface_   = std::make_unique<JPH::BroadPhaseLayerInterfaceTable>(Layers::COUNT, BPLayers::COUNT);
         bp_layer_iface_->MapObjectToBroadPhaseLayer(Layers::NON_MOVING, BPLayers::NON_MOVING);
@@ -65,7 +74,17 @@ public:
         return true;
     }
 
-    BodyID add_body(const RigidBodyDesc& d) override {
+    BodyID add_body(const RigidBodyDesc& input) override {
+        if (!body_iface_ || !std::isfinite(input.position.x) || !std::isfinite(input.position.y) ||
+            !std::isfinite(input.position.z)) return kInvalidBody;
+        RigidBodyDesc d = input;
+        d.mass = std::isfinite(d.mass) ? std::clamp(d.mass, 0.001f, 1000000.0f) : 1.0f;
+        d.radius = std::isfinite(d.radius) ? std::clamp(d.radius, 0.01f, 10000.0f) : 0.5f;
+        d.half_extents.x = std::isfinite(d.half_extents.x) ? std::clamp(std::fabs(d.half_extents.x), 0.01f, 10000.0f) : 0.5f;
+        d.half_extents.y = std::isfinite(d.half_extents.y) ? std::clamp(std::fabs(d.half_extents.y), 0.01f, 10000.0f) : 0.5f;
+        d.half_extents.z = std::isfinite(d.half_extents.z) ? std::clamp(std::fabs(d.half_extents.z), 0.01f, 10000.0f) : 0.5f;
+        d.restitution = std::isfinite(d.restitution) ? std::clamp(d.restitution, 0.0f, 1.0f) : 0.2f;
+        d.friction = std::isfinite(d.friction) ? std::clamp(d.friction, 0.0f, 1.0f) : 0.5f;
         JPH::ShapeRefC shape;
         if (d.shape == ShapeType::Sphere) {
             JPH::SphereShapeSettings s(d.radius);
@@ -80,8 +99,12 @@ public:
         JPH::BodyCreationSettings bcs(shape, JPH::RVec3(d.position.x, d.position.y, d.position.z),
                                       JPH::Quat::sIdentity(), mt, layer);
         bcs.mRestitution = d.restitution;
-        bcs.mFriction    = d.friction;
-        if (mt == JPH::EMotionType::Dynamic) bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        bcs.mFriction = d.friction;
+        bcs.mGravityFactor = d.use_gravity ? 1.0f : 0.0f;
+        if (mt == JPH::EMotionType::Dynamic) {
+            bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+            bcs.mMassPropertiesOverride.mMass = d.mass;
+        }
         const JPH::BodyID id = body_iface_->CreateAndAddBody(bcs, JPH::EActivation::Activate);
         const BodyID out = id.GetIndexAndSequenceNumber();
         map_[out] = id;
@@ -97,7 +120,16 @@ public:
     }
 
     void step(float dt) override {
-        system_->Update(dt, 1, temp_allocator_.get(), job_system_.get());
+        if (!system_ || !temp_allocator_ || !job_system_ || !std::isfinite(dt) || dt <= 0.0f) return;
+        // Fixed-step simulation avoids frame-rate-dependent physics and caps catch-up
+        // work after stalls so a server cannot spiral into an unbounded update loop.
+        accumulator_ = std::min(accumulator_ + std::min(dt, 0.25f), cfg_.fixed_step * 8.0f);
+        int steps = 0;
+        while (accumulator_ >= cfg_.fixed_step && steps < 8) {
+            system_->Update(cfg_.fixed_step, cfg_.substeps, temp_allocator_.get(), job_system_.get());
+            accumulator_ -= cfg_.fixed_step;
+            ++steps;
+        }
     }
 
     Transform get_transform(BodyID id) const override {
@@ -120,6 +152,8 @@ public:
 
     void shutdown() override {
         map_.clear();
+        body_iface_ = nullptr;
+        accumulator_ = 0.0f;
         system_.reset();
         obj_pair_filter_.reset();
         obj_vs_bp_.reset();
@@ -129,6 +163,8 @@ public:
     }
 
 private:
+    PhysicsConfig cfg_{};
+    float accumulator_ = 0.0f;
     std::unordered_map<BodyID, JPH::BodyID> map_;
     std::unique_ptr<JPH::TempAllocatorImpl>        temp_allocator_;
     std::unique_ptr<JPH::JobSystemThreadPool>      job_system_;

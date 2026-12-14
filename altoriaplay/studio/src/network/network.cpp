@@ -168,12 +168,26 @@ public:
             }
 
             it->second.rx.append(buf, size_t(n));
+            if (it->second.rx.size() > (16u * 1024u * 1024u + 4u)) {
+                out.push_back({NetworkEventType::Disconnected, it->second.id, {}});
+                ALTORIA_CLOSE_SOCKET(it->second.fd);
+                it = conns_.erase(it);
+                continue;
+            }
+            bool invalidFrame = false;
             while (it->second.rx.size() >= 4) {
                 const uint32_t len = decode_len(it->second.rx.data());
+                if (len > 16u * 1024u * 1024u) { invalidFrame = true; break; }
                 if (it->second.rx.size() < 4 + len) break;
                 std::string msg = it->second.rx.substr(4, len);
                 it->second.rx.erase(0, 4 + len);
                 out.push_back({NetworkEventType::Message, it->second.id, std::move(msg)});
+            }
+            if (invalidFrame) {
+                out.push_back({NetworkEventType::Disconnected, it->second.id, {}});
+                ALTORIA_CLOSE_SOCKET(it->second.fd);
+                it = conns_.erase(it);
+                continue;
             }
             ++it;
         }
@@ -291,8 +305,18 @@ public:
             return;
         }
         rx_.append(buf, size_t(n));
+        if (rx_.size() > (16u * 1024u * 1024u + 4u)) {
+            shutdown();
+            out.push_back({NetworkEventType::Disconnected, 0, {}});
+            return;
+        }
         while (rx_.size() >= 4) {
             const uint32_t len = decode_len(rx_.data());
+            if (len > 16u * 1024u * 1024u) {
+                shutdown();
+                out.push_back({NetworkEventType::Disconnected, 0, {}});
+                return;
+            }
             if (rx_.size() < 4 + len) break;
             std::string msg = rx_.substr(4, len);
             rx_.erase(0, 4 + len);

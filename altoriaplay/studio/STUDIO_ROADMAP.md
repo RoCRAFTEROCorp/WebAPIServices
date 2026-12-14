@@ -251,3 +251,12 @@ are a basic transport gate, not a full authentication/anti-cheat protocol.
   `%LOCALAPPDATA%\AltoriaPlayStudioBuild\package` containing the desktop Studio,
   CLI and local dedicated server. Run Studio from that staged folder so its
   server executable is found beside it.
+
+
+## Modernization follow-up
+
+See [PLAYER_AND_ENGINE_ARCHITECTURE.md](PLAYER_AND_ENGINE_ARCHITECTURE.md) for
+the standalone Player lifecycle, transport v2 design, authoritative simulation,
+physics/rendering release gates and the social API client additions. The Player
+application itself and production Vulkan/replication systems remain future
+implementation work; they are not represented as complete by this source update.

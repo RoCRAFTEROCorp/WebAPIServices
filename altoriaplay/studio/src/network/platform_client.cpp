@@ -1,6 +1,8 @@
 #include "network/platform_client.hpp"
 
 #include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonParseError>
 #include <QJsonObject>
 #include <QNetworkRequest>
 #include <QUrl>
@@ -32,20 +34,115 @@ QNetworkReply* PlatformClient::getCurrentUser() {
     return request("GET", "/altoriaplay-service/auth/me", {}, {}, 10000);
 }
 
+QNetworkReply* PlatformClient::getPublicProfile(qint64 userId) {
+    if (userId <= 0) return nullptr;
+    return request("GET", QString("/altoriaplay-service/users/%1/profile").arg(userId), {}, {}, 10000);
+}
+
+QNetworkReply* PlatformClient::getMyProfile() {
+    return request("GET", "/altoriaplay-service/users/me/profile", {}, {}, 10000);
+}
+
+QNetworkReply* PlatformClient::listFriends() {
+    return request("GET", "/altoriaplay-service/friends", {}, {}, 10000);
+}
+
+QNetworkReply* PlatformClient::sendFriendRequest(qint64 userId) {
+    if (userId <= 0) return nullptr;
+    const QJsonObject body{{"to_user_id", userId}};
+    return request("POST", "/altoriaplay-service/friend-requests",
+                   QJsonDocument(body).toJson(QJsonDocument::Compact));
+}
+
+QNetworkReply* PlatformClient::listIncomingFriendRequests() {
+    return request("GET", "/altoriaplay-service/friend-requests", {}, {}, 10000);
+}
+
+QNetworkReply* PlatformClient::acceptFriendRequest(qint64 requestId) {
+    if (requestId <= 0) return nullptr;
+    return request("POST", QString("/altoriaplay-service/friend-requests/%1/accept").arg(requestId),
+                   "{}", "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::declineFriendRequest(qint64 requestId) {
+    if (requestId <= 0) return nullptr;
+    return request("POST", QString("/altoriaplay-service/friend-requests/%1/decline").arg(requestId),
+                   "{}", "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::listChats() {
+    return request("GET", "/altoriaplay-service/chats", {}, {}, 10000);
+}
+
+QNetworkReply* PlatformClient::openDirectMessage(qint64 userId) {
+    if (userId <= 0) return nullptr;
+    const QJsonObject body{{"user_id", userId}};
+    return request("POST", "/altoriaplay-service/chats/dm",
+                   QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::createGroupChat(const QString& name,
+                                                const QByteArray& participantIdsJson) {
+    QJsonParseError parseError{};
+    const QJsonDocument membersDocument = QJsonDocument::fromJson(participantIdsJson, &parseError);
+    if (name.trimmed().isEmpty() || name.size() > 80 ||
+        parseError.error != QJsonParseError::NoError || !membersDocument.isArray()) return nullptr;
+    const QJsonObject body{{"name", name.trimmed()}, {"members", membersDocument.array()}};
+    return request("POST", "/altoriaplay-service/chats/group",
+                   QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::inviteFriendToChat(qint64 chatId, qint64 userId) {
+    if (chatId <= 0 || userId <= 0) return nullptr;
+    const QJsonObject body{{"user_id", userId}};
+    return request("POST", QString("/altoriaplay-service/chats/%1/invite").arg(chatId),
+                   QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::listChatMessages(qint64 chatId, qint64 beforeMessageId) {
+    if (chatId <= 0) return nullptr;
+    QString path = QString("/altoriaplay-service/chats/%1/messages").arg(chatId);
+    if (beforeMessageId > 0) path += QString("?before_id=%1").arg(beforeMessageId);
+    return request("GET", path, {}, {}, 10000);
+}
+
+QNetworkReply* PlatformClient::sendChatMessage(qint64 chatId, const QString& content) {
+    if (chatId <= 0 || content.trimmed().isEmpty()) return nullptr;
+    const QJsonObject body{{"body", content}};
+    return request("POST", QString("/altoriaplay-service/chats/%1/messages").arg(chatId),
+                   QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::startGamePresenceSession(qint64 gameId) {
+    if (gameId <= 0) return nullptr;
+    return request("POST", QString("/altoriaplay-service/presence/sessions/games/%1/start").arg(gameId),
+                   "{}", "application/json", 10000);
+}
+
 QNetworkReply* PlatformClient::startStudioPresenceSession() {
     return request("POST", "/altoriaplay-service/presence/sessions/studio/start", "{}", "application/json", 10000);
 }
 
-QNetworkReply* PlatformClient::heartbeatStudioPresenceSession(const QString& sessionId) {
+QNetworkReply* PlatformClient::heartbeatActivitySession(const QString& sessionId) {
+    if (sessionId.trimmed().isEmpty()) return nullptr;
     const QString safeId = QString::fromLatin1(QUrl::toPercentEncoding(sessionId));
     return request("POST", QString("/altoriaplay-service/presence/sessions/%1/heartbeat").arg(safeId),
                    "{}", "application/json", 10000);
 }
 
-QNetworkReply* PlatformClient::endStudioPresenceSession(const QString& sessionId) {
+QNetworkReply* PlatformClient::endActivitySession(const QString& sessionId) {
+    if (sessionId.trimmed().isEmpty()) return nullptr;
     const QString safeId = QString::fromLatin1(QUrl::toPercentEncoding(sessionId));
     return request("DELETE", QString("/altoriaplay-service/presence/sessions/%1").arg(safeId),
                    "{}", "application/json", 10000);
+}
+
+QNetworkReply* PlatformClient::heartbeatStudioPresenceSession(const QString& sessionId) {
+    return heartbeatActivitySession(sessionId);
+}
+
+QNetworkReply* PlatformClient::endStudioPresenceSession(const QString& sessionId) {
+    return endActivitySession(sessionId);
 }
 
 QNetworkReply* PlatformClient::listGames() {

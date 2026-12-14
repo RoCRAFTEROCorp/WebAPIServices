@@ -1678,3 +1678,11 @@ expires after 60 seconds unless renewed. New Studio builds should use the explic
 start/heartbeat/end session routes above. Studio and game runtimes must report their
 own lifecycle events; the backend cannot infer a game launch from an unrelated
 HTTP request or an anonymous TCP socket.
+
+
+## Studio / Player modernization notes
+
+The current modernization scope and implementation boundaries are documented in
+`studio/PLAYER_AND_ENGINE_ARCHITECTURE.md`. This document distinguishes the
+existing editor and local dedicated development server from the planned
+standalone Player and production hosting/replication systems.
