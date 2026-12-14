@@ -33,34 +33,38 @@ func validPresenceStatus(status int, allowed map[int]struct{}) bool {
 // account session produces online. The CASE expression performs the derivation
 // and update in one statement so concurrent start/end events cannot overwrite a
 // newer state with a stale read.
+func presenceStateUpdateSQL(whereClause string) string {
+	return `UPDATE users SET presence = CASE
+		WHEN EXISTS (
+			SELECT 1 FROM presence_sessions ps
+			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
+			WHERE ps.user_id=users.id AND ps.session_type='studio'
+				AND ps.expires_at>? AND s.expires_at>?
+		) THEN ?
+		WHEN EXISTS (
+			SELECT 1 FROM presence_sessions ps
+			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
+			WHERE ps.user_id=users.id AND ps.session_type='game'
+				AND ps.expires_at>? AND s.expires_at>?
+		) THEN ?
+		WHEN EXISTS (
+			SELECT 1 FROM sessions s WHERE s.user_id=users.id AND s.expires_at>?
+		) THEN ?
+		ELSE 0
+	END ` + whereClause
+}
+
+func presenceUpdateArgs(now int64, codes map[string]int) []any {
+	return []any{now, now, codes["in_studio"], now, now, codes["in_game"], now, codes["online"]}
+}
+
 func refreshPresence(st *store.Store, userID int64, codes map[string]int) (int, error) {
 	if st == nil || st.DB == nil || userID <= 0 {
 		return 0, errors.New("presence store or user id is invalid")
 	}
 	now := time.Now().Unix()
-	_, err := st.DB.Exec(`
-		UPDATE users SET presence = CASE
-			WHEN EXISTS (
-				SELECT 1 FROM presence_sessions ps
-				JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
-				WHERE ps.user_id=users.id AND ps.session_type='studio'
-					AND ps.expires_at>? AND s.expires_at>?
-			) THEN ?
-			WHEN EXISTS (
-				SELECT 1 FROM presence_sessions ps
-				JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
-				WHERE ps.user_id=users.id AND ps.session_type='game'
-					AND ps.expires_at>? AND s.expires_at>?
-			) THEN ?
-			WHEN EXISTS (
-				SELECT 1 FROM sessions s WHERE s.user_id=users.id AND s.expires_at>?
-			) THEN ?
-			ELSE 0
-		END WHERE id=?`,
-		now, now, codes["in_studio"], now, now, codes["in_game"], now,
-		codes["online"], userID,
-	)
-	if err != nil {
+	args := append(presenceUpdateArgs(now, codes), userID)
+	if _, err := st.DB.Exec(presenceStateUpdateSQL("WHERE id=?"), args...); err != nil {
 		return 0, err
 	}
 	var status int
@@ -68,6 +72,19 @@ func refreshPresence(st *store.Store, userID int64, codes map[string]int) (int, 
 		return 0, err
 	}
 	return status, nil
+}
+
+// refreshAllPresence reconciles the materialized public presence field before
+// returning a global presence snapshot. It prevents an expired lease or a
+// recently revoked token from remaining visible until the background janitor's
+// next tick. The CASE expression uses the same precedence as refreshPresence.
+func refreshAllPresence(st *store.Store, codes map[string]int) error {
+	if st == nil || st.DB == nil {
+		return errors.New("presence store is invalid")
+	}
+	now := time.Now().Unix()
+	_, err := st.DB.Exec(presenceStateUpdateSQL(""), presenceUpdateArgs(now, codes)...)
+	return err
 }
 
 func newPresenceSessionID() (string, error) {

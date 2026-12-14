@@ -10,7 +10,7 @@ import (
 	"altoriaplay/internal/store"
 )
 
-func GetUser(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func GetUser(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
 		if err != nil {
@@ -25,6 +25,12 @@ func GetUser(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if !allowed {
 			errJSON(w, 404, "User not found")
 			return
+		}
+		if len(presenceCodes) > 0 {
+			if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
+				errJSON(w, http.StatusInternalServerError, "user presence lookup failed")
+				return
+			}
 		}
 		u, err := scanUser(st, id)
 		if err == sql.ErrNoRows {
@@ -160,8 +166,14 @@ func GetUserInventory(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	}
 }
 
-func GetPresence(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func GetPresence(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if len(presenceCodes) > 0 {
+			if err := refreshAllPresence(st, presenceCodes[0]); err != nil {
+				errJSON(w, http.StatusInternalServerError, "presence reconciliation failed")
+				return
+			}
+		}
 		viewerID := optionalRequestUserID(st, am, r)
 		rows, err := st.DB.Query(`SELECT u.id,u.username,u.presence,COALESCE(s.settings_json,'{}'),CASE WHEN EXISTS(SELECT 1 FROM friends f WHERE (f.user_id=? AND f.friend_id=u.id) OR (f.user_id=u.id AND f.friend_id=?)) THEN 1 ELSE 0 END FROM users u LEFT JOIN user_settings s ON s.user_id=u.id ORDER BY u.id DESC LIMIT 1000`, viewerID, viewerID)
 		if err != nil {

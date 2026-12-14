@@ -250,28 +250,28 @@ func profilePresenceVisible(st *store.Store, am *auth.Manager, r *http.Request, 
 	return true, nil
 }
 
-func GetUserProfile(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func GetUserProfile(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "Invalid user ID")
 			return
 		}
-		writeUserProfile(st, am, r, w, id)
+		writeUserProfile(st, am, r, w, id, presenceCodes...)
 	}
 }
 
-func GetMyProfile(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func GetMyProfile(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
 			return
 		}
-		writeUserProfile(st, am, r, w, uid)
+		writeUserProfile(st, am, r, w, uid, presenceCodes...)
 	}
 }
 
-func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http.ResponseWriter, id int64) {
+func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http.ResponseWriter, id int64, presenceCodes ...map[string]int) {
 	allowed, err := profileVisibilityAllows(st, am, r, id)
 	if err != nil {
 		errJSON(w, 500, "Profile privacy settings could not be read")
@@ -280,6 +280,12 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 	if !allowed {
 		errJSON(w, 404, "User not found")
 		return
+	}
+	if len(presenceCodes) > 0 {
+		if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
+			errJSON(w, http.StatusInternalServerError, "Profile presence lookup failed")
+			return
+		}
 	}
 	u, err := scanUser(st, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -389,7 +395,7 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 	ok(w, profile)
 }
 
-func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int) http.HandlerFunc {
+func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
@@ -438,11 +444,24 @@ func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int) http.Hand
 			errJSON(w, 500, "Could not revoke existing sessions")
 			return
 		}
+		if _, err := tx.Exec(`DELETE FROM presence_sessions WHERE user_id=?`, uid); err != nil {
+			errJSON(w, 500, "Could not clear activity sessions")
+			return
+		}
 		if err := tx.Commit(); err != nil {
 			errJSON(w, 500, "Could not complete password update")
 			return
 		}
-		ok(w, map[string]any{"password_changed": true, "sessions_revoked": true, "reauthentication_required": true})
+		response := map[string]any{"password_changed": true, "sessions_revoked": true, "reauthentication_required": true}
+		if len(presenceCodes) > 0 {
+			presence, err := refreshPresence(st, uid, presenceCodes[0])
+			if err != nil {
+				errJSON(w, http.StatusInternalServerError, "Password changed but presence could not be refreshed")
+				return
+			}
+			response["presence"] = presence
+		}
+		ok(w, response)
 	}
 }
 

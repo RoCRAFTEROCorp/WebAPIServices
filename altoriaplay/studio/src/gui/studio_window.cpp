@@ -2139,11 +2139,11 @@ void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, boo
         if (!characterAddedId.empty()) {
             if (serverLuauSession_ && serverLuauSession_->running()) {
                 const ScriptResult signal = serverLuauSession_->fire_event_instance(characterAddedId, modelId);
-                if (!signal.output.empty()) appendOutput(signal.output);
+                if (!signal.output.empty()) appendOutput(qstr(signal.output));
             }
             if (clientLuauSession_ && clientLuauSession_->running()) {
                 const ScriptResult signal = clientLuauSession_->fire_event_instance(characterAddedId, modelId);
-                if (!signal.output.empty()) appendOutput(signal.output);
+                if (!signal.output.empty()) appendOutput(qstr(signal.output));
             }
         }
     }

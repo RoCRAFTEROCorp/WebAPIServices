@@ -1654,7 +1654,10 @@ not set numeric presence values directly.
 The effective state is selected across all active sessions in this order:
 `in_studio` (2) when at least one Studio session is active; otherwise `in_game` (3)
 when at least one game session is active; otherwise `online` (1) when at least one
-authenticated account session remains; otherwise `0` (offline). Consequently, ending
+authenticated account session remains; otherwise `0` (offline). The global presence
+list and public/current-user profile reads reconcile the state from active leases before
+responding, so an expired lease or revoked token is not exposed as active while waiting
+for the background janitor. Consequently, ending
 a game does not set a user to `online` while Studio is still active, and ending one
 of several game sessions does not hide the remaining game activity. The state codes
 are read from `altoriaplay.presence_codes` in `config.json`.

@@ -95,14 +95,14 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr)))
 
 	// Profiles and inventory.
-	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/users/{id}/profile", gate(f.Users, "users", handlers.GetUserProfile(st, authMgr)))
-	mux.Handle("GET /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.GetMyProfile(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("GET /altoriaplay-service/users/{id}/profile", gate(f.Users, "users", handlers.GetUserProfile(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("GET /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.GetMyProfile(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("PATCH /altoriaplay-service/users/me", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.GetUserSettings(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.UpdateUserSettings(st, authMgr)))
-	mux.Handle("PUT /altoriaplay-service/users/me/password", gate(f.Users, "users", handlers.ChangePassword(st, authMgr, cfg.Auth.BcryptCost)))
+	mux.Handle("PUT /altoriaplay-service/users/me/password", gate(f.Users, "users", handlers.ChangePassword(st, authMgr, cfg.Auth.BcryptCost, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/account", gate(f.Users, "users", handlers.UpdateAccount(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventoryWithCategories(st, authMgr, cfg.AltoriaPlay.Avatar.Categories)))
 	mux.Handle("GET /altoriaplay-service/inventory/categories", gate(f.Inventory, "inventory", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
@@ -120,7 +120,7 @@ func run() error {
 	// Presence is derived from authenticated device activity sessions. Studio and
 	// each game run own independent leases; runtimes heartbeat and end only their
 	// own session, so closing one activity cannot overwrite another.
-	mux.Handle("GET /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.GetPresence(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.GetPresence(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/studio/start", gate(f.Presence, "presence", handlers.StartStudioPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/games/{game_id}/start", gate(f.Presence, "presence", handlers.StartGamePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
