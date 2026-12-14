@@ -92,7 +92,7 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/auth/register", withIPRateLimit(registerLimiter, gate(f.Auth && f.Registration, "registration", handlers.Register(st, authMgr, int64(cfg.Auth.BcryptCost), cfg.AltoriaPlay.Economy.StartingBalance, cfg.AltoriaPlay.Admin, cfg.AltoriaPlay.PresenceCodes))))
 	mux.Handle("POST /altoriaplay-service/auth/login", withIPRateLimit(loginLimiter, gate(f.Auth, "auth", handlers.Login(st, authMgr, cfg.AltoriaPlay.PresenceCodes))))
 	mux.Handle("POST /altoriaplay-service/auth/logout", gate(f.Auth, "auth", handlers.Logout(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
-	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 
 	// Profiles and inventory.
 	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
@@ -120,13 +120,16 @@ func run() error {
 	// Presence is derived from authenticated device activity sessions. Studio and
 	// each game run own independent leases; runtimes heartbeat and end only their
 	// own session, so closing one activity cannot overwrite another.
-	mux.Handle("GET /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.GetPresence(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	presenceListHandler := gate(f.Presence, "presence", handlers.GetPresence(st, authMgr, cfg.AltoriaPlay.PresenceCodes))
+	mux.Handle("GET /altoriaplay-service/presence", presenceListHandler)
+	// Explicit list alias retained for clients that use /presence/list.
+	mux.Handle("GET /altoriaplay-service/presence/list", presenceListHandler)
 	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/studio/start", gate(f.Presence, "presence", handlers.StartStudioPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/games/{game_id}/start", gate(f.Presence, "presence", handlers.StartGamePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat", gate(f.Presence, "presence", handlers.HeartbeatPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("DELETE /altoriaplay-service/presence/sessions/{session_id}", gate(f.Presence, "presence", handlers.EndPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
-	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/accept", gate(f.Friends, "friends", handlers.AcceptFriendRequest(st, authMgr)))

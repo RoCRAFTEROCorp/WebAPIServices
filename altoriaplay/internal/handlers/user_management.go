@@ -229,25 +229,37 @@ func profileVisibilityAllows(st *store.Store, am *auth.Manager, r *http.Request,
 	return err == nil, err
 }
 
+// presenceVisibleWithSettings applies the same privacy policy to every
+// presence-bearing response. A user can always see their own state.
+func presenceVisibleWithSettings(settings map[string]any, viewerID, profileID int64, isFriend bool) bool {
+	if viewerID == profileID {
+		return true
+	}
+	if settings["show_online_status"] != true || settings["presence_visibility"] == "nobody" {
+		return false
+	}
+	if settings["presence_visibility"] == "friends" {
+		return isFriend
+	}
+	return true
+}
+
 // profilePresenceVisible applies presence privacy consistently across the
-// compact user endpoint and the expanded profile endpoint. Users can always
-// see their own presence; other viewers must satisfy the configured policy.
+// compact user endpoint and the expanded profile endpoint.
 func profilePresenceVisible(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
 	viewerID := optionalRequestUserID(st, am, r)
-	if viewerID == profileID {
-		return true, nil
-	}
 	settings, err := readUserSettings(st, profileID)
 	if err != nil {
 		return false, err
 	}
-	if settings["show_online_status"] != true || settings["presence_visibility"] == "nobody" {
-		return false, nil
+	isFriend := false
+	if viewerID != profileID && settings["presence_visibility"] == "friends" {
+		isFriend, err = userIsFriend(st, viewerID, profileID)
+		if err != nil {
+			return false, err
+		}
 	}
-	if settings["presence_visibility"] == "friends" {
-		return userIsFriend(st, viewerID, profileID)
-	}
-	return true, nil
+	return presenceVisibleWithSettings(settings, viewerID, profileID, isFriend), nil
 }
 
 func GetUserProfile(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
@@ -326,31 +338,84 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		}
 	}
 	if showFriends {
-		rows, queryErr := st.DB.Query(`SELECT u.id,u.username,COALESCE(u.display_name,''),u.avatar_url FROM friends f JOIN users u ON u.id=f.friend_id WHERE f.user_id=? ORDER BY u.username COLLATE NOCASE LIMIT 500`, id)
+		friendIDRows, queryErr := st.DB.Query(`SELECT friend_id FROM friends WHERE user_id=? ORDER BY friend_id LIMIT 500`, id)
 		if queryErr != nil {
 			errJSON(w, 500, "Profile friends lookup failed")
 			return
 		}
-		friends := make([]map[string]any, 0)
-		for rows.Next() {
+		friendIDs := make([]int64, 0)
+		for friendIDRows.Next() {
 			var friendID int64
-			var username, displayName, avatarURL string
-			if scanErr := rows.Scan(&friendID, &username, &displayName, &avatarURL); scanErr != nil {
-				rows.Close()
+			if scanErr := friendIDRows.Scan(&friendID); scanErr != nil {
+				friendIDRows.Close()
 				errJSON(w, 500, "Profile friends data could not be read")
 				return
 			}
-			friends = append(friends, map[string]any{"id": friendID, "username": username, "display_name": displayName, "avatar_url": avatarURL})
+			friendIDs = append(friendIDs, friendID)
 		}
-		if rowsErr := rows.Err(); rowsErr != nil {
-			rows.Close()
+		if rowsErr := friendIDRows.Err(); rowsErr != nil {
+			friendIDRows.Close()
 			errJSON(w, 500, "Profile friends data could not be read")
 			return
 		}
-		rows.Close()
+		if closeErr := friendIDRows.Close(); closeErr != nil {
+			errJSON(w, 500, "Profile friends data could not be read")
+			return
+		}
+		if len(presenceCodes) > 0 {
+			if err := refreshPresenceForUsers(st, friendIDs, presenceCodes[0]); err != nil {
+				errJSON(w, http.StatusInternalServerError, "Profile friends presence lookup failed")
+				return
+			}
+		}
+		friendRows, queryErr := st.DB.Query(`
+			SELECT u.id,u.username,COALESCE(u.display_name,''),COALESCE(u.avatar_url,''),u.presence,
+			       COALESCE(s.settings_json,'{}'),
+			       CASE WHEN EXISTS(SELECT 1 FROM friends vf
+			         WHERE (vf.user_id=? AND vf.friend_id=u.id) OR (vf.user_id=u.id AND vf.friend_id=?))
+			       THEN 1 ELSE 0 END
+			FROM friends f JOIN users u ON u.id=f.friend_id
+			LEFT JOIN user_settings s ON s.user_id=u.id
+			WHERE f.user_id=? ORDER BY u.username COLLATE NOCASE LIMIT 500`, viewerID, viewerID, id)
+		if queryErr != nil {
+			errJSON(w, 500, "Profile friends lookup failed")
+			return
+		}
+		friends := make([]map[string]any, 0, len(friendIDs))
+		for friendRows.Next() {
+			var friendID int64
+			var username, displayName, avatarURL, settingsJSON string
+			var friendPresence, viewerIsFriend int
+			if scanErr := friendRows.Scan(&friendID, &username, &displayName, &avatarURL, &friendPresence, &settingsJSON, &viewerIsFriend); scanErr != nil {
+				friendRows.Close()
+				errJSON(w, 500, "Profile friends data could not be read")
+				return
+			}
+			friendSettings, settingsErr := mergeUserSettingsJSON(settingsJSON)
+			if settingsErr != nil {
+				friendRows.Close()
+				errJSON(w, 500, "Profile friends privacy settings could not be read")
+				return
+			}
+			entry := map[string]any{"id": friendID, "username": username, "display_name": displayName, "avatar_url": avatarURL}
+			if presenceVisibleWithSettings(friendSettings, viewerID, friendID, viewerIsFriend == 1) {
+				entry["presence"] = friendPresence
+			}
+			friends = append(friends, entry)
+		}
+		if rowsErr := friendRows.Err(); rowsErr != nil {
+			friendRows.Close()
+			errJSON(w, 500, "Profile friends data could not be read")
+			return
+		}
+		if closeErr := friendRows.Close(); closeErr != nil {
+			errJSON(w, 500, "Profile friends data could not be read")
+			return
+		}
 		profile["friends"] = friends
 		profile["friends_count"] = friendCount
 	}
+
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM group_members WHERE user_id=?`, id).Scan(&groupCount); err != nil {
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return

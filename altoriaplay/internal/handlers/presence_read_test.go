@@ -123,7 +123,7 @@ func TestPresenceReadEndpointsReconcileStateAndUseConfiguredCodes(t *testing.T) 
 }
 
 func TestPresenceListAndPublicProfilesRespectPresencePrivacy(t *testing.T) {
-	st, am, _ := newPresenceTestFixture(t)
+	st, am, ownerToken := newPresenceTestFixture(t)
 	if _, err := st.DB.Exec(
 		`INSERT INTO user_settings(user_id,settings_json,updated_at) VALUES(1,?,?)`,
 		`{"presence_visibility":"friends","show_online_status":true}`,
@@ -179,5 +179,210 @@ func TestPresenceListAndPublicProfilesRespectPresencePrivacy(t *testing.T) {
 				t.Fatal("anonymous global presence list must hide friends-only presence")
 			}
 		}
+	}
+
+	// The owner can always see their own presence, even when it is hidden from
+	// other viewers by the privacy settings.
+	if _, err := st.DB.Exec(`UPDATE user_settings SET settings_json=?,updated_at=? WHERE user_id=1`, `{"presence_visibility":"nobody","show_online_status":false}`, time.Now().Unix()); err != nil {
+		t.Fatalf("hide owner's presence from other viewers: %v", err)
+	}
+	ownerList := servePresencePath(getPresence, http.MethodGet, "/presence", ownerToken, "", "")
+	if ownerList.Code != http.StatusOK {
+		t.Fatalf("owner GET /presence failed: %d %s", ownerList.Code, ownerList.Body.String())
+	}
+	if err := json.Unmarshal(ownerList.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode owner presence list: %v", err)
+	}
+	foundOwnPresence := false
+	for _, entry := range envelope.Data {
+		if entry["user_id"] == float64(1) {
+			_, foundOwnPresence = entry["presence"]
+		}
+	}
+	if !foundOwnPresence {
+		t.Fatal("authenticated owner must always see their own presence in GET /presence")
+	}
+}
+
+func TestAuthMeReconcilesPresenceWithConfiguredCodes(t *testing.T) {
+	st, am, token := newPresenceTestFixture(t)
+	codes := map[string]int{"online": 110, "in_studio": 220, "in_game": 330}
+
+	startGame := StartGamePresenceSession(st, am, codes)
+	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
+	gameReq.Header.Set("Authorization", "Bearer "+token)
+	gameReq.SetPathValue("game_id", "1")
+	gameRec := httptest.NewRecorder()
+	startGame.ServeHTTP(gameRec, gameReq)
+	_ = presenceSessionID(t, gameRec)
+
+	me := Me(st, am, codes)
+	readMe := func() int {
+		t.Helper()
+		rec := presenceRequest(t, me, http.MethodGet, "/auth/me", token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /auth/me failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var envelope struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Presence int `json:"presence"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("decode GET /auth/me: %v", err)
+		}
+		if !envelope.OK {
+			t.Fatalf("GET /auth/me returned ok=false: %s", rec.Body.String())
+		}
+		return envelope.Data.Presence
+	}
+
+	if got := readMe(); got != codes["in_game"] {
+		t.Fatalf("GET /auth/me should expose configured in_game code %d, got %d", codes["in_game"], got)
+	}
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1`, time.Now().Add(-time.Second).Unix()); err != nil {
+		t.Fatalf("expire game activity lease: %v", err)
+	}
+	if got := readMe(); got != codes["online"] {
+		t.Fatalf("GET /auth/me should reconcile to configured online code %d, got %d", codes["online"], got)
+	}
+}
+
+func TestFriendsListReconcilesPresenceAndRespectsFriendPrivacy(t *testing.T) {
+	st, am, viewerToken := newPresenceTestFixture(t)
+	codes := map[string]int{"online": 110, "in_studio": 220, "in_game": 330}
+
+	if _, err := st.DB.Exec(
+		`INSERT INTO users(username,email,password_hash,presence,created_at) VALUES(?,?,?,?,?)`,
+		"friend_user", "friend@example.test", "not-used", 0, time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert friend user: %v", err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO friends(user_id,friend_id,created_at) VALUES(1,2,?),(2,1,?)`, time.Now().Unix(), time.Now().Unix()); err != nil {
+		t.Fatalf("create friendship: %v", err)
+	}
+	if _, err := st.DB.Exec(
+		`INSERT INTO user_settings(user_id,settings_json,updated_at) VALUES(2,?,?)`,
+		`{"presence_visibility":"friends","show_online_status":true}`,
+		time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("set friend presence privacy: %v", err)
+	}
+	friendToken, err := am.Issue(st, 2)
+	if err != nil {
+		t.Fatalf("issue friend token: %v", err)
+	}
+
+	startGame := StartGamePresenceSession(st, am, codes)
+	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
+	gameReq.Header.Set("Authorization", "Bearer "+friendToken)
+	gameReq.SetPathValue("game_id", "1")
+	gameRec := httptest.NewRecorder()
+	startGame.ServeHTTP(gameRec, gameReq)
+	_ = presenceSessionID(t, gameRec)
+
+	list := ListFriends(st, am, codes)
+	readFriendPresence := func() (int, bool) {
+		t.Helper()
+		rec := presenceRequest(t, list, http.MethodGet, "/friends", viewerToken)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /friends failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var envelope struct {
+			OK   bool             `json:"ok"`
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("decode GET /friends: %v", err)
+		}
+		if !envelope.OK {
+			t.Fatalf("GET /friends returned ok=false: %s", rec.Body.String())
+		}
+		for _, friend := range envelope.Data {
+			if friend["id"] == float64(2) {
+				presence, exists := friend["presence"]
+				if !exists {
+					return 0, false
+				}
+				return int(presence.(float64)), true
+			}
+		}
+		t.Fatal("friend user 2 was not returned by GET /friends")
+		return 0, false
+	}
+
+	if got, exists := readFriendPresence(); !exists || got != codes["in_game"] {
+		t.Fatalf("friend list should expose configured in_game code %d, got %d (present=%v)", codes["in_game"], got, exists)
+	}
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=2`, time.Now().Add(-time.Second).Unix()); err != nil {
+		t.Fatalf("expire friend's game activity lease: %v", err)
+	}
+	if got, exists := readFriendPresence(); !exists || got != codes["online"] {
+		t.Fatalf("friend list should reconcile to configured online code %d, got %d (present=%v)", codes["online"], got, exists)
+	}
+	if _, err := st.DB.Exec(`UPDATE user_settings SET settings_json=?,updated_at=? WHERE user_id=2`, `{"presence_visibility":"nobody","show_online_status":true}`, time.Now().Unix()); err != nil {
+		t.Fatalf("hide friend's presence: %v", err)
+	}
+	if _, exists := readFriendPresence(); exists {
+		t.Fatal("friend list must hide presence when the friend sets presence_visibility=nobody")
+	}
+}
+
+func TestExtendedProfileFriendsIncludePrivacyFilteredPresence(t *testing.T) {
+	st, am, viewerToken := newPresenceTestFixture(t)
+	codes := map[string]int{"online": 110, "in_studio": 220, "in_game": 330}
+	if _, err := st.DB.Exec(
+		`INSERT INTO users(username,email,password_hash,presence,created_at) VALUES(?,?,?,?,?)`,
+		"profile_friend", "profile-friend@example.test", "not-used", 0, time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert profile friend: %v", err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO friends(user_id,friend_id,created_at) VALUES(1,2,?),(2,1,?)`, time.Now().Unix(), time.Now().Unix()); err != nil {
+		t.Fatalf("create profile friendship: %v", err)
+	}
+	if _, err := st.DB.Exec(
+		`INSERT INTO user_settings(user_id,settings_json,updated_at) VALUES(2,?,?)`,
+		`{"presence_visibility":"friends","show_online_status":true}`,
+		time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("set profile friend presence privacy: %v", err)
+	}
+	friendToken, err := am.Issue(st, 2)
+	if err != nil {
+		t.Fatalf("issue profile friend token: %v", err)
+	}
+	startGame := StartGamePresenceSession(st, am, codes)
+	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
+	gameReq.Header.Set("Authorization", "Bearer "+friendToken)
+	gameReq.SetPathValue("game_id", "1")
+	gameRec := httptest.NewRecorder()
+	startGame.ServeHTTP(gameRec, gameReq)
+	_ = presenceSessionID(t, gameRec)
+
+	profile := GetMyProfile(st, am, codes)
+	rec := presenceRequest(t, profile, http.MethodGet, "/users/me/profile", viewerToken)
+	data := responseData(t, rec)
+	friends, ok := data["friends"].([]any)
+	if !ok || len(friends) != 1 {
+		t.Fatalf("expected one friend in extended profile, got %#v", data["friends"])
+	}
+	friend, ok := friends[0].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected friend entry: %#v", friends[0])
+	}
+	if got := friend["presence"]; got != float64(codes["in_game"]) {
+		t.Fatalf("extended profile should include configured in_game presence %d for visible friend, got %#v", codes["in_game"], got)
+	}
+
+	if _, err := st.DB.Exec(`UPDATE user_settings SET settings_json=?,updated_at=? WHERE user_id=2`, `{"presence_visibility":"nobody","show_online_status":true}`, time.Now().Unix()); err != nil {
+		t.Fatalf("hide profile friend's presence: %v", err)
+	}
+	rec = presenceRequest(t, profile, http.MethodGet, "/users/me/profile", viewerToken)
+	data = responseData(t, rec)
+	friends = data["friends"].([]any)
+	friend = friends[0].(map[string]any)
+	if _, exists := friend["presence"]; exists {
+		t.Fatal("extended profile must hide friend presence when presence_visibility=nobody")
 	}
 }

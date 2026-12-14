@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"altoriaplay/internal/auth"
@@ -85,6 +86,42 @@ func refreshAllPresence(st *store.Store, codes map[string]int) error {
 	now := time.Now().Unix()
 	_, err := st.DB.Exec(presenceStateUpdateSQL(""), presenceUpdateArgs(now, codes)...)
 	return err
+}
+
+// refreshPresenceForUsers reconciles a bounded set of users in one SQL update.
+// This is used by friend lists and profile friend collections so those
+// endpoints never return a stale materialized presence value.
+func refreshPresenceForUsers(st *store.Store, userIDs []int64, codes map[string]int) error {
+	if st == nil || st.DB == nil {
+		return errors.New("presence store is invalid")
+	}
+	if len(userIDs) == 0 {
+		return nil
+	}
+	// Keep each update below common SQLite parameter limits even when a user
+	// has a large friend list.
+	const batchSize = 400
+	for start := 0; start < len(userIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(userIDs) {
+			end = len(userIDs)
+		}
+		batch := userIDs[start:end]
+		placeholders := make([]string, len(batch))
+		args := presenceUpdateArgs(time.Now().Unix(), codes)
+		for i, userID := range batch {
+			if userID <= 0 {
+				return errors.New("presence user id is invalid")
+			}
+			placeholders[i] = "?"
+			args = append(args, userID)
+		}
+		where := "WHERE id IN (" + strings.Join(placeholders, ",") + ")"
+		if _, err := st.DB.Exec(presenceStateUpdateSQL(where), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func newPresenceSessionID() (string, error) {

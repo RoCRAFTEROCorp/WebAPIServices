@@ -1267,12 +1267,13 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | POST | /altoriaplay-service/users/me/avatar/items/{id}/wear | Wear an owned, avatar-compatible catalog item |
 | DELETE | /altoriaplay-service/users/me/avatar/items/{id} | Remove a worn item |
 | GET | /altoriaplay-service/presence | Presence list for all users |
+| GET | /altoriaplay-service/presence/list | Alias for the global presence list |
 | PUT | /altoriaplay-service/presence | Legacy Studio-only lease adapter; new clients should use session routes |
 | POST | /altoriaplay-service/presence/sessions/studio/start | Start an authenticated Studio activity session |
 | POST | /altoriaplay-service/presence/sessions/games/{game_id}/start | Start an authenticated game activity session |
 | POST | /altoriaplay-service/presence/sessions/{session_id}/heartbeat | Renew one activity session lease |
 | DELETE | /altoriaplay-service/presence/sessions/{session_id} | End one activity session without affecting other sessions |
-| GET | /altoriaplay-service/friends | Friends list |
+| GET | /altoriaplay-service/friends | Friends list, including privacy-filtered current presence for each friend |
 | POST | /altoriaplay-service/friend-requests | Send a friend request |
 | GET | /altoriaplay-service/friend-requests | Pending incoming requests |
 | POST | /altoriaplay-service/friend-requests/{id}/accept | Accept |
@@ -1471,9 +1472,11 @@ Content-Type: application/json
 
 Settings are persisted in the configured database (SQLite, PostgreSQL, or MySQL), and
 defaults are merged for accounts without saved settings. Presence visibility is applied
-to presence responses; friend-request and direct-message privacy are checked when
-requests are created or sent; and group-invite preferences are checked before an
-invitation is issued. Feature visibility settings are enforced by their corresponding
+consistently to the global presence list, `/auth/me`, public profiles, and friend lists.
+Each user always sees their own presence; other viewers must satisfy that user's
+`show_online_status` and `presence_visibility` settings. Friend-request and direct-message
+privacy are checked when requests are created or sent; group-invite preferences are
+checked before an invitation is issued. Feature visibility settings are enforced by their corresponding
 AltoriaPlay APIs. Changing DM privacy also affects subsequent sends in an existing DM.
 Email and push notification settings are stored preferences only: this backend does not
 include an email or push delivery provider.
@@ -1652,15 +1655,17 @@ not set numeric presence values directly.
   by that bearer only. Other signed-in devices and their sessions are preserved.
 
 The effective state is selected across all active sessions in this order:
-`in_studio` (2) when at least one Studio session is active; otherwise `in_game` (3)
-when at least one game session is active; otherwise `online` (1) when at least one
-authenticated account session remains; otherwise `0` (offline). The global presence
-list and public/current-user profile reads reconcile the state from active leases before
+`in_studio` (`presence_codes.in_studio`) when at least one Studio session is active;
+otherwise `in_game` (`presence_codes.in_game`) when at least one game session is active;
+otherwise `online` (`presence_codes.online`) when at least one authenticated account
+session remains; otherwise `0` (offline). The global presence list, `/auth/me`, public
+and current-user profiles, and friend lists reconcile the state from active leases before
 responding, so an expired lease or revoked token is not exposed as active while waiting
-for the background janitor. Consequently, ending
-a game does not set a user to `online` while Studio is still active, and ending one
-of several game sessions does not hide the remaining game activity. The state codes
-are read from `altoriaplay.presence_codes` in `config.json`.
+for the background janitor. The `/presence/list` path is an alias of `/presence`.
+Consequently, ending a game does not set a user to `online` while Studio is still active,
+and ending one of several game sessions does not hide the remaining game activity. The
+state codes are read from `altoriaplay.presence_codes` in `config.json` (defaults: 1, 2,
+3 respectively).
 
 The legacy `PUT /altoriaplay-service/presence` route remains temporarily for the
 existing Studio auth client: `status=in_studio` renews one Studio lease associated

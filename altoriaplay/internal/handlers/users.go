@@ -197,10 +197,7 @@ func GetPresence(st *store.Store, am *auth.Manager, presenceCodes ...map[string]
 				errJSON(w, 500, "Presence privacy settings could not be read")
 				return
 			}
-			visible := settings["show_online_status"] != false && settings["presence_visibility"] != "nobody"
-			if visible && settings["presence_visibility"] == "friends" && viewerID != id {
-				visible = isFriend == 1
-			}
+			visible := presenceVisibleWithSettings(settings, viewerID, id, isFriend == 1)
 			entry := map[string]any{"user_id": id, "username": username}
 			if visible {
 				entry["presence"] = presence
