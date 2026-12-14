@@ -121,6 +121,8 @@ func (s *Store) init() error {
 		`CREATE TABLE IF NOT EXISTS user_avatar_items(user_id INTEGER NOT NULL,catalog_item_id INTEGER NOT NULL,equipped_at INTEGER NOT NULL,PRIMARY KEY(user_id,catalog_item_id))`,
 		`CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,name TEXT,description TEXT,published INTEGER DEFAULT 0,atpf_blob BLOB,created_at INTEGER,updated_at INTEGER)`,
 		`CREATE TABLE IF NOT EXISTS game_versions(id INTEGER PRIMARY KEY AUTOINCREMENT,game_id BIGINT NOT NULL,owner_id BIGINT NOT NULL,version_number BIGINT NOT NULL,atpf_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,created_at BIGINT NOT NULL,UNIQUE(game_id,version_number),FOREIGN KEY(game_id) REFERENCES games(id) ON DELETE CASCADE)`,
+		`CREATE TABLE IF NOT EXISTS game_servers(server_id VARCHAR(64) PRIMARY KEY,game_id BIGINT NOT NULL,game_version BIGINT NOT NULL DEFAULT 0,host VARCHAR(253) NOT NULL,port BIGINT NOT NULL,transport VARCHAR(16) NOT NULL,max_players BIGINT NOT NULL,player_count BIGINT NOT NULL DEFAULT 0,reserved_players BIGINT NOT NULL DEFAULT 0,status VARCHAR(16) NOT NULL,last_heartbeat BIGINT NOT NULL,created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL,FOREIGN KEY(game_id) REFERENCES games(id) ON DELETE CASCADE)`,
+		`CREATE TABLE IF NOT EXISTS game_join_tickets(ticket_hash CHAR(64) PRIMARY KEY,user_id BIGINT NOT NULL,game_id BIGINT NOT NULL,server_id VARCHAR(64) NOT NULL,expires_at BIGINT NOT NULL,created_at BIGINT NOT NULL,redeemed_at BIGINT NOT NULL DEFAULT 0,FOREIGN KEY(game_id) REFERENCES games(id) ON DELETE CASCADE)`,
 		`CREATE TABLE IF NOT EXISTS development_assets(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL,name VARCHAR(128) NOT NULL,description VARCHAR(4000) NOT NULL DEFAULT '',asset_type VARCHAR(64) NOT NULL,format VARCHAR(16) NOT NULL,asset_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,visibility VARCHAR(16) NOT NULL DEFAULT 'private',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS development_asset_versions(id INTEGER PRIMARY KEY AUTOINCREMENT,asset_id BIGINT NOT NULL,owner_id BIGINT NOT NULL,version_number BIGINT NOT NULL,asset_blob BLOB NOT NULL,sha256 CHAR(64) NOT NULL,comment VARCHAR(1000) NOT NULL DEFAULT '',created_at BIGINT NOT NULL,UNIQUE(asset_id,version_number),FOREIGN KEY(asset_id) REFERENCES development_assets(id) ON DELETE CASCADE)`,
 		`CREATE TABLE IF NOT EXISTS asset_upload_sessions(upload_id VARCHAR(64) PRIMARY KEY,asset_id BIGINT NOT NULL DEFAULT 0,owner_id BIGINT NOT NULL,name VARCHAR(128) NOT NULL,description VARCHAR(4000) NOT NULL DEFAULT '',asset_type VARCHAR(64) NOT NULL,format VARCHAR(16) NOT NULL,visibility VARCHAR(16) NOT NULL,total_bytes BIGINT NOT NULL,chunk_size BIGINT NOT NULL,expected_sha256 CHAR(64) NOT NULL,created_at BIGINT NOT NULL,expires_at BIGINT NOT NULL)`,
@@ -155,6 +157,8 @@ func (s *Store) init() error {
 		{"users", "profile_banner_url", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "website", "TEXT NOT NULL DEFAULT ''"},
 		{"asset_upload_sessions", "asset_id", "BIGINT NOT NULL DEFAULT 0"},
+		{"game_servers", "reserved_players", "BIGINT NOT NULL DEFAULT 0"},
+		{"game_servers", "game_version", "BIGINT NOT NULL DEFAULT 0"},
 	} {
 		var exists int
 		var check string
@@ -193,6 +197,10 @@ func (s *Store) init() error {
 		`CREATE INDEX IF NOT EXISTS idx_catalog_creator ON catalog_items(creator_id,published,id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_games_owner ON games(owner_id,updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_game_versions_game ON game_versions(game_id,version_number DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_game_servers_matchmaking ON game_servers(game_id,status,last_heartbeat,player_count)`,
+		`CREATE INDEX IF NOT EXISTS idx_game_servers_matchmaking_version ON game_servers(game_id,game_version,status,last_heartbeat,player_count)`,
+		`CREATE INDEX IF NOT EXISTS idx_game_join_tickets_expiry ON game_join_tickets(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_game_join_tickets_server ON game_join_tickets(server_id,expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_development_assets_owner ON development_assets(owner_id,updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_development_asset_versions_asset ON development_asset_versions(asset_id,version_number DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_asset_upload_sessions_expiry ON asset_upload_sessions(expires_at)`,

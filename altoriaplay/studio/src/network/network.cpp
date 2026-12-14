@@ -467,6 +467,19 @@ std::unique_ptr<NetworkClient> create_network_client() {
     return std::make_unique<TcpClient>();
 }
 
+std::unique_ptr<NetworkClient> create_network_client(const std::string& backend) {
+    if (backend == "tcp" || backend == "TCP")
+        return std::make_unique<TcpClient>();
+    if (backend == "enet" || backend == "ENet" || backend == "ENET") {
+#ifdef ALTORIA_HAS_ENET
+        return create_enet_client();
+#else
+        return nullptr;
+#endif
+    }
+    return create_network_client();
+}
+
 #ifndef ALTORIA_HAS_ENET
 std::unique_ptr<NetworkServer> create_enet_server() { return nullptr; }
 std::unique_ptr<NetworkClient> create_enet_client() { return nullptr; }

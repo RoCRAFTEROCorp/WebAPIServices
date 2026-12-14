@@ -43,6 +43,7 @@ public:
     QNetworkReply* createGame(const QString& name, const QString& description);
     QNetworkReply* updateGame(qint64 gameId, const QString& name, const QString& description);
     QNetworkReply* downloadGame(qint64 gameId);
+    QNetworkReply* requestGameJoinTicket(qint64 gameId);
     QNetworkReply* publishGame(qint64 gameId, const QByteArray& atpfBytes);
     QNetworkReply* saveGameDraft(qint64 gameId, const QByteArray& atpfBytes);
     QNetworkReply* getGame(qint64 gameId);

@@ -78,3 +78,15 @@ Con `ALTORIA_ENABLE_LUAU=OFF`, el servidor y Player no ejecutan scripts Luau. Lo
 7. Ampliar el puente Luau y los servicios del motor, con sandbox, cuotas, manejo de errores y pruebas de compatibilidad de place.
 
 Esta entrega implementa bases concretas de las siete fases, pero no debe considerarse aún una reescritura completa ni una versión de producción.
+
+
+## Addendum: flujo de publicación y acceso directo
+
+La entrega posterior `../MATCHMAKING_IMPLEMENTATION_REPORT.md` amplía la fase 7 y
+completa el flujo de admisión con endpoints Go de registro, heartbeat, matchmaking y
+canje de tickets de acceso; Player solicita un servidor, descarga la versión inmutable
+y se conecta automáticamente. Este addendum sustituye la nota anterior de que el
+endpoint de ticket aún no estaba definido. El transporte anuncia y filtra capacidades
+TCP/ENet, y el ticket es de un solo uso, ligado a servidor/juego y con expiración de
+cinco minutos. El reporte posterior especifica las limitaciones de seguridad y las
+pruebas no ejecutables en este entorno.

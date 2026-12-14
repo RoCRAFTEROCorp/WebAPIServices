@@ -68,6 +68,9 @@ public:
 
 std::unique_ptr<NetworkServer> create_network_server();
 std::unique_ptr<NetworkClient> create_network_client();
+// Select the negotiated transport returned by AltoriaPlay matchmaking.
+// Unknown/empty values intentionally use the build's default backend.
+std::unique_ptr<NetworkClient> create_network_client(const std::string& backend);
 std::unique_ptr<NetworkServer> create_enet_server();
 std::unique_ptr<NetworkClient> create_enet_client();
 

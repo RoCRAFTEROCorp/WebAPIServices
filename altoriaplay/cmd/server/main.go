@@ -166,6 +166,15 @@ func run() error {
 	mux.Handle("DELETE /altoriaplay-service/games/{id}", gate(f.Games, "games", handlers.DeleteGame(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/games/{id}/download", withSemaphore(downloadSlots, gate(f.Games, "games", handlers.DownloadGame(st, authMgr))))
 
+	// Matchmaking and dedicated-server control plane. The shared service key is
+	// read only from the process environment and is never exposed to Player.
+	gameServerKey := os.Getenv("ALTORIAPLAY_GAME_SERVER_KEY")
+	mux.Handle("POST /altoriaplay-service/games/{id}/join", gate(f.Games, "games", handlers.RequestGameJoin(st, authMgr)))
+	mux.Handle("POST /altoriaplay-service/internal/game-servers/register", handlers.RegisterGameServer(st, gameServerKey))
+	mux.Handle("PUT /altoriaplay-service/internal/game-servers/{server_id}/heartbeat", handlers.HeartbeatGameServer(st, gameServerKey))
+	mux.Handle("DELETE /altoriaplay-service/internal/game-servers/{server_id}", handlers.UnregisterGameServer(st, gameServerKey))
+	mux.Handle("POST /altoriaplay-service/internal/game-servers/{server_id}/tickets/redeem", handlers.RedeemGameJoinTicket(st, gameServerKey))
+
 	// Development assets for Studio and game dependency management.
 	mux.Handle("GET /altoriaplay-service/assets", gate(f.Catalog, "catalog", handlers.ListDevelopmentAssets(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/assets/uploads", gate(f.Catalog, "catalog", handlers.CreateAssetUploadSession(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes)))

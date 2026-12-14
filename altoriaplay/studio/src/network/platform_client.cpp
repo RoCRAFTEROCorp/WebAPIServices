@@ -165,7 +165,19 @@ QNetworkReply* PlatformClient::updateGame(qint64 gameId, const QString& name, co
 }
 
 QNetworkReply* PlatformClient::downloadGame(qint64 gameId) {
-    return request("GET", QString("/altoriaplay-service/games/%1/download").arg(gameId), {}, {});
+    if (gameId <= 0) return nullptr;
+    return request("GET", QString("/altoriaplay-service/games/%1/download").arg(gameId), {}, {}, 240000);
+}
+
+QNetworkReply* PlatformClient::requestGameJoinTicket(qint64 gameId) {
+    if (gameId <= 0) return nullptr;
+    QJsonArray transports{QStringLiteral("tcp")};
+#ifdef ALTORIA_HAS_ENET
+    transports.append(QStringLiteral("enet"));
+#endif
+    const QJsonObject body{{QStringLiteral("transports"), transports}};
+    return request("POST", QString("/altoriaplay-service/games/%1/join").arg(gameId),
+                   QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json", 15000);
 }
 
 QNetworkReply* PlatformClient::publishGame(qint64 gameId, const QByteArray& atpfBytes) {
@@ -192,7 +204,8 @@ QNetworkReply* PlatformClient::listGameVersions(qint64 gameId) {
 }
 
 QNetworkReply* PlatformClient::downloadGameVersion(qint64 gameId, qint64 versionId) {
-    return request("GET", QString("/altoriaplay-service/games/%1/versions/%2/download").arg(gameId).arg(versionId), {}, {});
+    if (gameId <= 0 || versionId <= 0) return nullptr;
+    return request("GET", QString("/altoriaplay-service/games/%1/versions/%2/download").arg(gameId).arg(versionId), {}, {}, 240000);
 }
 
 QNetworkReply* PlatformClient::deleteGame(qint64 gameId) {

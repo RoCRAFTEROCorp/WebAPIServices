@@ -1,4 +1,5 @@
 #include "network/protocol.hpp"
+#include "network/network.hpp"
 #include "engine/character.hpp"
 
 #include <cmath>
@@ -13,6 +14,17 @@ void check(bool condition, const char* message, bool& ok) {
 
 int main() {
     bool ok = true;
+    auto tcpClient = altoria::create_network_client("tcp");
+    check(tcpClient && std::string(tcpClient->backend_name()) == "TCP",
+          "matchmaking can select TCP explicitly", ok);
+#ifdef ALTORIA_HAS_ENET
+    auto enetClient = altoria::create_network_client("enet");
+    check(enetClient && std::string(enetClient->backend_name()) == "ENet",
+          "matchmaking can select ENet explicitly", ok);
+#else
+    check(!altoria::create_network_client("enet"),
+          "ENet selection fails clearly when ENet is not compiled", ok);
+#endif
     std::string encoded;
     const std::string payload = "{\"type\":\"input\",\"seq\":7}";
     check(altoria::netproto::encode(payload, altoria::NetworkChannel::Input, false, 42, encoded),

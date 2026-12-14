@@ -1301,7 +1301,86 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | GET | /altoriaplay-service/games/{id} | Game metadata |
 | PUT | /altoriaplay-service/games/{id} | Update name/description |
 | POST | /altoriaplay-service/games/{id}/publish | Upload a .ATPF (raw body or {"atpf_b64":"…"}) |
-| GET | /altoriaplay-service/games/{id}/download | Download the .ATPF |
+| GET | /altoriaplay-service/games/{id}/publish/status | Read latest publication metadata |
+| GET | /altoriaplay-service/games/{id}/versions | List immutable published versions (owner) |
+| GET | /altoriaplay-service/games/{id}/versions/{version_id}/download | Download an immutable published build |
+| POST | /altoriaplay-service/games/{id}/join | Allocate a server and issue a one-use join ticket (signed-in user) |
+| GET | /altoriaplay-service/games/{id}/download | Download the current .ATPF |
+
+### Matchmaking and dedicated-server control plane
+
+The Player flow uses `POST /games/{id}/join` after a user selects **Play**. Its JSON
+body may contain `{"transports":["tcp"]}` or `{"transports":["tcp","enet"]}`;
+Player supplies only the transports compiled into its binary. For older clients that
+omit this field, the API preserves compatibility by allowing both transports. The API
+checks publication and visibility, filters registered servers by those capabilities,
+chooses a live server for the latest published version, reserves one player slot, and
+returns its endpoint, transport, immutable version ID, SHA-256, and a 5-minute one-use
+ticket. Player downloads that exact version,
+checks SHA-256, connects using the advertised TCP or ENet transport, and sends only the
+join ticket. The dedicated server redeems it using its service key; the user's account
+bearer token is never sent to the game server.
+
+Dedicated-server-only routes (not for Player or Studio clients):
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | /altoriaplay-service/internal/game-servers/register | Register host, port, transport, current game version, and capacity |
+| PUT | /altoriaplay-service/internal/game-servers/{server_id}/heartbeat | Renew the 35-second lease and report active players |
+| POST | /altoriaplay-service/internal/game-servers/{server_id}/tickets/redeem | Atomically redeem a ticket for this server |
+| DELETE | /altoriaplay-service/internal/game-servers/{server_id} | Mark the server offline and release pending reservations |
+
+These internal routes require `X-AltoriaPlay-Server-Key`. Set the same randomly
+generated secret (at least 32 characters; use 64 hex characters) in the Go API process
+and in each dedicated-server process as `ALTORIAPLAY_GAME_SERVER_KEY`. Generate one with
+`openssl rand -hex 32`. Never place this key in Player, Studio, a user account token, a
+published ATPF file, or a command-line argument. Dedicated servers must use HTTPS for
+the API control plane (plain HTTP is accepted only for localhost development).
+
+A dedicated server must register the exact **latest published version number**. The
+`--publish` response includes `"version"`; pass that number as `--game-version`. If a
+new version is published, servers running the old build stop matching new joins until
+they are replaced/restarted with the new ATPF and version. For a legacy published game
+with no `game_versions` history, use version `0`.
+
+Example deployment (replace the values with your real API URL, game ID, version, host,
+and file):
+
+```bash
+# Generate a secret once, then store the exact same value securely in the Go API
+# service environment and in each dedicated-server environment.
+openssl rand -hex 32
+export ALTORIAPLAY_GAME_SERVER_KEY="<same-64-hex-character-secret>"
+
+# Publish the place from Studio; response JSON includes {"version": N}.
+export ALTORIA_TOKEN="<creator-account-token>"
+./altoria-studio-cli --publish https://api.example.com 123 ./MyPlace.atpf
+
+# Start a dedicated server for that published build.
+export ALTORIA_API_URL="https://api.example.com"
+export ALTORIAPLAY_GAME_SERVER_KEY="<same-64-hex-character-secret>"
+./altoria-game-server --place ./MyPlace.atpf --bind 0.0.0.0 --port 27015 \
+  --api-url https://api.example.com --game-id 123 --game-version N \
+  --advertise game.example.net --max-players 32
+```
+
+Open the advertised game port in the firewall: TCP for a TCP build, or UDP for an
+ENet build. The registered transport is detected from the server binary, and Player
+selects it automatically. Player users only sign in, select the published game, and
+press **Play**; there is no address, port, or service-token configuration in the UI.
+
+Matchmaking currently selects among already-running registered dedicated servers; it
+does not provision cloud machines or launch servers automatically. If no server for the
+latest version has a current heartbeat or free capacity, `POST /games/{id}/join` returns
+HTTP 503 and Player asks the user to retry. Tickets are stored only as SHA-256 digests,
+are bound to one game and server, expire after 5 minutes, and can be redeemed once.
+
+**Transport security caveat:** the API control plane requires HTTPS, but the game
+connection currently uses the selected TCP/ENet transport without application-layer
+encryption. The ticket is short-lived and single-use, but it is a bearer credential on
+the game connection and could be observed or raced on an untrusted network. Before a
+public production rollout, add TLS/DTLS or an equivalent authenticated encrypted game
+transport, plus rate limiting/abuse controls at the edge.
 
 ### AltoriaPlay — forums, groups, chat
 

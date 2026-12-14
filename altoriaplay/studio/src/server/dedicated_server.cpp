@@ -12,6 +12,7 @@
 #include <limits>
 #include <iterator>
 #include <sstream>
+#include <exception>
 
 namespace altoria::server {
 namespace {
@@ -225,8 +226,15 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
         error = "invalid bind address, server port, tick rate (10-240), player limit (1-256), or message rate";
         return false;
     }
-    if (!is_loopback_bind(config.bind_address) && config.authentication_token.size() < 32) {
-        error = "non-loopback binds require an authentication token of at least 32 characters";
+    const bool platformConfigured = config.platform_game_id > 0 || !config.platform_server_key.empty() ||
+        !config.advertise_host.empty();
+    if (platformConfigured && (config.platform_game_id <= 0 || config.api_base_url.empty() ||
+        config.platform_server_key.size() < 32 || config.advertise_host.empty())) {
+        error = "AltoriaPlay matchmaking requires --game-id, --game-version (current published version), --api-url, --advertise, and ALTORIAPLAY_GAME_SERVER_KEY";
+        return false;
+    }
+    if (!platformConfigured && !is_loopback_bind(config.bind_address) && config.authentication_token.size() < 32) {
+        error = "non-loopback binds require matchmaking registration or a legacy authentication token of at least 32 characters";
         return false;
     }
     if (!config.authentication_token.empty() && config.authentication_token.size() < 32) {
@@ -239,6 +247,7 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
     stats_ = {};
     authenticated_peers_.clear();
     peer_rates_.clear();
+    platform_player_count_.store(0);
     players_.clear();
     simulation_accumulator_ = 0.0f;
     simulation_step_ = 1.0f / config.tick_rate;
@@ -336,10 +345,111 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
         shutdown();
         return false;
     }
+    if (config_.platform_game_id > 0) {
+        std::string transport = network_->backend_name() && std::string(network_->backend_name()) == "ENet" ? "enet" : "tcp";
+        platform_control_ = std::make_unique<PlatformControlClient>(config_.api_base_url,
+            config_.platform_server_key, config_.platform_game_id, config_.platform_game_version,
+            config_.advertise_host, config_.port, config_.max_players, transport);
+        if (!platform_control_->registerServer(error)) {
+            error = "AltoriaPlay server registration failed: " + error;
+            shutdown();
+            return false;
+        }
+        platform_player_count_.store(0);
+        try {
+            startPlatformHeartbeat();
+        } catch (const std::exception& exception) {
+            error = std::string("could not start AltoriaPlay heartbeat worker: ") + exception.what();
+            shutdown();
+            return false;
+        }
+    }
     stats_.physics_bodies = bodies_.size();
     running_ = true;
     error.clear();
     return true;
+}
+
+void DedicatedServer::startPlatformHeartbeat() {
+    if (!platform_control_ || platform_heartbeat_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(platform_heartbeat_mutex_);
+        platform_heartbeat_stop_ = false;
+    }
+    platform_heartbeat_failed_.store(false);
+    platform_heartbeat_thread_ = std::thread([this] {
+        std::unique_lock<std::mutex> lock(platform_heartbeat_mutex_);
+        while (!platform_heartbeat_cv_.wait_for(lock, std::chrono::seconds(10), [this] {
+            return platform_heartbeat_stop_;
+        })) {
+            const int playerCount = platform_player_count_.load();
+            lock.unlock();
+            std::string heartbeatError;
+            const bool success = platform_control_ && platform_control_->heartbeat(playerCount, heartbeatError);
+            platform_heartbeat_failed_.store(!success);
+            lock.lock();
+        }
+    });
+}
+
+void DedicatedServer::stopPlatformHeartbeat() {
+    {
+        std::lock_guard<std::mutex> lock(platform_heartbeat_mutex_);
+        platform_heartbeat_stop_ = true;
+    }
+    platform_heartbeat_cv_.notify_all();
+    if (platform_heartbeat_thread_.joinable()) platform_heartbeat_thread_.join();
+}
+
+void DedicatedServer::finishPendingTicketRedemptions() {
+    for (auto it = pending_ticket_redemptions_.begin(); it != pending_ticket_redemptions_.end();) {
+        if (!it->result.valid() || it->result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        const PeerID peer = it->peer;
+        TicketRedemptionResult result;
+        try {
+            result = it->result.get();
+        } catch (const std::exception& exception) {
+            result.error = exception.what();
+        } catch (...) {
+            result.error = "unexpected ticket redemption failure";
+        }
+        it = pending_ticket_redemptions_.erase(it);
+        authenticating_peers_.erase(peer);
+
+        // A client may disconnect while the HTTPS redemption is in flight.
+        // Its next heartbeat reconciles the server's player count with reality.
+        if (peer_rates_.find(peer) == peer_rates_.end() || !network_) continue;
+
+        if (!result.valid) {
+            ++stats_.authentication_failures;
+            ++stats_.rejected_messages;
+            network_->send(peer, "{\"type\":\"authentication_failed\"}");
+            network_->kick(peer);
+            peer_rates_.erase(peer);
+            players_.erase(peer);
+            if (!result.error.empty()) last_error_ = "join ticket rejected: " + result.error;
+            continue;
+        }
+        if (authenticated_peers_.size() >= static_cast<std::size_t>(config_.max_players)) {
+            ++stats_.rejected_messages;
+            network_->send(peer, "{\"type\":\"rejected\",\"reason\":\"server_full\"}");
+            network_->kick(peer);
+            peer_rates_.erase(peer);
+            players_.erase(peer);
+            continue;
+        }
+
+        authenticated_peers_.insert(peer);
+        ++stats_.players_connected;
+        PlayerRuntime player;
+        player.account_user_id = result.account_user_id;
+        player.controller.respawn(spawn_x_, spawn_y_, spawn_z_);
+        players_.emplace(peer, std::move(player));
+        send_welcome(peer, result.account_user_id);
+    }
 }
 
 void DedicatedServer::tick(float elapsed_seconds) {
@@ -352,7 +462,7 @@ void DedicatedServer::tick(float elapsed_seconds) {
     for (const auto& event : events) {
         if (event.type == NetworkEventType::Connected) {
             peer_rates_[event.peer] = PeerRate{std::chrono::steady_clock::now(), 0, 0};
-            if (config_.authentication_token.empty()) {
+            if (config_.authentication_token.empty() && !platform_control_) {
                 if (authenticated_peers_.size() >= static_cast<std::size_t>(config_.max_players)) {
                     ++stats_.rejected_messages;
                     network_->send(event.peer, "{\"type\":\"rejected\",\"reason\":\"server_full\"}");
@@ -366,17 +476,27 @@ void DedicatedServer::tick(float elapsed_seconds) {
                     send_welcome(event.peer);
                 }
             } else {
-                network_->send(event.peer, "{\"type\":\"hello\",\"protocol\":2,\"auth_required\":true}");
+                network_->send(event.peer, "{\"type\":\"hello\",\"protocol\":2,\"auth_required\":true,\"auth_scheme\":\"altoriaplay_join_ticket\"}");
             }
         } else if (event.type == NetworkEventType::Disconnected) {
             if (authenticated_peers_.erase(event.peer) > 0 && stats_.players_connected > 0) --stats_.players_connected;
             peer_rates_.erase(event.peer);
+            authenticating_peers_.erase(event.peer);
             players_.erase(event.peer);
         } else if (event.type == NetworkEventType::Message) {
             ++stats_.messages_received;
             process_message(event.peer, event.data, event.channel);
         }
     }
+    finishPendingTicketRedemptions();
+    // Count in-flight ticket redemptions as occupied slots too. The API may
+    // already have atomically converted a reservation into player_count while
+    // the HTTPS response is still being processed by this server tick.
+    platform_player_count_.store(static_cast<int>(authenticated_peers_.size() + authenticating_peers_.size()));
+    if (platform_heartbeat_failed_.load())
+        last_error_ = "AltoriaPlay matchmaking heartbeat failed; new joins may be temporarily unavailable";
+    else if (last_error_.rfind("AltoriaPlay matchmaking heartbeat failed", 0) == 0)
+        last_error_.clear();
 
     // Bounded fixed-step simulation. A long host stall may drop excess accumulated
     // time instead of allowing an unbounded catch-up spiral.
@@ -447,11 +567,12 @@ void DedicatedServer::tick(float elapsed_seconds) {
     }
 }
 
-void DedicatedServer::send_welcome(PeerID peer) {
+void DedicatedServer::send_welcome(PeerID peer, int64_t accountUserId) {
     if (!network_) return;
     std::ostringstream out;
     out << "{\"type\":\"welcome\",\"protocol\":2,\"tick_rate\":"
-        << config_.tick_rate << ",\"player_id\":" << peer << ",\"server_authoritative\":true}";
+        << config_.tick_rate << ",\"player_id\":" << peer << ",\"account_user_id\":"
+        << accountUserId << ",\"server_authoritative\":true}";
     network_->send_on_channel(peer, out.str(), NetworkChannel::Control, true);
 }
 
@@ -498,9 +619,50 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message, N
             peer_rates_.erase(peer);
             return;
         }
+        if (authenticating_peers_.count(peer)) return;
         const std::string type = json_string_field(message, "type");
         const std::string token = json_string_field(message, "token");
-        if (type != "authenticate" || !constant_time_equal(token, config_.authentication_token)) {
+        int64_t accountUserId = 0;
+        bool credentialValid = false;
+        // Check local + in-flight slots before consuming a one-use ticket. The
+        // API separately reserves capacity across all dedicated-server clients.
+        if (authenticated_peers_.size() + authenticating_peers_.size() >= static_cast<std::size_t>(config_.max_players)) {
+            ++stats_.rejected_messages;
+            network_->send(peer, "{\"type\":\"rejected\",\"reason\":\"server_full\"}");
+            network_->kick(peer);
+            peer_rates_.erase(peer);
+            players_.erase(peer);
+            return;
+        }
+        if (type == "authenticate" && platform_control_) {
+            const std::string ticket = json_string_field(message, "ticket");
+            PlatformControlClient* control = platform_control_.get();
+            const int64_t expectedGameId = config_.platform_game_id;
+            try {
+                PendingTicketRedemption pending;
+                pending.peer = peer;
+                pending.result = std::async(std::launch::async, [control, ticket, expectedGameId] {
+                    TicketRedemptionResult result;
+                    result.valid = control->redeemJoinTicket(ticket, expectedGameId,
+                                                              result.account_user_id, result.error);
+                    return result;
+                });
+                authenticating_peers_.insert(peer);
+                pending_ticket_redemptions_.push_back(std::move(pending));
+            } catch (const std::exception& exception) {
+                authenticating_peers_.erase(peer);
+                ++stats_.authentication_failures;
+                ++stats_.rejected_messages;
+                network_->send(peer, "{\"type\":\"authentication_failed\"}");
+                network_->kick(peer);
+                peer_rates_.erase(peer);
+                last_error_ = std::string("could not start join ticket validation: ") + exception.what();
+            }
+            return;
+        } else if (type == "authenticate" && !config_.authentication_token.empty()) {
+            credentialValid = constant_time_equal(token, config_.authentication_token);
+        }
+        if (!credentialValid) {
             ++stats_.authentication_failures;
             ++stats_.rejected_messages;
             network_->send(peer, "{\"type\":\"authentication_failed\"}");
@@ -509,20 +671,13 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message, N
             players_.erase(peer);
             return;
         }
-        if (authenticated_peers_.size() >= static_cast<std::size_t>(config_.max_players)) {
-            ++stats_.rejected_messages;
-            network_->send(peer, "{\"type\":\"rejected\",\"reason\":\"server_full\"}");
-            network_->kick(peer);
-            peer_rates_.erase(peer);
-            players_.erase(peer);
-            return;
-        }
         authenticated_peers_.insert(peer);
         ++stats_.players_connected;
         PlayerRuntime player;
+        player.account_user_id = accountUserId;
         player.controller.respawn(spawn_x_, spawn_y_, spawn_z_);
         players_.emplace(peer, std::move(player));
-        send_welcome(peer);
+        send_welcome(peer, accountUserId);
         return;
     }
 
@@ -631,7 +786,18 @@ void DedicatedServer::shutdown() {
             last_error_ = "server place persistence failed: " + error;
         }
     }
-    if (server_scripts_) { server_scripts_->stop(); server_scripts_.reset(); }
+    stopPlatformHeartbeat();
+    for (auto& pending : pending_ticket_redemptions_) {
+        if (pending.result.valid()) pending.result.wait();
+    }
+    pending_ticket_redemptions_.clear();
+    authenticating_peers_.clear();
+    if (platform_control_) {
+        std::string unregisterError;
+        if (!platform_control_->unregisterServer(unregisterError) && !unregisterError.empty())
+            last_error_ = "AltoriaPlay server unregister failed: " + unregisterError;
+        platform_control_.reset();
+    }
     heartbeat_event_id_.clear();
     stepped_event_id_.clear();
     if (network_) { network_->shutdown(); network_.reset(); }

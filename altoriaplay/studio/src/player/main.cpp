@@ -10,6 +10,7 @@
 #include <QByteArray>
 #include <QCloseEvent>
 #include <QColor>
+#include <QCryptographicHash>
 #include <QComboBox>
 #include <QDir>
 #include <QDockWidget>
@@ -391,21 +392,8 @@ public:
         viewport_->setDocument(&document_);
         setCentralWidget(viewport_);
         auto* connectionBar = addToolBar(QStringLiteral("Game connection"));
-        hostInput_ = new QLineEdit(QStringLiteral("127.0.0.1"), this);
-        hostInput_->setMaximumWidth(180);
-        portInput_ = new QLineEdit(QStringLiteral("27015"), this);
-        portInput_->setMaximumWidth(72);
-        tokenInput_ = new QLineEdit(this);
-        tokenInput_->setEchoMode(QLineEdit::Password);
-        tokenInput_->setPlaceholderText(QStringLiteral("Server access token (not account token)"));
-        tokenInput_->setMaximumWidth(260);
-        auto* connectButton = new QPushButton(QStringLiteral("Connect"), this);
-        connectionBar->addWidget(new QLabel(QStringLiteral("Server:"), this));
-        connectionBar->addWidget(hostInput_);
-        connectionBar->addWidget(new QLabel(QStringLiteral("Port:"), this));
-        connectionBar->addWidget(portInput_);
-        connectionBar->addWidget(tokenInput_);
-        connectionBar->addWidget(connectButton);
+        connectionStatus_ = new QLabel(QStringLiteral("Waiting for AltoriaPlay matchmaking…"), this);
+        connectionBar->addWidget(connectionStatus_);
 
         auto* chatDock = new QDockWidget(QStringLiteral("In-game chat"), this);
         auto* chatPanel = new QWidget(chatDock);
@@ -425,19 +413,9 @@ public:
         connect(sendGameChat, &QPushButton::clicked, this, [this] { sendInGameChat(); });
         connect(gameChatInput_, &QLineEdit::returnPressed, this, [this] { sendInGameChat(); });
 
-        connect(connectButton, &QPushButton::clicked, this, [this] {
-            bool ok = false;
-            const uint port = portInput_->text().toUInt(&ok);
-            if (!ok || port == 0 || port > 65535) {
-                statusBar()->showMessage(QStringLiteral("Enter a valid server port."), 4000);
-                return;
-            }
-            connectToGameServer(hostInput_->text().trimmed(), static_cast<quint16>(port), tokenInput_->text());
-        });
         statusBar()->showMessage(QStringLiteral("WASD: move · Space: jump · Shift: sprint · Right mouse: orbit · Wheel: zoom"));
         startClientScripts();
 
-        networkClient_ = altoria::create_network_client();
         frameTimer_.setInterval(16);
         connect(&frameTimer_, &QTimer::timeout, this, [this] { updateFrame(); });
         frameClock_.start();
@@ -459,16 +437,26 @@ public:
 
     void attachPlatformClient(altoria::qt::PlatformClient* platform) { platform_ = platform; }
 
-    void connectToGameServer(const QString& host, quint16 port, const QString& serverAccessToken) {
-        if (!networkClient_) return;
-        const std::string hostUtf8 = host.toStdString();
-        if (!networkClient_->connect(hostUtf8, port)) {
-            statusBar()->showMessage(QStringLiteral("Could not connect to game server."), 5000);
+    void connectToGameServer(const QString& host, quint16 port, const QString& joinTicket, const QString& transport) {
+        if (host.trimmed().isEmpty() || port == 0 || joinTicket.size() != 64 ||
+            (transport != QStringLiteral("tcp") && transport != QStringLiteral("enet"))) {
+            statusBar()->showMessage(QStringLiteral("AltoriaPlay returned invalid matchmaking details."), 7000);
             return;
         }
-        serverToken_ = serverAccessToken.toStdString();
+        networkClient_ = altoria::create_network_client(transport.toStdString());
+        if (!networkClient_) {
+            statusBar()->showMessage(QStringLiteral("This Player build does not include the server's %1 transport.").arg(transport), 8000);
+            return;
+        }
+        if (!networkClient_->connect(host.toStdString(), port)) {
+            networkClient_.reset();
+            statusBar()->showMessage(QStringLiteral("Could not connect to the allocated game server."), 7000);
+            return;
+        }
+        serverJoinTicket_ = joinTicket.toStdString();
         networkConnected_ = true;
-        statusBar()->showMessage(QStringLiteral("Connecting to game server…"));
+        if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Connecting to %1:%2…").arg(host).arg(port));
+        statusBar()->showMessage(QStringLiteral("Connecting to your allocated AltoriaPlay server…"));
     }
 
 protected:
@@ -548,6 +536,7 @@ private:
             if (event.type == altoria::NetworkEventType::Disconnected) {
                 networkConnected_ = false;
                 serverAuthenticated_ = false;
+                if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Disconnected from game server"));
                 statusBar()->showMessage(QStringLiteral("Disconnected from game server."));
             } else if (event.type == altoria::NetworkEventType::Connected) {
                 // The server's hello message is the point at which the client
@@ -562,7 +551,9 @@ private:
                 } else if (type == QStringLiteral("welcome")) {
                     serverAuthenticated_ = true;
                     localPlayerId_ = object.value(QStringLiteral("player_id")).toVariant().toLongLong();
+                    if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Connected · server-authoritative session"));
                     statusBar()->showMessage(QStringLiteral("Connected · server-authoritative session"));
+                    beginGamePresenceSession();
                 } else if (type == QStringLiteral("state")) {
                     viewport_->applyServerSnapshot(object.value(QStringLiteral("players")).toArray(), localPlayerId_);
                 } else if (type == QStringLiteral("chat")) {
@@ -611,12 +602,31 @@ private:
     }
 
     void sendServerAuthentication() {
-        if (!networkClient_ || serverToken_.empty()) return;
+        if (!networkClient_ || serverJoinTicket_.empty()) return;
         QJsonObject auth;
         auth.insert(QStringLiteral("type"), QStringLiteral("authenticate"));
-        auth.insert(QStringLiteral("token"), QString::fromStdString(serverToken_));
+        auth.insert(QStringLiteral("ticket"), QString::fromStdString(serverJoinTicket_));
         networkClient_->send_on_channel(QJsonDocument(auth).toJson(QJsonDocument::Compact).toStdString(),
                                         altoria::NetworkChannel::Control, true);
+        // Do not retain or resend a bearer ticket after submitting it once.
+        serverJoinTicket_.clear();
+    }
+
+    void beginGamePresenceSession() {
+        if (!platform_ || !presenceSessionId_.isEmpty() || presenceStarting_) return;
+        presenceStarting_ = true;
+        QNetworkReply* reply = platform_->startGamePresenceSession(gameId_);
+        if (!reply) { presenceStarting_ = false; return; }
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto json = parseJson(reply->readAll());
+            presenceStarting_ = false;
+            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
+                setPresenceSession(apiObjectFrom(json).value(QStringLiteral("session_id")).toString());
+            } else {
+                statusBar()->showMessage(QStringLiteral("Connected, but platform presence could not be started."), 6000);
+            }
+            reply->deleteLater();
+        });
     }
 
     ATDocument document_;
@@ -627,17 +637,15 @@ private:
     QString apiBase_;
     QString token_;
     QString presenceSessionId_;
-    QString serverTokenText_;
-    std::string serverToken_;
+    std::string serverJoinTicket_;
+    bool presenceStarting_ = false;
     bool networkConnected_ = false;
     bool serverAuthenticated_ = false;
     qint64 localPlayerId_ = 0;
     uint32_t inputSequence_ = 0;
     float inputAccumulator_ = 0.0f;
     GameViewport* viewport_ = nullptr;
-    QLineEdit* hostInput_ = nullptr;
-    QLineEdit* portInput_ = nullptr;
-    QLineEdit* tokenInput_ = nullptr;
+    QLabel* connectionStatus_ = nullptr;
     QListWidget* gameChatHistory_ = nullptr;
     QLineEdit* gameChatInput_ = nullptr;
     altoria::qt::PlatformClient* platform_ = nullptr;
@@ -834,33 +842,110 @@ private:
     }
 
     void playSelectedGame() {
+        if (joiningGame_) return;
         const auto game = selectedGame();
         const qint64 gameId = game.value(QStringLiteral("id")).toVariant().toLongLong();
-        if (gameId <= 0) { QMessageBox::information(this, QStringLiteral("Player"), QStringLiteral("Select a game first.")); return; }
-        const QString path = gamePath(gameId);
-        if (!QFile::exists(path)) {
-            QMessageBox::information(this, QStringLiteral("Player"), QStringLiteral("Download this game before playing it."));
-            downloadSelectedGame(); return;
+        if (gameId <= 0) {
+            QMessageBox::information(this, QStringLiteral("Player"), QStringLiteral("Select a published game first."));
+            return;
         }
-        ATDocument document;
-        std::string error;
-        if (!altoria::read_atpf(path.toStdString(), document, error)) {
-            QMessageBox::warning(this, QStringLiteral("Invalid place"), QString::fromStdString(error)); return;
-        }
-        auto* session = new GameSessionWindow(std::move(document), gameId,
-            game.value(QStringLiteral("name")).toString(), apiBase_, token_, this);
-        session->setWindowFlag(Qt::Window, true);
-        session->attachPlatformClient(platform_.get());
-        session->setAttribute(Qt::WA_DeleteOnClose);
-        session->show();
 
-        QNetworkReply* reply = platform_->startGamePresenceSession(gameId);
-        if (reply) connect(reply, &QNetworkReply::finished, session, [session, reply] {
-            const auto json = parseJson(reply->readAll());
-            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
-                session->setPresenceSession(apiObjectFrom(json).value(QStringLiteral("session_id")).toString());
+        joiningGame_ = true;
+        statusBar()->showMessage(QStringLiteral("Finding a server for the latest published build…"));
+        QNetworkReply* join = platform_->requestGameJoinTicket(gameId);
+        if (!join) { joiningGame_ = false; return; }
+        const QString gameName = game.value(QStringLiteral("name")).toString();
+        connect(join, &QNetworkReply::finished, this, [this, join, gameId, gameName] {
+            const QByteArray responseBytes = join->readAll();
+            const auto joinError = join->error();
+            const QString joinErrorText = join->errorString();
+            join->deleteLater();
+            const auto response = parseJson(responseBytes);
+            if (joinError != QNetworkReply::NoError || !response.isObject()) {
+                const QString apiMessage = response.object().value(QStringLiteral("error")).toString();
+                QMessageBox::warning(this, QStringLiteral("Matchmaking unavailable"),
+                    apiMessage.isEmpty() ? joinErrorText : apiMessage);
+                joiningGame_ = false;
+                return;
             }
-            reply->deleteLater();
+
+            const QJsonObject payload = apiObjectFrom(response);
+            const QJsonObject server = payload.value(QStringLiteral("server")).toObject();
+            const QString host = server.value(QStringLiteral("host")).toString();
+            const int portValue = server.value(QStringLiteral("port")).toInt();
+            const QString transport = server.value(QStringLiteral("transport")).toString();
+            const QString ticket = payload.value(QStringLiteral("ticket")).toString();
+            const qint64 versionId = payload.value(QStringLiteral("game_version_id")).toVariant().toLongLong();
+            const qint64 versionNumber = payload.value(QStringLiteral("game_version")).toVariant().toLongLong();
+            const QString expectedSha256 = payload.value(QStringLiteral("sha256")).toString().toLower();
+            if (host.isEmpty() || portValue <= 0 || portValue > 65535 || ticket.size() != 64 ||
+                versionId < 0 || versionNumber < 0 || expectedSha256.size() != 64 ||
+                (transport != QStringLiteral("tcp") && transport != QStringLiteral("enet"))) {
+                QMessageBox::warning(this, QStringLiteral("Matchmaking error"),
+                    QStringLiteral("AltoriaPlay returned incomplete or invalid server/build information."));
+                joiningGame_ = false;
+                return;
+            }
+
+            statusBar()->showMessage(QStringLiteral("Downloading published build %1…").arg(versionNumber));
+            // Versioned games use the immutable snapshot selected by matchmaking;
+            // this prevents a republish between ticket allocation and download from
+            // causing the Player and dedicated server to run different builds.
+            QNetworkReply* download = versionId > 0
+                ? platform_->downloadGameVersion(gameId, versionId)
+                : platform_->downloadGame(gameId); // legacy published games without version history
+            if (!download) {
+                QMessageBox::warning(this, QStringLiteral("Game download failed"),
+                    QStringLiteral("Could not start the published build download."));
+                joiningGame_ = false;
+                return;
+            }
+            connect(download, &QNetworkReply::finished, this,
+                [this, download, gameId, gameName, host, portValue, transport, ticket, expectedSha256] {
+                    const QByteArray bytes = download->readAll();
+                    const auto downloadError = download->error();
+                    const QString downloadErrorText = download->errorString();
+                    download->deleteLater();
+                    if (downloadError != QNetworkReply::NoError || bytes.isEmpty()) {
+                        QMessageBox::warning(this, QStringLiteral("Game download failed"), downloadErrorText);
+                        joiningGame_ = false;
+                        return;
+                    }
+                    const QString actualSha256 = QString::fromLatin1(
+                        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+                    if (actualSha256.compare(expectedSha256, Qt::CaseInsensitive) != 0) {
+                        QMessageBox::warning(this, QStringLiteral("Build integrity error"),
+                            QStringLiteral("The downloaded ATPF does not match the build selected by matchmaking. Please retry."));
+                        joiningGame_ = false;
+                        return;
+                    }
+
+                    const QString path = gamePath(gameId);
+                    QString fileError;
+                    if (!writeAtomically(path, bytes, fileError)) {
+                        QMessageBox::warning(this, QStringLiteral("Game download failed"), fileError);
+                        joiningGame_ = false;
+                        return;
+                    }
+                    ATDocument document;
+                    std::string parseError;
+                    if (!altoria::read_atpf(path.toStdString(), document, parseError)) {
+                        QFile::remove(path);
+                        QMessageBox::warning(this, QStringLiteral("Invalid place"), QString::fromStdString(parseError));
+                        joiningGame_ = false;
+                        return;
+                    }
+
+                    auto* session = new GameSessionWindow(std::move(document), gameId, gameName,
+                        apiBase_, token_, this);
+                    session->setWindowFlag(Qt::Window, true);
+                    session->attachPlatformClient(platform_.get());
+                    session->setAttribute(Qt::WA_DeleteOnClose);
+                    session->show();
+                    session->connectToGameServer(host, static_cast<quint16>(portValue), ticket, transport);
+                    joiningGame_ = false;
+                    statusBar()->showMessage(QStringLiteral("Joining %1 via AltoriaPlay matchmaking…").arg(gameName), 6000);
+                });
         });
     }
 
@@ -1092,6 +1177,7 @@ private:
     QLineEdit* messageInput_ = nullptr;
     QJsonArray games_;
     QJsonArray chats_;
+    bool joiningGame_ = false;
     qint64 currentChatId_ = 0;
 };
 

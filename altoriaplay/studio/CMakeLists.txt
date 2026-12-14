@@ -104,7 +104,8 @@ add_library(altoria_studio_core STATIC
     src/platform/project_branches.cpp
     src/platform/asset_versions.cpp
     src/platform/project_recovery.cpp
-    src/server/dedicated_server.cpp)
+    src/server/dedicated_server.cpp
+    src/server/platform_control_client.cpp)
 target_include_directories(altoria_studio_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(altoria_studio_core PUBLIC ${ALTORIA_CURL_TARGET} Threads::Threads)
 

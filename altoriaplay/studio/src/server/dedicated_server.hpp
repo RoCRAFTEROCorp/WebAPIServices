@@ -5,9 +5,15 @@
 #include "physics/physics.hpp"
 #include "engine/character.hpp"
 #include "scripting/luau_runtime.hpp"
+#include "server/platform_control_client.hpp"
 
 #include <cstdint>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -21,6 +27,13 @@ struct DedicatedServerConfig {
     std::string bind_address = "127.0.0.1";
     std::string authentication_token;
     std::string save_on_shutdown_path;
+    // Optional AltoriaPlay matchmaking integration. When platform_game_id > 0,
+    // the server registers itself and accepts only one-use join tickets.
+    std::string api_base_url;
+    std::string platform_server_key;
+    std::string advertise_host;
+    int64_t platform_game_id = 0;
+    int64_t platform_game_version = 0; // published version number returned by Studio publish
     float tick_rate = 60.0f;
     int max_players = 32;
     int max_messages_per_second = 60;
@@ -62,11 +75,24 @@ private:
         engine::CharacterController controller;
         engine::CharacterInput input{};
         uint32_t last_input_sequence = 0;
+        int64_t account_user_id = 0;
         bool has_input_sequence = false;
     };
+    struct TicketRedemptionResult {
+        bool valid = false;
+        int64_t account_user_id = 0;
+        std::string error;
+    };
+    struct PendingTicketRedemption {
+        PeerID peer = kInvalidPeer;
+        std::future<TicketRedemptionResult> result;
+    };
+    void finishPendingTicketRedemptions();
+    void startPlatformHeartbeat();
+    void stopPlatformHeartbeat();
     void process_message(PeerID peer, const std::string& message, NetworkChannel channel);
     void broadcast_state();
-    void send_welcome(PeerID peer);
+    void send_welcome(PeerID peer, int64_t accountUserId = 0);
     bool is_loopback_bind(const std::string& address) const;
     ATDocument document_;
     std::unique_ptr<PhysicsWorld> physics_;
@@ -78,6 +104,15 @@ private:
     std::unordered_map<PeerID, PeerRate> peer_rates_;
     std::unordered_map<PeerID, PlayerRuntime> players_;
     std::unique_ptr<LuauPlaySession> server_scripts_;
+    std::unique_ptr<PlatformControlClient> platform_control_;
+    std::vector<PendingTicketRedemption> pending_ticket_redemptions_;
+    std::unordered_set<PeerID> authenticating_peers_;
+    std::thread platform_heartbeat_thread_;
+    std::mutex platform_heartbeat_mutex_;
+    std::condition_variable platform_heartbeat_cv_;
+    bool platform_heartbeat_stop_ = false;
+    std::atomic<int> platform_player_count_{0};
+    std::atomic<bool> platform_heartbeat_failed_{false};
     std::string heartbeat_event_id_;
     std::string stepped_event_id_;
     float simulation_accumulator_ = 0.0f;

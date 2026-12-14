@@ -629,7 +629,9 @@ func ListGameVersions(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	}
 }
 
-// DownloadGameVersion permits only the owning creator to download a historical snapshot.
+// DownloadGameVersion serves immutable version snapshots to the game owner and
+// to users who can see the currently published game. Matchmaking returns this
+// exact version ID so a publication racing with a join cannot swap the build.
 func DownloadGameVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
@@ -647,9 +649,9 @@ func DownloadGameVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		var blob []byte
-		var number int64
+		var number, versionOwner int64
 		var expectedDigest string
-		err = st.DB.QueryRow(`SELECT atpf_blob,version_number,sha256 FROM game_versions WHERE id=? AND game_id=? AND owner_id=?`, versionID, gameID, uid).Scan(&blob, &number, &expectedDigest)
+		err = st.DB.QueryRow(`SELECT atpf_blob,version_number,sha256,owner_id FROM game_versions WHERE id=? AND game_id=?`, versionID, gameID).Scan(&blob, &number, &expectedDigest, &versionOwner)
 		if err == sql.ErrNoRows {
 			errJSON(w, 404, "game version not found")
 			return
@@ -657,6 +659,23 @@ func DownloadGameVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if err != nil {
 			errJSON(w, 500, "game version download failed")
 			return
+		}
+		if uid != versionOwner {
+			var gameOwner int64
+			var published bool
+			if err := st.DB.QueryRow(`SELECT owner_id,published FROM games WHERE id=?`, gameID).Scan(&gameOwner, &published); err != nil || !published {
+				errJSON(w, 404, "game version not found")
+				return
+			}
+			visible, visibilityErr := userFeatureVisible(st, am, r, gameOwner, "games_visibility")
+			if visibilityErr != nil {
+				errJSON(w, 500, "game privacy settings could not be read")
+				return
+			}
+			if !visible {
+				errJSON(w, 404, "game version not found")
+				return
+			}
 		}
 		digest := sha256.Sum256(blob)
 		if hex.EncodeToString(digest[:]) != expectedDigest {
