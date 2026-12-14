@@ -61,11 +61,16 @@ public:
         bp_layer_iface_->MapObjectToBroadPhaseLayer(Layers::NON_MOVING, BPLayers::NON_MOVING);
         bp_layer_iface_->MapObjectToBroadPhaseLayer(Layers::MOVING,     BPLayers::MOVING);
 
-        obj_vs_bp_        = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(
-            *bp_layer_iface_, BPLayers::COUNT, Layers::COUNT);
-        obj_pair_filter_  = std::make_unique<JPH::ObjectLayerPairFilterTable>(Layers::COUNT);
+        // Jolt 5.x requires the ObjectLayerPairFilter as the third argument
+        // and the number of object layers as the fourth argument. Construct
+        // the pair filter first because ObjectVsBroadPhaseLayerFilterTable
+        // builds its lookup table from it during construction.
+        obj_pair_filter_ = std::make_unique<JPH::ObjectLayerPairFilterTable>(Layers::COUNT);
         obj_pair_filter_->EnableCollision(Layers::NON_MOVING, Layers::MOVING);
         obj_pair_filter_->EnableCollision(Layers::MOVING,     Layers::MOVING);
+
+        obj_vs_bp_ = std::make_unique<JPH::ObjectVsBroadPhaseLayerFilterTable>(
+            *bp_layer_iface_, BPLayers::COUNT, *obj_pair_filter_, Layers::COUNT);
 
         system_ = std::make_unique<JPH::PhysicsSystem>();
         system_->Init(1024, 0, 1024, 1024,
