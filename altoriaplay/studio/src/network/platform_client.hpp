@@ -15,11 +15,6 @@ public:
     bool isAuthenticated() const { return !token_.isEmpty(); }
     QString apiBase() const { return apiBase_; }
 
-    QNetworkReply* getCurrentUser();
-    QNetworkReply* startStudioPresenceSession();
-    QNetworkReply* heartbeatStudioPresenceSession(const QString& sessionId);
-    QNetworkReply* endStudioPresenceSession(const QString& sessionId);
-
     QNetworkReply* listGames();
     QNetworkReply* listMyGames();
     QNetworkReply* createGame(const QString& name, const QString& description);
@@ -72,8 +67,7 @@ public:
 private:
     QNetworkReply* request(const QByteArray& method, const QString& path,
                            const QByteArray& body = {},
-                           const QByteArray& contentType = "application/json",
-                           int transferTimeoutMs = 0);
+                           const QByteArray& contentType = "application/json");
 
     QNetworkAccessManager manager_;
     QString apiBase_;

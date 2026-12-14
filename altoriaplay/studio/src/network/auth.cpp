@@ -136,25 +136,15 @@ bool secure_api_base(const std::string& b,std::string& e){
  e="A valid HTTPS URL is required; HTTP is allowed only for localhost development servers";
  return false;
 }
-AuthResult studio_login(const std::string& b, const std::string& identity,
-                        const std::string& password) {
- // Do not put an email address into `username` as well as `email`. Several
- // compatible API deployments choose the first non-empty field and then
- // perform a username-only lookup. Sending both with the same value makes an
- // email login fail on those deployments even though the same credentials
- // work in clients that send only `email`.
- //
- // The bundled Go API accepts either field: it falls back to `email` whenever
- // `username` is empty, and then matches that identity against username/email.
- // Usernames are restricted to an alphabet that cannot contain '@', so this
- // is an unambiguous and backward-compatible discriminator.
- const bool isEmail = identity.find('@') != std::string::npos;
- const std::string identityField = isEmail
-     ? "\"email\":" + json_quote(identity)
-     : "\"username\":" + json_quote(identity);
- const std::string body = "{" + identityField +
-                          ",\"password\":" + json_quote(password) + "}";
- return call(b, "/altoriaplay-service/auth/login", body, "", "POST");
+AuthResult studio_login(const std::string&b,const std::string&u,const std::string&p){
+ // Send the identifier in both fields for compatibility with platform builds
+ // that still read email-only login payloads. The current backend prioritizes
+ // username and also matches either username or email in that field.
+ const std::string identity = json_quote(u);
+ const std::string body = "{\"username\":" + identity +
+                          ",\"email\":" + identity +
+                          ",\"password\":" + json_quote(p) + "}";
+ return call(b,"/altoriaplay-service/auth/login",body,"","POST");
 }
 AuthResult studio_register(const std::string&b,const std::string&u,const std::string&m,const std::string&p){
  const std::string body = "{\"username\":" + json_quote(u) +
