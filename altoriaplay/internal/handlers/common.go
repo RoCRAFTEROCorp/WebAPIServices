@@ -184,14 +184,8 @@ func scanUser(st *store.Store, uid int64) (store.User, error) {
 	if st == nil || st.DB == nil {
 		return u, errors.New("store is not initialized")
 	}
-	// Some existing databases have NULL in optional profile columns (especially
-	// display_name, which was nullable in earlier schemas). Normalize those
-	// values here so one NULL does not make every public profile lookup fail.
 	err := st.DB.QueryRow(
-		`SELECT id,username,email,
-		        COALESCE(display_name,''),COALESCE(bio,''),COALESCE(avatar_url,''),
-		        COALESCE(profile_banner_url,''),COALESCE(website,''),
-		        presence,is_admin,created_at
+		`SELECT id,username,email,display_name,bio,avatar_url,profile_banner_url,website,presence,is_admin,created_at
 		 FROM users WHERE id=?`, uid,
 	).Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Bio, &u.AvatarURL, &u.ProfileBannerURL, &u.Website, &u.Presence, &u.IsAdmin, &u.CreatedAt)
 	return u, err

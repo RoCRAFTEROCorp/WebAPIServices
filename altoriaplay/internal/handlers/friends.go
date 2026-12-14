@@ -9,48 +9,13 @@ import (
 	"altoriaplay/internal/store"
 )
 
-func ListFriends(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
+func ListFriends(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
 			return
 		}
-
-		// Reconcile only the friends of the current user. This avoids returning
-		// the stale users.presence value while keeping the query cost bounded to
-		// the caller's friend list.
-		if len(presenceCodes) > 0 {
-			idRows, err := st.DB.Query(`SELECT friend_id FROM friends WHERE user_id=? ORDER BY friend_id LIMIT 1000`, uid)
-			if err != nil {
-				errJSON(w, http.StatusInternalServerError, "friends lookup failed")
-				return
-			}
-			friendIDs := make([]int64, 0)
-			for idRows.Next() {
-				var friendID int64
-				if err := idRows.Scan(&friendID); err != nil {
-					idRows.Close()
-					errJSON(w, http.StatusInternalServerError, "friend data could not be read")
-					return
-				}
-				friendIDs = append(friendIDs, friendID)
-			}
-			if err := idRows.Err(); err != nil {
-				idRows.Close()
-				errJSON(w, http.StatusInternalServerError, "friend data could not be read")
-				return
-			}
-			if err := idRows.Close(); err != nil {
-				errJSON(w, http.StatusInternalServerError, "friend data could not be read")
-				return
-			}
-			if err := refreshPresenceForUsers(st, friendIDs, presenceCodes[0]); err != nil {
-				errJSON(w, http.StatusInternalServerError, "friend presence could not be refreshed")
-				return
-			}
-		}
-
-		rows, err := st.DB.Query(`SELECT u.id,u.username,COALESCE(u.display_name,''),u.presence,COALESCE(s.settings_json,'{}') FROM friends f JOIN users u ON u.id=f.friend_id LEFT JOIN user_settings s ON s.user_id=u.id WHERE f.user_id=? ORDER BY u.username LIMIT 1000`, uid)
+		rows, err := st.DB.Query(`SELECT u.id,u.username,u.display_name,u.presence,COALESCE(s.settings_json,'{}') FROM friends f JOIN users u ON u.id=f.friend_id LEFT JOIN user_settings s ON s.user_id=u.id WHERE f.user_id=? ORDER BY u.username LIMIT 1000`, uid)
 		if err != nil {
 			errJSON(w, 500, "friends lookup failed")
 			return
@@ -72,9 +37,7 @@ func ListFriends(st *store.Store, am *auth.Manager, presenceCodes ...map[string]
 				return
 			}
 			entry := map[string]any{"id": id, "username": username, "display_name": displayName}
-			// Every entry in this endpoint is already a friend of the requester,
-			// so presence_visibility="friends" permits the value.
-			if presenceVisibleWithSettings(settings, uid, id, true) {
+			if settings["show_online_status"] != false && settings["presence_visibility"] != "nobody" {
 				entry["presence"] = presence
 			}
 			out = append(out, entry)

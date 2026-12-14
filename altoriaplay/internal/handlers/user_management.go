@@ -30,7 +30,7 @@ func defaultUserSettings() map[string]any {
 		"forums_visibility":         "public",
 		"friend_request_privacy":    "everyone",
 		"message_privacy":           "friends",
-		"presence_visibility":       "everyone",
+		"presence_visibility":       "friends",
 		"activity_visibility":       "friends",
 		"show_online_status":        true,
 		"allow_group_invites":       true,
@@ -107,14 +107,8 @@ func UpdateUserSettings(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			switch key {
 			case "friend_request_privacy", "message_privacy", "presence_visibility", "activity_visibility":
 				value, err := decodeSettingString(raw)
-				valid := oneOf(value, "everyone", "friends", "nobody")
-				// "public" is accepted as a compatibility alias for "everyone"
-				// because the other public-profile visibility settings use that term.
-				if key == "presence_visibility" && value == "public" {
-					value, valid = "everyone", true
-				}
-				if err != nil || !valid {
-					errJSON(w, 400, key+" must be everyone (or public for presence), friends, or nobody")
+				if err != nil || !oneOf(value, "everyone", "friends", "nobody") {
+					errJSON(w, 400, key+" must be everyone, friends, or nobody")
 					return
 				}
 				settings[key] = value
@@ -235,78 +229,49 @@ func profileVisibilityAllows(st *store.Store, am *auth.Manager, r *http.Request,
 	return err == nil, err
 }
 
-// presenceVisibleWithSettings applies the same privacy policy to every
-// presence-bearing response. A user can always see their own state.
-func presenceVisibleWithSettings(settings map[string]any, viewerID, profileID int64, isFriend bool) bool {
-	// The account owner always sees their own status, regardless of privacy
-	// preferences or malformed/missing optional settings.
-	if viewerID > 0 && viewerID == profileID {
-		return true
-	}
-	if settings["show_online_status"] != true {
-		return false
-	}
-	visibility, _ := settings["presence_visibility"].(string)
-	switch visibility {
-	case "nobody":
-		return false
-	case "friends":
-		return isFriend
-	case "everyone", "public", "":
-		// Empty is treated as the public default for older/incomplete settings.
-		return true
-	default:
-		return false
-	}
-}
-
-// profilePresenceVisibleForViewer applies presence privacy consistently across
-// the compact user endpoint and the expanded profile endpoint.
-func profilePresenceVisibleForViewer(st *store.Store, viewerID, profileID int64) (bool, error) {
-	if viewerID > 0 && viewerID == profileID {
+// profilePresenceVisible applies presence privacy consistently across the
+// compact user endpoint and the expanded profile endpoint. Users can always
+// see their own presence; other viewers must satisfy the configured policy.
+func profilePresenceVisible(st *store.Store, am *auth.Manager, r *http.Request, profileID int64) (bool, error) {
+	viewerID := optionalRequestUserID(st, am, r)
+	if viewerID == profileID {
 		return true, nil
 	}
 	settings, err := readUserSettings(st, profileID)
 	if err != nil {
 		return false, err
 	}
-	isFriend := false
-	visibility, _ := settings["presence_visibility"].(string)
-	if visibility == "friends" {
-		isFriend, err = userIsFriend(st, viewerID, profileID)
-		if err != nil {
-			return false, err
-		}
+	if settings["show_online_status"] != true || settings["presence_visibility"] == "nobody" {
+		return false, nil
 	}
-	return presenceVisibleWithSettings(settings, viewerID, profileID, isFriend), nil
+	if settings["presence_visibility"] == "friends" {
+		return userIsFriend(st, viewerID, profileID)
+	}
+	return true, nil
 }
 
-func GetUserProfile(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
+func GetUserProfile(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "Invalid user ID")
 			return
 		}
-		writeUserProfile(st, am, r, w, id, presenceCodes...)
+		writeUserProfile(st, am, r, w, id)
 	}
 }
 
-func GetMyProfile(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
+func GetMyProfile(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
 			return
 		}
-		writeUserProfile(st, am, r, w, uid, presenceCodes...)
+		writeUserProfile(st, am, r, w, uid)
 	}
 }
 
-func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http.ResponseWriter, id int64, presenceCodes ...map[string]int) {
-	// Resolve an optional bearer token before reconciling presence. Resolve also
-	// migrates legacy plaintext session rows to their hash, allowing active
-	// Studio/game leases to match their owning auth session during refresh.
-	viewerID := optionalRequestUserID(st, am, r)
+func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http.ResponseWriter, id int64) {
 	allowed, err := profileVisibilityAllows(st, am, r, id)
 	if err != nil {
 		errJSON(w, 500, "Profile privacy settings could not be read")
@@ -315,12 +280,6 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 	if !allowed {
 		errJSON(w, 404, "User not found")
 		return
-	}
-	if len(presenceCodes) > 0 {
-		if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
-			errJSON(w, http.StatusInternalServerError, "Profile presence lookup failed")
-			return
-		}
 	}
 	u, err := scanUser(st, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -337,7 +296,7 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		return
 	}
 	profile := publicUser(u)
-	showPresence, presenceErr := profilePresenceVisibleForViewer(st, viewerID, id)
+	showPresence, presenceErr := profilePresenceVisible(st, am, r, id)
 	if presenceErr != nil {
 		errJSON(w, 500, "Profile presence privacy check failed")
 		return
@@ -350,6 +309,7 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return
 	}
+	viewerID := optionalRequestUserID(st, am, r)
 	friendsVisibility, _ := settings["friends_visibility"].(string)
 	showFriends := friendsVisibility != "nobody"
 	if friendsVisibility == "friends" && viewerID != id {
@@ -360,84 +320,31 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		}
 	}
 	if showFriends {
-		friendIDRows, queryErr := st.DB.Query(`SELECT friend_id FROM friends WHERE user_id=? ORDER BY friend_id LIMIT 500`, id)
+		rows, queryErr := st.DB.Query(`SELECT u.id,u.username,COALESCE(u.display_name,''),u.avatar_url FROM friends f JOIN users u ON u.id=f.friend_id WHERE f.user_id=? ORDER BY u.username COLLATE NOCASE LIMIT 500`, id)
 		if queryErr != nil {
 			errJSON(w, 500, "Profile friends lookup failed")
 			return
 		}
-		friendIDs := make([]int64, 0)
-		for friendIDRows.Next() {
+		friends := make([]map[string]any, 0)
+		for rows.Next() {
 			var friendID int64
-			if scanErr := friendIDRows.Scan(&friendID); scanErr != nil {
-				friendIDRows.Close()
+			var username, displayName, avatarURL string
+			if scanErr := rows.Scan(&friendID, &username, &displayName, &avatarURL); scanErr != nil {
+				rows.Close()
 				errJSON(w, 500, "Profile friends data could not be read")
 				return
 			}
-			friendIDs = append(friendIDs, friendID)
+			friends = append(friends, map[string]any{"id": friendID, "username": username, "display_name": displayName, "avatar_url": avatarURL})
 		}
-		if rowsErr := friendIDRows.Err(); rowsErr != nil {
-			friendIDRows.Close()
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
 			errJSON(w, 500, "Profile friends data could not be read")
 			return
 		}
-		if closeErr := friendIDRows.Close(); closeErr != nil {
-			errJSON(w, 500, "Profile friends data could not be read")
-			return
-		}
-		if len(presenceCodes) > 0 {
-			if err := refreshPresenceForUsers(st, friendIDs, presenceCodes[0]); err != nil {
-				errJSON(w, http.StatusInternalServerError, "Profile friends presence lookup failed")
-				return
-			}
-		}
-		friendRows, queryErr := st.DB.Query(`
-			SELECT u.id,u.username,COALESCE(u.display_name,''),COALESCE(u.avatar_url,''),u.presence,
-			       COALESCE(s.settings_json,'{}'),
-			       CASE WHEN EXISTS(SELECT 1 FROM friends vf
-			         WHERE (vf.user_id=? AND vf.friend_id=u.id) OR (vf.user_id=u.id AND vf.friend_id=?))
-			       THEN 1 ELSE 0 END
-			FROM friends f JOIN users u ON u.id=f.friend_id
-			LEFT JOIN user_settings s ON s.user_id=u.id
-			WHERE f.user_id=? ORDER BY u.username COLLATE NOCASE LIMIT 500`, viewerID, viewerID, id)
-		if queryErr != nil {
-			errJSON(w, 500, "Profile friends lookup failed")
-			return
-		}
-		friends := make([]map[string]any, 0, len(friendIDs))
-		for friendRows.Next() {
-			var friendID int64
-			var username, displayName, avatarURL, settingsJSON string
-			var friendPresence, viewerIsFriend int
-			if scanErr := friendRows.Scan(&friendID, &username, &displayName, &avatarURL, &friendPresence, &settingsJSON, &viewerIsFriend); scanErr != nil {
-				friendRows.Close()
-				errJSON(w, 500, "Profile friends data could not be read")
-				return
-			}
-			friendSettings, settingsErr := mergeUserSettingsJSON(settingsJSON)
-			if settingsErr != nil {
-				friendRows.Close()
-				errJSON(w, 500, "Profile friends privacy settings could not be read")
-				return
-			}
-			entry := map[string]any{"id": friendID, "username": username, "display_name": displayName, "avatar_url": avatarURL}
-			if presenceVisibleWithSettings(friendSettings, viewerID, friendID, viewerIsFriend == 1) {
-				entry["presence"] = friendPresence
-			}
-			friends = append(friends, entry)
-		}
-		if rowsErr := friendRows.Err(); rowsErr != nil {
-			friendRows.Close()
-			errJSON(w, 500, "Profile friends data could not be read")
-			return
-		}
-		if closeErr := friendRows.Close(); closeErr != nil {
-			errJSON(w, 500, "Profile friends data could not be read")
-			return
-		}
+		rows.Close()
 		profile["friends"] = friends
 		profile["friends_count"] = friendCount
 	}
-
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM group_members WHERE user_id=?`, id).Scan(&groupCount); err != nil {
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return
@@ -482,7 +389,7 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 	ok(w, profile)
 }
 
-func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int, presenceCodes ...map[string]int) http.HandlerFunc {
+func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
@@ -531,24 +438,11 @@ func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int, presenceC
 			errJSON(w, 500, "Could not revoke existing sessions")
 			return
 		}
-		if _, err := tx.Exec(`DELETE FROM presence_sessions WHERE user_id=?`, uid); err != nil {
-			errJSON(w, 500, "Could not clear activity sessions")
-			return
-		}
 		if err := tx.Commit(); err != nil {
 			errJSON(w, 500, "Could not complete password update")
 			return
 		}
-		response := map[string]any{"password_changed": true, "sessions_revoked": true, "reauthentication_required": true}
-		if len(presenceCodes) > 0 {
-			presence, err := refreshPresence(st, uid, presenceCodes[0])
-			if err != nil {
-				errJSON(w, http.StatusInternalServerError, "Password changed but presence could not be refreshed")
-				return
-			}
-			response["presence"] = presence
-		}
-		ok(w, response)
+		ok(w, map[string]any{"password_changed": true, "sessions_revoked": true, "reauthentication_required": true})
 	}
 }
 

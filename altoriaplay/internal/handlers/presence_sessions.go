@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"altoriaplay/internal/auth"
@@ -34,38 +33,34 @@ func validPresenceStatus(status int, allowed map[int]struct{}) bool {
 // account session produces online. The CASE expression performs the derivation
 // and update in one statement so concurrent start/end events cannot overwrite a
 // newer state with a stale read.
-func presenceStateUpdateSQL(whereClause string) string {
-	return `UPDATE users SET presence = CASE
-		WHEN EXISTS (
-			SELECT 1 FROM presence_sessions ps
-			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
-			WHERE ps.user_id=users.id AND ps.session_type='studio'
-				AND ps.expires_at>? AND s.expires_at>?
-		) THEN ?
-		WHEN EXISTS (
-			SELECT 1 FROM presence_sessions ps
-			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
-			WHERE ps.user_id=users.id AND ps.session_type='game'
-				AND ps.expires_at>? AND s.expires_at>?
-		) THEN ?
-		WHEN EXISTS (
-			SELECT 1 FROM sessions s WHERE s.user_id=users.id AND s.expires_at>?
-		) THEN ?
-		ELSE 0
-	END ` + whereClause
-}
-
-func presenceUpdateArgs(now int64, codes map[string]int) []any {
-	return []any{now, now, codes["in_studio"], now, now, codes["in_game"], now, codes["online"]}
-}
-
 func refreshPresence(st *store.Store, userID int64, codes map[string]int) (int, error) {
 	if st == nil || st.DB == nil || userID <= 0 {
 		return 0, errors.New("presence store or user id is invalid")
 	}
 	now := time.Now().Unix()
-	args := append(presenceUpdateArgs(now, codes), userID)
-	if _, err := st.DB.Exec(presenceStateUpdateSQL("WHERE id=?"), args...); err != nil {
+	_, err := st.DB.Exec(`
+		UPDATE users SET presence = CASE
+			WHEN EXISTS (
+				SELECT 1 FROM presence_sessions ps
+				JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
+				WHERE ps.user_id=users.id AND ps.session_type='studio'
+					AND ps.expires_at>? AND s.expires_at>?
+			) THEN ?
+			WHEN EXISTS (
+				SELECT 1 FROM presence_sessions ps
+				JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
+				WHERE ps.user_id=users.id AND ps.session_type='game'
+					AND ps.expires_at>? AND s.expires_at>?
+			) THEN ?
+			WHEN EXISTS (
+				SELECT 1 FROM sessions s WHERE s.user_id=users.id AND s.expires_at>?
+			) THEN ?
+			ELSE 0
+		END WHERE id=?`,
+		now, now, codes["in_studio"], now, now, codes["in_game"], now,
+		codes["online"], userID,
+	)
+	if err != nil {
 		return 0, err
 	}
 	var status int
@@ -73,55 +68,6 @@ func refreshPresence(st *store.Store, userID int64, codes map[string]int) (int, 
 		return 0, err
 	}
 	return status, nil
-}
-
-// refreshAllPresence reconciles the materialized public presence field before
-// returning a global presence snapshot. It prevents an expired lease or a
-// recently revoked token from remaining visible until the background janitor's
-// next tick. The CASE expression uses the same precedence as refreshPresence.
-func refreshAllPresence(st *store.Store, codes map[string]int) error {
-	if st == nil || st.DB == nil {
-		return errors.New("presence store is invalid")
-	}
-	now := time.Now().Unix()
-	_, err := st.DB.Exec(presenceStateUpdateSQL(""), presenceUpdateArgs(now, codes)...)
-	return err
-}
-
-// refreshPresenceForUsers reconciles a bounded set of users in one SQL update.
-// This is used by friend lists and profile friend collections so those
-// endpoints never return a stale materialized presence value.
-func refreshPresenceForUsers(st *store.Store, userIDs []int64, codes map[string]int) error {
-	if st == nil || st.DB == nil {
-		return errors.New("presence store is invalid")
-	}
-	if len(userIDs) == 0 {
-		return nil
-	}
-	// Keep each update below common SQLite parameter limits even when a user
-	// has a large friend list.
-	const batchSize = 400
-	for start := 0; start < len(userIDs); start += batchSize {
-		end := start + batchSize
-		if end > len(userIDs) {
-			end = len(userIDs)
-		}
-		batch := userIDs[start:end]
-		placeholders := make([]string, len(batch))
-		args := presenceUpdateArgs(time.Now().Unix(), codes)
-		for i, userID := range batch {
-			if userID <= 0 {
-				return errors.New("presence user id is invalid")
-			}
-			placeholders[i] = "?"
-			args = append(args, userID)
-		}
-		where := "WHERE id IN (" + strings.Join(placeholders, ",") + ")"
-		if _, err := st.DB.Exec(presenceStateUpdateSQL(where), args...); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func newPresenceSessionID() (string, error) {

@@ -92,17 +92,17 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/auth/register", withIPRateLimit(registerLimiter, gate(f.Auth && f.Registration, "registration", handlers.Register(st, authMgr, int64(cfg.Auth.BcryptCost), cfg.AltoriaPlay.Economy.StartingBalance, cfg.AltoriaPlay.Admin, cfg.AltoriaPlay.PresenceCodes))))
 	mux.Handle("POST /altoriaplay-service/auth/login", withIPRateLimit(loginLimiter, gate(f.Auth, "auth", handlers.Login(st, authMgr, cfg.AltoriaPlay.PresenceCodes))))
 	mux.Handle("POST /altoriaplay-service/auth/logout", gate(f.Auth, "auth", handlers.Logout(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
-	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr)))
 
 	// Profiles and inventory.
-	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
-	mux.Handle("GET /altoriaplay-service/users/{id}/profile", gate(f.Users, "users", handlers.GetUserProfile(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
-	mux.Handle("GET /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.GetMyProfile(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/{id}/profile", gate(f.Users, "users", handlers.GetUserProfile(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.GetMyProfile(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.UpdateMe(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.GetUserSettings(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.UpdateUserSettings(st, authMgr)))
-	mux.Handle("PUT /altoriaplay-service/users/me/password", gate(f.Users, "users", handlers.ChangePassword(st, authMgr, cfg.Auth.BcryptCost, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("PUT /altoriaplay-service/users/me/password", gate(f.Users, "users", handlers.ChangePassword(st, authMgr, cfg.Auth.BcryptCost)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/account", gate(f.Users, "users", handlers.UpdateAccount(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventoryWithCategories(st, authMgr, cfg.AltoriaPlay.Avatar.Categories)))
 	mux.Handle("GET /altoriaplay-service/inventory/categories", gate(f.Inventory, "inventory", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
@@ -120,16 +120,13 @@ func run() error {
 	// Presence is derived from authenticated device activity sessions. Studio and
 	// each game run own independent leases; runtimes heartbeat and end only their
 	// own session, so closing one activity cannot overwrite another.
-	presenceListHandler := gate(f.Presence, "presence", handlers.GetPresence(st, authMgr, cfg.AltoriaPlay.PresenceCodes))
-	mux.Handle("GET /altoriaplay-service/presence", presenceListHandler)
-	// Explicit list alias retained for clients that use /presence/list.
-	mux.Handle("GET /altoriaplay-service/presence/list", presenceListHandler)
+	mux.Handle("GET /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.GetPresence(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/studio/start", gate(f.Presence, "presence", handlers.StartStudioPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/games/{game_id}/start", gate(f.Presence, "presence", handlers.StartGamePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat", gate(f.Presence, "presence", handlers.HeartbeatPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("DELETE /altoriaplay-service/presence/sessions/{session_id}", gate(f.Presence, "presence", handlers.EndPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
-	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/accept", gate(f.Friends, "friends", handlers.AcceptFriendRequest(st, authMgr)))
@@ -169,15 +166,7 @@ func run() error {
 	// Development assets for Studio and game dependency management.
 	mux.Handle("GET /altoriaplay-service/assets", gate(f.Catalog, "catalog", handlers.ListDevelopmentAssets(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/assets/uploads", gate(f.Catalog, "catalog", handlers.CreateAssetUploadSession(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes)))
-	// These GET routes have overlapping ServeMux patterns: /assets/uploads/{upload_id},
-	// /assets/{id}/download, and /assets/{id}/versions can all match paths such
-	// as /assets/uploads/download. Dispatch them behind one subtree pattern and
-	// set the path values expected by the existing handlers.
-	mux.Handle("GET /altoriaplay-service/assets/", gate(f.Catalog, "catalog", developmentAssetGETHandler(
-		handlers.GetAssetUploadStatus(st, authMgr),
-		withSemaphore(downloadSlots, handlers.DownloadDevelopmentAsset(st, authMgr)),
-		handlers.ListDevelopmentAssetVersions(st, authMgr),
-	)))
+	mux.Handle("GET /altoriaplay-service/assets/uploads/{upload_id}", gate(f.Catalog, "catalog", handlers.GetAssetUploadStatus(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/assets/uploads/{upload_id}/chunks/{index}", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.PutAssetUploadChunk(st, authMgr))))
 	mux.Handle("POST /altoriaplay-service/assets/uploads/{upload_id}/complete", withSemaphore(uploadSlots, gate(f.Catalog, "catalog", handlers.CompleteAssetUpload(st, authMgr, cfg.AltoriaPlay.Catalog.MaxAssetBytes))))
 	mux.Handle("DELETE /altoriaplay-service/assets/uploads/{upload_id}", gate(f.Catalog, "catalog", handlers.CancelAssetUpload(st, authMgr)))
@@ -185,6 +174,8 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.GetDevelopmentAsset(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.UpdateDevelopmentAsset(st, authMgr)))
 	mux.Handle("DELETE /altoriaplay-service/assets/{id}", gate(f.Catalog, "catalog", handlers.DeleteDevelopmentAsset(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/assets/{id}/download", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadDevelopmentAsset(st, authMgr))))
+	mux.Handle("GET /altoriaplay-service/assets/{id}/versions", gate(f.Catalog, "catalog", handlers.ListDevelopmentAssetVersions(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/assets/{id}/versions", gate(f.Catalog, "catalog", handlers.CreateDevelopmentAssetVersion(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/assets/{id}/versions/{version_id}/download", withSemaphore(downloadSlots, gate(f.Catalog, "catalog", handlers.DownloadDevelopmentAssetVersion(st, authMgr))))
 
@@ -365,41 +356,6 @@ func (w *responseStateWriter) Write(data []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(data)
-}
-
-// developmentAssetGETHandler dispatches three legacy-compatible GET routes
-// whose ServeMux patterns are ambiguous with each other. The router is mounted
-// at /altoriaplay-service/assets/; the wrapped handlers retain their existing
-// behavior by receiving the path values they normally obtain from ServeMux.
-func developmentAssetGETHandler(uploadStatus, downloadAsset, listVersions http.Handler) http.Handler {
-	const assetsPath = "/altoriaplay-service/assets/"
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		relativePath := strings.TrimPrefix(r.URL.Path, assetsPath)
-		parts := strings.Split(relativePath, "/")
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			http.NotFound(w, r)
-			return
-		}
-
-		// The uploads namespace is reserved and must take precedence for paths
-		// such as /assets/uploads/download (where "download" is an upload ID).
-		if parts[0] == "uploads" {
-			r.SetPathValue("upload_id", parts[1])
-			uploadStatus.ServeHTTP(w, r)
-			return
-		}
-
-		switch parts[1] {
-		case "download":
-			r.SetPathValue("id", parts[0])
-			downloadAsset.ServeHTTP(w, r)
-		case "versions":
-			r.SetPathValue("id", parts[0])
-			listVersions.ServeHTTP(w, r)
-		default:
-			http.NotFound(w, r)
-		}
-	})
 }
 
 func recoverPanics(next http.Handler) http.Handler {

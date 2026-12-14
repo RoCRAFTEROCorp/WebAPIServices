@@ -212,17 +212,11 @@ func Logout(st *store.Store, am *auth.Manager, presenceCodes map[string]int) htt
 	}
 }
 
-func Me(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
+func Me(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
 			return
-		}
-		if len(presenceCodes) > 0 {
-			if _, err := refreshPresence(st, uid, presenceCodes[0]); err != nil {
-				errJSON(w, http.StatusInternalServerError, "could not refresh current user presence")
-				return
-			}
 		}
 		u, err := scanUser(st, uid)
 		if err != nil {
