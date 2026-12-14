@@ -20,8 +20,8 @@ Implemented:
   ServerStorage, StarterPlayer and RunService services.
 - Basic Part/Folder/Script/LocalScript authoring and property editing.
 - AltoriaPlay sign-in, online game/model discovery, game drafts and publication.
-- Login compatibility improvements: credential JSON escaping, identifier sent
-  as both `username` and `email`, token verification through `/auth/me`,
+- Login compatibility improvements: credential JSON escaping, email/username
+  sent through the matching login field, token verification through `/auth/me`,
   server-side logout revocation attempt, and API-host details in diagnostics.
 - `BaseSettings.xml` provides the platform API base URL after build.
 - Crash recovery snapshots are written atomically to the application data

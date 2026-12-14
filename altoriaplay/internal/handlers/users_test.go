@@ -97,7 +97,7 @@ func TestAvatarCategoriesEndpointPreservesCategoryPayload(t *testing.T) {
 
 func TestDefaultUserSettingsAndEnums(t *testing.T) {
 	settings := defaultUserSettings()
-	if settings["profile_visibility"] != "public" || settings["message_privacy"] != "friends" || settings["theme"] != "system" {
+	if settings["profile_visibility"] != "public" || settings["message_privacy"] != "friends" || settings["presence_visibility"] != "everyone" || settings["theme"] != "system" {
 		t.Fatalf("unexpected default user settings: %#v", settings)
 	}
 	for _, key := range []string{"profile_search_visibility", "games_visibility", "friends_visibility", "chat_visibility", "inventory_visibility", "groups_visibility", "forums_visibility"} {
@@ -109,11 +109,33 @@ func TestDefaultUserSettingsAndEnums(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if merged["profile_visibility"] != "public" || merged["games_visibility"] != "friends" {
+	if merged["profile_visibility"] != "public" || merged["games_visibility"] != "friends" || merged["presence_visibility"] != "everyone" {
 		t.Fatalf("profile direct access must stay public while feature privacy is retained: %#v", merged)
 	}
 	if !oneOf("friends", "everyone", "friends", "nobody") || oneOf("all", "everyone", "friends", "nobody") {
 		t.Fatal("settings enum validation is incorrect")
+	}
+}
+
+func TestPresenceVisibilityDefaultsAndPolicyAliases(t *testing.T) {
+	settings, err := mergeUserSettingsJSON(`{"theme":"dark"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings["presence_visibility"] != "everyone" {
+		t.Fatalf("presence visibility default = %#v, want everyone", settings["presence_visibility"])
+	}
+	if !presenceVisibleWithSettings(map[string]any{"show_online_status": true, "presence_visibility": "public"}, 0, 7, false) {
+		t.Fatal("public alias should make presence visible to anonymous viewers")
+	}
+	if presenceVisibleWithSettings(map[string]any{"show_online_status": true, "presence_visibility": "friends"}, 0, 7, false) {
+		t.Fatal("friends-only presence must remain hidden from anonymous viewers")
+	}
+	if presenceVisibleWithSettings(map[string]any{"show_online_status": false, "presence_visibility": "everyone"}, 0, 7, false) {
+		t.Fatal("show_online_status=false must hide presence from other viewers")
+	}
+	if !presenceVisibleWithSettings(map[string]any{"show_online_status": false, "presence_visibility": "nobody"}, 7, 7, false) {
+		t.Fatal("account owner must always see their own presence")
 	}
 }
 

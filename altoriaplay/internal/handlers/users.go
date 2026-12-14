@@ -10,13 +10,16 @@ import (
 	"altoriaplay/internal/store"
 )
 
-func GetUser(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func GetUser(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid user id")
 			return
 		}
+		// Resolve an optional bearer before refreshing the materialized state so
+		// legacy sessions can be migrated before their activity leases are read.
+		viewerID := optionalRequestUserID(st, am, r)
 		allowed, privacyErr := profileVisibilityAllows(st, am, r, id)
 		if privacyErr != nil {
 			errJSON(w, 500, "Profile privacy settings could not be read")
@@ -25,6 +28,12 @@ func GetUser(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if !allowed {
 			errJSON(w, 404, "User not found")
 			return
+		}
+		if len(presenceCodes) > 0 {
+			if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
+				errJSON(w, http.StatusInternalServerError, "user presence lookup failed")
+				return
+			}
 		}
 		u, err := scanUser(st, id)
 		if err == sql.ErrNoRows {
@@ -36,7 +45,7 @@ func GetUser(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		profile := publicUser(u)
-		showPresence, presenceErr := profilePresenceVisible(st, am, r, id)
+		showPresence, presenceErr := profilePresenceVisibleForViewer(st, viewerID, id)
 		if presenceErr != nil {
 			errJSON(w, 500, "Profile presence privacy check failed")
 			return
@@ -160,9 +169,17 @@ func GetUserInventory(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	}
 }
 
-func GetPresence(st *store.Store, am *auth.Manager) http.HandlerFunc {
+func GetPresence(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Resolve before refreshAllPresence so a legacy bearer session is
+		// migrated to its digest before Studio/game lease joins are evaluated.
 		viewerID := optionalRequestUserID(st, am, r)
+		if len(presenceCodes) > 0 {
+			if err := refreshAllPresence(st, presenceCodes[0]); err != nil {
+				errJSON(w, http.StatusInternalServerError, "presence reconciliation failed")
+				return
+			}
+		}
 		rows, err := st.DB.Query(`SELECT u.id,u.username,u.presence,COALESCE(s.settings_json,'{}'),CASE WHEN EXISTS(SELECT 1 FROM friends f WHERE (f.user_id=? AND f.friend_id=u.id) OR (f.user_id=u.id AND f.friend_id=?)) THEN 1 ELSE 0 END FROM users u LEFT JOIN user_settings s ON s.user_id=u.id ORDER BY u.id DESC LIMIT 1000`, viewerID, viewerID)
 		if err != nil {
 			errJSON(w, 500, "presence lookup failed")
@@ -180,14 +197,14 @@ func GetPresence(st *store.Store, am *auth.Manager) http.HandlerFunc {
 				errJSON(w, 500, "presence data could not be read")
 				return
 			}
-			settings, err := mergeUserSettingsJSON(settingsJSON)
-			if err != nil {
-				errJSON(w, 500, "Presence privacy settings could not be read")
-				return
-			}
-			visible := settings["show_online_status"] != false && settings["presence_visibility"] != "nobody"
-			if visible && settings["presence_visibility"] == "friends" && viewerID != id {
-				visible = isFriend == 1
+			visible := viewerID > 0 && viewerID == id
+			if !visible {
+				settings, settingsErr := mergeUserSettingsJSON(settingsJSON)
+				if settingsErr != nil {
+					errJSON(w, 500, "Presence privacy settings could not be read")
+					return
+				}
+				visible = presenceVisibleWithSettings(settings, viewerID, id, isFriend == 1)
 			}
 			entry := map[string]any{"user_id": id, "username": username}
 			if visible {
