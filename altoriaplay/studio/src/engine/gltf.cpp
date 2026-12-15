@@ -204,7 +204,7 @@ bool read_accessor_component(const Accessor& accessor, const BufferView& view, c
                              std::size_t element, std::size_t component, float& out) {
     std::size_t componentSize = 0;
     switch (accessor.component) { case 5120: case 5121: componentSize=1; break; case 5122: case 5123: componentSize=2; break; case 5125: case 5126: componentSize=4; break; default: return false; }
-    const std::size_t components = accessor.type == "SCALAR" ? 1 : accessor.type == "VEC2" ? 2 : accessor.type == "VEC3" ? 3 : accessor.type == "VEC4" ? 4 : 0;
+    const std::size_t components = accessor.type == "SCALAR" ? 1 : accessor.type == "VEC2" ? 2 : accessor.type == "VEC3" ? 3 : accessor.type == "VEC4" ? 4 : accessor.type == "MAT4" ? 16 : 0;
     if (components == 0 || component >= components) return false;
     const std::size_t stride = view.stride == 0 ? componentSize * components : view.stride;
     if (stride < componentSize * components || element > (std::numeric_limits<std::size_t>::max)() / stride) return false;
@@ -353,6 +353,54 @@ bool parse_glb(const std::string& source, MeshData& output, std::string& error, 
     auto view_at=[&](const Accessor& accessor)->const BufferView* { return accessor.view>=0&&static_cast<std::size_t>(accessor.view)<views.size()?&views[static_cast<std::size_t>(accessor.view)]:nullptr; };
 
     MeshData mesh;
+    const Json* imageJson = root.get("images");
+    if (imageJson && imageJson->kind == Json::Kind::Array) {
+        mesh.textures.reserve(imageJson->array.size());
+        for (const Json& image : imageJson->array) {
+            int viewIndex = -1;
+            if (!as_int(image.get("bufferView"), viewIndex, -1) || viewIndex < 0 ||
+                static_cast<std::size_t>(viewIndex) >= views.size()) {
+                error = "GLB images must be embedded in a valid bufferView (external image URIs are not supported)";
+                return false;
+            }
+            const BufferView& view = views[static_cast<std::size_t>(viewIndex)];
+            MeshTexture texture;
+            texture.mime_type = image.get("mimeType") ? image.get("mimeType")->string_or() : std::string{};
+            if (texture.mime_type != "image/png" && texture.mime_type != "image/jpeg" &&
+                texture.mime_type != "image/webp" && texture.mime_type != "image/ktx2") {
+                error = "GLB image has an unsupported or missing MIME type";
+                return false;
+            }
+            if (view.length == 0 || view.length > 64u * 1024u * 1024u) {
+                error = "GLB image is empty or exceeds the 64 MiB image limit";
+                return false;
+            }
+            texture.bytes.assign(reinterpret_cast<const std::uint8_t*>(binary.data() + view.offset),
+                                 reinterpret_cast<const std::uint8_t*>(binary.data() + view.offset + view.length));
+            mesh.textures.push_back(std::move(texture));
+        }
+    }
+    std::vector<int> gltfTextureImages;
+    if (const Json* textures = root.get("textures"); textures && textures->kind == Json::Kind::Array) {
+        gltfTextureImages.reserve(textures->array.size());
+        for (const Json& texture : textures->array) {
+            int sourceIndex = -1;
+            if (!as_int(texture.get("source"), sourceIndex, -1) || sourceIndex < -1 ||
+                (sourceIndex >= 0 && static_cast<std::size_t>(sourceIndex) >= mesh.textures.size())) {
+                error = "GLB texture references an invalid image source";
+                return false;
+            }
+            gltfTextureImages.push_back(sourceIndex);
+        }
+    }
+    auto resolve_texture = [&](const Json* info) -> int {
+        if (!info) return -1;
+        int textureIndex = -1;
+        if (!as_int(info->get("index"), textureIndex, -1) || textureIndex < 0 ||
+            static_cast<std::size_t>(textureIndex) >= gltfTextureImages.size()) return -1;
+        return gltfTextureImages[static_cast<std::size_t>(textureIndex)];
+    };
+
     const Json* materialsJson=root.get("materials");
     if (materialsJson && materialsJson->kind==Json::Kind::Array) {
         for (const Json& materialJson:materialsJson->array) {
@@ -363,9 +411,27 @@ bool parse_glb(const std::string& source, MeshData& output, std::string& error, 
                     for (int i=0;i<4;++i) material.base_color[i]=static_cast<float>(base->array[static_cast<std::size_t>(i)].number_or(1.0));
                 material.metallic=static_cast<float>(pbr->get("metallicFactor")?pbr->get("metallicFactor")->number_or(1.0):1.0);
                 material.roughness=static_cast<float>(pbr->get("roughnessFactor")?pbr->get("roughnessFactor")->number_or(1.0):1.0);
+                material.base_color_texture=resolve_texture(pbr->get("baseColorTexture"));
+                material.metallic_roughness_texture=resolve_texture(pbr->get("metallicRoughnessTexture"));
             }
+            material.normal_texture=resolve_texture(materialJson.get("normalTexture"));
+            material.occlusion_texture=resolve_texture(materialJson.get("occlusionTexture"));
+            material.emissive_texture=resolve_texture(materialJson.get("emissiveTexture"));
+            if (const Json* emissive=materialJson.get("emissiveFactor");emissive&&emissive->kind==Json::Kind::Array&&emissive->array.size()==3)
+                for (int i=0;i<3;++i) material.emissive[i]=static_cast<float>(emissive->array[static_cast<std::size_t>(i)].number_or(0.0));
+            if (const Json* normal=materialJson.get("normalTexture")) material.normal_scale=static_cast<float>(normal->get("scale")?normal->get("scale")->number_or(1.0):1.0);
+            if (const Json* occ=materialJson.get("occlusionTexture")) material.occlusion_strength=static_cast<float>(occ->get("strength")?occ->get("strength")->number_or(1.0):1.0);
+            material.alpha_cutoff=static_cast<float>(materialJson.get("alphaCutoff")?materialJson.get("alphaCutoff")->number_or(0.5):0.5);
+            const std::string alphaMode=materialJson.get("alphaMode")?materialJson.get("alphaMode")->string_or("OPAQUE"):"OPAQUE";
+            material.alpha_blend=alphaMode=="BLEND";
+            material.alpha_mask=alphaMode=="MASK";
+            material.double_sided=materialJson.get("doubleSided")&&materialJson.get("doubleSided")->kind==Json::Kind::Boolean&&materialJson.get("doubleSided")->boolean;
             for (float& c:material.base_color) { if (!std::isfinite(c)) { error="GLB material contains non-finite colour factor"; return false; } c=std::clamp(c,0.0f,1.0f); }
+            for (float& c:material.emissive) { if (!std::isfinite(c)) { error="GLB material contains non-finite emissive factor"; return false; } c=std::clamp(c,0.0f,1.0f); }
             material.metallic=std::clamp(material.metallic,0.0f,1.0f); material.roughness=std::clamp(material.roughness,0.04f,1.0f);
+            material.normal_scale=std::clamp(material.normal_scale,0.0f,8.0f);
+            material.occlusion_strength=std::clamp(material.occlusion_strength,0.0f,1.0f);
+            material.alpha_cutoff=std::clamp(material.alpha_cutoff,0.0f,1.0f);
             mesh.materials.push_back(std::move(material));
         }
     }
@@ -375,36 +441,209 @@ bool parse_glb(const std::string& source, MeshData& output, std::string& error, 
 
     const Json* meshesJson=root.get("meshes");
     if (!meshesJson || meshesJson->kind!=Json::Kind::Array || meshesJson->array.empty()) { error="GLB contains no meshes"; return false; }
-    auto append_mesh=[&](std::size_t meshIndex,const Mat4& transform)->bool {
+
+    const Json* nodesJson = root.get("nodes");
+    if (nodesJson && nodesJson->kind == Json::Kind::Array) {
+        mesh.nodes.resize(nodesJson->array.size());
+        for (std::size_t i = 0; i < nodesJson->array.size(); ++i) {
+            const Json& node = nodesJson->array[i];
+            MeshNode& out = mesh.nodes[i];
+            out.name = node.get("name") ? node.get("name")->string_or() : std::string{};
+            Mat4 local = node_matrix(node);
+            std::copy(std::begin(local.v), std::end(local.v), out.local_matrix.begin());
+            out.has_matrix = node.get("matrix") != nullptr;
+            if (const Json* translation=node.get("translation");translation&&translation->kind==Json::Kind::Array&&translation->array.size()==3)
+                for (int c=0;c<3;++c) out.translation[static_cast<std::size_t>(c)]=static_cast<float>(translation->array[static_cast<std::size_t>(c)].number_or(0.0));
+            if (const Json* rotation=node.get("rotation");rotation&&rotation->kind==Json::Kind::Array&&rotation->array.size()==4)
+                for (int c=0;c<4;++c) out.rotation[static_cast<std::size_t>(c)]=static_cast<float>(rotation->array[static_cast<std::size_t>(c)].number_or(c==3?1.0:0.0));
+            if (const Json* scale=node.get("scale");scale&&scale->kind==Json::Kind::Array&&scale->array.size()==3)
+                for (int c=0;c<3;++c) out.scale[static_cast<std::size_t>(c)]=static_cast<float>(scale->array[static_cast<std::size_t>(c)].number_or(1.0));
+            if (node.get("mesh") && !as_int(node.get("mesh"), out.mesh_index)) { error="GLB node mesh index is invalid"; return false; }
+            if (node.get("skin") && !as_int(node.get("skin"), out.skin_index)) { error="GLB node skin index is invalid"; return false; }
+            if (const Json* extras=node.get("extras")) {
+                if (mesh.asset_role.empty()) {
+                    if (const Json* role=extras->get("altoriaRole")) mesh.asset_role=role->string_or();
+                    if (mesh.asset_role.empty()) if (const Json* role=extras->get("role")) mesh.asset_role=role->string_or();
+                }
+                std::string attachment;
+                if (const Json* value=extras->get("altoriaAttachment")) attachment=value->string_or();
+                if (attachment.empty()) if (const Json* value=extras->get("attachment")) attachment=value->string_or();
+                if (!attachment.empty() && !mesh.attachment.valid) {
+                    mesh.attachment.name=attachment;
+                    if (const Json* t=extras->get("attachmentTranslation");t&&t->kind==Json::Kind::Array&&t->array.size()==3)
+                        for(int c=0;c<3;++c) mesh.attachment.translation[static_cast<std::size_t>(c)]=static_cast<float>(t->array[static_cast<std::size_t>(c)].number_or(0.0));
+                    if (const Json* r=extras->get("attachmentRotation");r&&r->kind==Json::Kind::Array&&r->array.size()==4)
+                        for(int c=0;c<4;++c) mesh.attachment.rotation[static_cast<std::size_t>(c)]=static_cast<float>(r->array[static_cast<std::size_t>(c)].number_or(c==3?1.0:0.0));
+                    if (const Json* sc=extras->get("attachmentScale");sc&&sc->kind==Json::Kind::Array&&sc->array.size()==3)
+                        for(int c=0;c<3;++c) mesh.attachment.scale[static_cast<std::size_t>(c)]=static_cast<float>(sc->array[static_cast<std::size_t>(c)].number_or(1.0));
+                    mesh.attachment.valid=true;
+                }
+            }
+            if (const Json* children=node.get("children")) {
+                if (children->kind!=Json::Kind::Array) { error="GLB node children must be an array"; return false; }
+                for (const Json& child:children->array) {
+                    int childIndex=-1;
+                    if (!as_int(&child,childIndex)||childIndex<0||static_cast<std::size_t>(childIndex)>=mesh.nodes.size()) { error="GLB node child index is invalid"; return false; }
+                    MeshNode& childNode=mesh.nodes[static_cast<std::size_t>(childIndex)];
+                    if (childNode.parent >= 0) { error="GLB node has more than one parent"; return false; }
+                    childNode.parent=static_cast<int32_t>(i);
+                }
+            }
+        }
+    }
+
+    const Json* skinsJson = root.get("skins");
+    if (skinsJson && skinsJson->kind == Json::Kind::Array) {
+        mesh.skins.reserve(skinsJson->array.size());
+        for (const Json& skinJson : skinsJson->array) {
+            MeshSkin skin;
+            if (const Json* name=skinJson.get("name")) skin.name=name->string_or();
+            int skeleton=-1;
+            if (skinJson.get("skeleton") && !as_int(skinJson.get("skeleton"),skeleton)) { error="GLB skin skeleton node is invalid"; return false; }
+            skin.skeleton_root=skeleton;
+            const Json* joints=skinJson.get("joints");
+            if (!joints || joints->kind!=Json::Kind::Array || joints->array.empty() || joints->array.size()>1024) { error="GLB skin must contain 1–1024 joint nodes"; return false; }
+            for (const Json& joint : joints->array) {
+                int index=-1;
+                if (!as_int(&joint,index)||index<0||static_cast<std::size_t>(index)>=mesh.nodes.size()) { error="GLB skin references an invalid joint node"; return false; }
+                skin.joints.push_back(static_cast<uint32_t>(index));
+            }
+            skin.inverse_bind_matrices.resize(skin.joints.size());
+            for (auto& matrix : skin.inverse_bind_matrices) {
+                for (int i=0;i<16;++i) matrix.values[static_cast<std::size_t>(i)]=(i%5==0)?1.0f:0.0f;
+            }
+            if (skinJson.get("inverseBindMatrices")) {
+                int accessorIndex=-1;
+                if (!as_int(skinJson.get("inverseBindMatrices"),accessorIndex)||accessorIndex<0) { error="GLB inverseBindMatrices accessor index is invalid"; return false; }
+                const Accessor* accessor=accessor_at(accessorIndex);
+                const BufferView* view=accessor?view_at(*accessor):nullptr;
+                if (!accessor||!view||accessor->type!="MAT4"||accessor->component!=5126||accessor->count!=skin.joints.size()) { error="GLB inverseBindMatrices must be a FLOAT MAT4 accessor matching the skin joints"; return false; }
+                for (std::size_t j=0;j<skin.joints.size();++j)
+                    for (std::size_t c=0;c<16;++c)
+                        if (!read_accessor_component(*accessor,*view,binary,j,c,skin.inverse_bind_matrices[j].values[c])) { error="invalid GLB inverseBindMatrices data"; return false; }
+            }
+            mesh.skins.push_back(std::move(skin));
+        }
+    }
+
+    // Resolve bind-pose node world matrices before any mesh primitive is emitted.
+    std::vector<unsigned char> nodeState(mesh.nodes.size(), 0);
+    std::function<bool(std::size_t, std::size_t)> buildNodeWorld;
+    buildNodeWorld = [&](std::size_t index, std::size_t depth) -> bool {
+        if (index >= mesh.nodes.size() || depth > 256) { error="GLB node hierarchy is invalid or too deep"; return false; }
+        if (nodeState[index] == 2) return true;
+        if (nodeState[index] == 1) { error="GLB node hierarchy contains a cycle"; return false; }
+        nodeState[index] = 1;
+        Mat4 local;
+        std::copy(mesh.nodes[index].local_matrix.begin(), mesh.nodes[index].local_matrix.end(), std::begin(local.v));
+        Mat4 world = local;
+        const int parent = mesh.nodes[index].parent;
+        if (parent >= 0) {
+            if (!buildNodeWorld(static_cast<std::size_t>(parent), depth + 1)) return false;
+            Mat4 parentWorld;
+            std::copy(mesh.nodes[static_cast<std::size_t>(parent)].world_matrix.begin(), mesh.nodes[static_cast<std::size_t>(parent)].world_matrix.end(), std::begin(parentWorld.v));
+            world = multiply(parentWorld, local);
+        }
+        std::copy(std::begin(world.v), std::end(world.v), mesh.nodes[index].world_matrix.begin());
+        nodeState[index] = 2;
+        return true;
+    };
+    for (std::size_t i=0;i<mesh.nodes.size();++i) if (!buildNodeWorld(i,0)) return false;
+
+    auto append_mesh=[&](std::size_t meshIndex,const Mat4& transform,int nodeIndex,int skinIndex)->bool {
         if (meshIndex>=meshesJson->array.size()) { error="GLB node references a missing mesh"; return false; }
+        if (skinIndex >= 0 && static_cast<std::size_t>(skinIndex) >= mesh.skins.size()) { error="GLB node references a missing skin"; return false; }
         const Json* primitives=meshesJson->array[meshIndex].get("primitives");
         if (!primitives || primitives->kind!=Json::Kind::Array) { error="GLB mesh has no primitive array"; return false; }
         for (const Json& primitive:primitives->array) {
             int mode=4; if (!as_int(primitive.get("mode"),mode,4)||mode!=4) { error="GLB importer supports TRIANGLES primitives only"; return false; }
             const Json* attributes=primitive.get("attributes"); const Json* posJson=attributes?attributes->get("POSITION"):nullptr;
-            int positionIndex=-1, normalIndex=-1, uvIndex=-1, indexIndex=-1, materialIndex=0;
+            int positionIndex=-1, normalIndex=-1, uvIndex=-1, jointsIndex=-1, weightsIndex=-1, joints1Index=-1, weights1Index=-1, indexIndex=-1, materialIndex=0;
             if (!as_int(posJson,positionIndex) || positionIndex<0) { error="GLB primitive is missing POSITION"; return false; }
             const Accessor* positions=accessor_at(positionIndex);
             if (!positions || positions->type!="VEC3" || positions->component!=5126) { error="GLB POSITION must be a FLOAT VEC3 accessor"; return false; }
             const BufferView* posView=view_at(*positions); if (!posView) { error="GLB POSITION accessor has no valid bufferView"; return false; }
-            if (attributes) { as_int(attributes->get("NORMAL"),normalIndex,-1); as_int(attributes->get("TEXCOORD_0"),uvIndex,-1); }
+            if (attributes) { as_int(attributes->get("NORMAL"),normalIndex,-1); as_int(attributes->get("TEXCOORD_0"),uvIndex,-1); as_int(attributes->get("JOINTS_0"),jointsIndex,-1); as_int(attributes->get("WEIGHTS_0"),weightsIndex,-1); as_int(attributes->get("JOINTS_1"),joints1Index,-1); as_int(attributes->get("WEIGHTS_1"),weights1Index,-1); }
             const Accessor* normals=accessor_at(normalIndex); const BufferView* normView=normals?view_at(*normals):nullptr;
             const Accessor* uvs=accessor_at(uvIndex); const BufferView* uvView=uvs?view_at(*uvs):nullptr;
+            const Accessor* joints=accessor_at(jointsIndex); const BufferView* jointView=joints?view_at(*joints):nullptr;
+            const Accessor* weights=accessor_at(weightsIndex); const BufferView* weightView=weights?view_at(*weights):nullptr;
+            const Accessor* joints1=accessor_at(joints1Index); const BufferView* joint1View=joints1?view_at(*joints1):nullptr;
+            const Accessor* weights1=accessor_at(weights1Index); const BufferView* weight1View=weights1?view_at(*weights1):nullptr;
             if (normals && (normals->type!="VEC3"||normals->count!=positions->count||!normView)) { error="GLB NORMAL accessor does not match POSITION"; return false; }
             if (uvs && (uvs->type!="VEC2"||uvs->count!=positions->count||!uvView)) { error="GLB TEXCOORD_0 accessor does not match POSITION"; return false; }
+            if ((joints == nullptr) != (weights == nullptr)) { error="GLB skin requires both JOINTS_0 and WEIGHTS_0"; return false; }
+            if ((joints1 == nullptr) != (weights1 == nullptr)) { error="GLB additional skin influences require both JOINTS_1 and WEIGHTS_1"; return false; }
+            const auto validInfluenceSet = [&](const Accessor* jointAccessor, const BufferView* jointAccessorView,
+                                               const Accessor* weightAccessor, const BufferView* weightAccessorView) {
+                return jointAccessor && weightAccessor && jointAccessorView && weightAccessorView &&
+                    jointAccessor->type == "VEC4" && weightAccessor->type == "VEC4" &&
+                    jointAccessor->count == positions->count && weightAccessor->count == positions->count &&
+                    (jointAccessor->component == 5121 || jointAccessor->component == 5123) && !jointAccessor->normalized &&
+                    (weightAccessor->component == 5126 ||
+                     ((weightAccessor->component == 5121 || weightAccessor->component == 5123) && weightAccessor->normalized));
+            };
+            if (joints && !validInfluenceSet(joints, jointView, weights, weightView)) { error="GLB JOINTS_0/WEIGHTS_0 accessors are invalid"; return false; }
+            if (joints1 && !validInfluenceSet(joints1, joint1View, weights1, weight1View)) { error="GLB JOINTS_1/WEIGHTS_1 accessors are invalid"; return false; }
+            if (joints1 && !joints) { error="GLB JOINTS_1 requires the JOINTS_0/WEIGHTS_0 influence set"; return false; }
+            if (joints && skinIndex < 0) { error="GLB mesh has skin attributes but its node has no skin"; return false; }
             const std::size_t vertexCount=positions->count;
             if (vertexCount==0 || vertexCount>max_vertices || mesh.vertices.size()>max_vertices-vertexCount) { error="GLB exceeds configured vertex limit"; return false; }
             std::vector<MeshVertex> localVertices(vertexCount);
+            std::vector<JointInfluence> localInfluences(vertexCount);
             for (std::size_t i=0;i<vertexCount;++i) {
                 float p[3]{}; for (std::size_t c=0;c<3;++c) if (!read_accessor_component(*positions,*posView,binary,i,c,p[c])) { error="invalid GLB POSITION data"; return false; }
-                MeshVertex vertex; transform_position(transform,p,vertex.position);
-                if (!std::isfinite(vertex.position[0])||!std::isfinite(vertex.position[1])||!std::isfinite(vertex.position[2])) { error="GLB transforms produced non-finite positions"; return false; }
+                // Keep source vertices in mesh-local coordinates. The pose evaluator
+                // applies node transforms exactly once for rigid meshes, or the skin
+                // palette for skinned meshes. Applying `transform` here as well would
+                // double every node translation/rotation/scale during rendering.
+                MeshVertex vertex;
+                std::copy(std::begin(p), std::end(p), std::begin(vertex.position));
+                if (!std::isfinite(vertex.position[0])||!std::isfinite(vertex.position[1])||!std::isfinite(vertex.position[2])) { error="GLB contains non-finite vertex positions"; return false; }
                 if (normals) {
                     float n[3]{}; for (std::size_t c=0;c<3;++c) if (!read_accessor_component(*normals,*normView,binary,i,c,n[c])) { error="invalid GLB NORMAL data"; return false; }
-                    transform_normal(transform,n,vertex.normal);
+                    std::copy(std::begin(n), std::end(n), std::begin(vertex.normal));
                 }
                 if (uvs) for (std::size_t c=0;c<2;++c) if (!read_accessor_component(*uvs,*uvView,binary,i,c,vertex.uv[c])) { error="invalid GLB TEXCOORD_0 data"; return false; }
-                include_mesh_bounds(mesh,vertex); localVertices[i]=vertex;
+                if (joints) {
+                    float weightSum=0.0f;
+                    localInfluences[i].weights.fill(0.0f);
+                    const auto readInfluenceSet = [&](const Accessor& jointAccessor, const BufferView& jointAccessorView,
+                                                      const Accessor& weightAccessor, const BufferView& weightAccessorView,
+                                                      std::size_t base) -> bool {
+                        for (std::size_t c=0;c<4;++c) {
+                            float jointValue=0.0f, weightValue=0.0f;
+                            if (!read_accessor_component(jointAccessor,jointAccessorView,binary,i,c,jointValue) ||
+                                !read_accessor_component(weightAccessor,weightAccessorView,binary,i,c,weightValue) ||
+                                jointValue<0.0f || jointValue>65535.0f || std::floor(jointValue)!=jointValue ||
+                                weightValue<0.0f || !std::isfinite(weightValue)) return false;
+                            localInfluences[i].joints[base+c]=static_cast<uint16_t>(jointValue);
+                            localInfluences[i].weights[base+c]=weightValue;
+                            weightSum+=weightValue;
+                        }
+                        return true;
+                    };
+                    if (!readInfluenceSet(*joints,*jointView,*weights,*weightView,0) ||
+                        (joints1 && !readInfluenceSet(*joints1,*joint1View,*weights1,*weight1View,4))) {
+                        error="invalid GLB joint index or skin weight"; return false;
+                    }
+                    if (weightSum>1e-7f) for (float& weight:localInfluences[i].weights) weight/=weightSum;
+                    if (static_cast<std::size_t>(skinIndex)>=mesh.skins.size()) { error="GLB skin index is invalid"; return false; }
+                    for (std::size_t influence=0;influence<localInfluences[i].joints.size();++influence) {
+                        if (localInfluences[i].weights[influence] > 0.0f &&
+                            localInfluences[i].joints[influence]>=mesh.skins[static_cast<std::size_t>(skinIndex)].joints.size()) {
+                            error="GLB vertex joint index exceeds its skin palette"; return false;
+                        }
+                    }
+                } else {
+                    localInfluences[i].weights.fill(0.0f);
+                }
+                // Bounds are measured in the GLB scene coordinate system so
+                // avatar fitting remains correct while the uploaded vertices stay local.
+                MeshVertex boundsVertex = vertex;
+                transform_position(transform, vertex.position, boundsVertex.position);
+                include_mesh_bounds(mesh,boundsVertex);
+                localVertices[i]=vertex;
             }
             std::vector<std::uint32_t> localIndices;
             if (primitive.get("indices")) {
@@ -422,57 +661,294 @@ bool parse_glb(const std::string& source, MeshData& output, std::string& error, 
                     const float ux=b.position[0]-a.position[0], uy=b.position[1]-a.position[1], uz=b.position[2]-a.position[2];
                     const float vx=c.position[0]-a.position[0], vy=c.position[1]-a.position[1], vz=c.position[2]-a.position[2];
                     const float n[3]={uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx};
-                    for (int corner=0;corner<3;++corner) {
-                        auto& v=localVertices[localIndices[i+static_cast<std::size_t>(corner)]];
-                        for (int axis=0;axis<3;++axis) v.normal[axis]+=n[axis];
-                    }
+                    for (int corner=0;corner<3;++corner) { auto& v=localVertices[localIndices[i+static_cast<std::size_t>(corner)]]; for (int axis=0;axis<3;++axis) v.normal[axis]+=n[axis]; }
                 }
-                for (auto& vertex:localVertices) {
-                    const float length=std::sqrt(vertex.normal[0]*vertex.normal[0]+vertex.normal[1]*vertex.normal[1]+vertex.normal[2]*vertex.normal[2]);
-                    if (length>1e-10f) for (float& component:vertex.normal) component/=length;
-                    else { vertex.normal[0]=0; vertex.normal[1]=1; vertex.normal[2]=0; }
-                }
+                for (auto& vertex:localVertices) { const float length=std::sqrt(vertex.normal[0]*vertex.normal[0]+vertex.normal[1]*vertex.normal[1]+vertex.normal[2]*vertex.normal[2]); if (length>1e-10f) for (float& component:vertex.normal) component/=length; else { vertex.normal[0]=0; vertex.normal[1]=1; vertex.normal[2]=0; } }
             }
             const auto vertexBase=static_cast<std::uint32_t>(mesh.vertices.size());
             mesh.vertices.insert(mesh.vertices.end(),localVertices.begin(),localVertices.end());
+            mesh.influences.insert(mesh.influences.end(),localInfluences.begin(),localInfluences.end());
             const std::uint32_t first=static_cast<std::uint32_t>(mesh.indices.size());
             for (std::uint32_t index:localIndices) mesh.indices.push_back(vertexBase+index);
             if (!as_int(primitive.get("material"),materialIndex,0)||materialIndex<0||static_cast<std::size_t>(materialIndex)>=mesh.materials.size()) materialIndex=0;
-            mesh.primitives.push_back({first,static_cast<std::uint32_t>(localIndices.size()),static_cast<std::uint32_t>(materialIndex)});
+            MeshPrimitive meshPrimitive;
+            meshPrimitive.first_index=first; meshPrimitive.index_count=static_cast<std::uint32_t>(localIndices.size());
+            meshPrimitive.material_index=static_cast<uint32_t>(materialIndex); meshPrimitive.first_vertex=vertexBase;
+            meshPrimitive.vertex_count=static_cast<uint32_t>(vertexCount); meshPrimitive.skin_index=skinIndex;
+            meshPrimitive.node_index=nodeIndex;
+            mesh.primitives.push_back(meshPrimitive);
         }
         return true;
     };
 
-    const Json* nodes=root.get("nodes"); const Json* scenes=root.get("scenes"); std::size_t sceneIndex=0;
-    bool traversed=false;
-    if (nodes && nodes->kind==Json::Kind::Array && !nodes->array.empty()) {
+    const Json* scenes=root.get("scenes"); std::size_t sceneIndex=0;
+    std::vector<std::size_t> sceneRoots;
+    if (nodesJson && nodesJson->kind==Json::Kind::Array && !nodesJson->array.empty()) {
         if (scenes && scenes->kind==Json::Kind::Array && !scenes->array.empty()) {
             if (!as_size(root.get("scene"),sceneIndex,0)||sceneIndex>=scenes->array.size()) { error="GLB default scene index is invalid"; return false; }
             const Json* roots=scenes->array[sceneIndex].get("nodes");
             if (!roots||roots->kind!=Json::Kind::Array) { error="GLB scene has no root node list"; return false; }
-            std::vector<unsigned char> visiting(nodes->array.size(),0), visited(nodes->array.size(),0);
-            std::function<bool(std::size_t,const Mat4&,std::size_t)> visit;
-            visit=[&](std::size_t index,const Mat4& parent,std::size_t depth)->bool {
-                if (index>=nodes->array.size()||depth>256) { error="GLB node graph contains an invalid index or is too deep"; return false; }
-                if (visiting[index]) { error="GLB node graph contains a cycle"; return false; }
-                if (visited[index]) return true;
-                visiting[index]=1; const Json& node=nodes->array[index]; const Mat4 world=multiply(parent,node_matrix(node));
-                int meshIndex=-1; if (node.get("mesh")) { if (!as_int(node.get("mesh"),meshIndex)||meshIndex<0||!append_mesh(static_cast<std::size_t>(meshIndex),world)) return false; }
-                if (const Json* children=node.get("children")) {
-                    if (children->kind!=Json::Kind::Array) { error="GLB node children must be an array"; return false; }
-                    for (const Json& child:children->array) { int childIndex=-1; if (!as_int(&child,childIndex)||childIndex<0||!visit(static_cast<std::size_t>(childIndex),world,depth+1)) return false; }
+            for (const Json& rootNode:roots->array) { int index=-1; if(!as_int(&rootNode,index)||index<0||static_cast<std::size_t>(index)>=mesh.nodes.size()){error="GLB scene root node is invalid";return false;} sceneRoots.push_back(static_cast<std::size_t>(index)); }
+        } else {
+            for (std::size_t i=0;i<mesh.nodes.size();++i) if (mesh.nodes[i].parent<0) sceneRoots.push_back(i);
+        }
+        std::vector<unsigned char> visited(mesh.nodes.size(),0);
+        std::function<bool(std::size_t,std::size_t)> visit;
+        visit=[&](std::size_t index,std::size_t depth)->bool {
+            if(index>=mesh.nodes.size()||depth>256){error="GLB node graph contains an invalid index or is too deep";return false;}
+            if(visited[index]) return true;
+            visited[index]=1;
+            const MeshNode& node=mesh.nodes[index];
+            if(node.mesh_index>=0){
+                Mat4 world; std::copy(node.world_matrix.begin(),node.world_matrix.end(),std::begin(world.v));
+                if(!append_mesh(static_cast<std::size_t>(node.mesh_index),world,static_cast<int>(index),node.skin_index)) return false;
+            }
+            if(const Json* children=nodesJson->array[index].get("children")) for(const Json& child:children->array){int childIndex=-1;if(!as_int(&child,childIndex)||childIndex<0||!visit(static_cast<std::size_t>(childIndex),depth+1))return false;}
+            return true;
+        };
+        for (const std::size_t rootNode:sceneRoots) if(!visit(rootNode,0)) return false;
+        // If a valid GLB omits a scene array, keep unparented mesh nodes included.
+        for (std::size_t i=0;i<mesh.nodes.size();++i) if(!visited[i]&&mesh.nodes[i].parent<0&&mesh.nodes[i].mesh_index>=0) if(!visit(i,0)) return false;
+    } else {
+        for (std::size_t meshIndex=0;meshIndex<meshesJson->array.size();++meshIndex)
+            if (!append_mesh(meshIndex,Mat4{},-1,-1)) return false;
+    }
+
+    // Animation samplers are retained as compact TRS tracks. STEP, LINEAR,
+    // and CUBICSPLINE interpolation are evaluated by sample_track().
+    if (const Json* animations=root.get("animations");animations&&animations->kind==Json::Kind::Array) {
+        for (const Json& animationJson:animations->array) {
+            MeshAnimation animation;
+            animation.name=animationJson.get("name")?animationJson.get("name")->string_or():"Animation";
+            const Json* samplers=animationJson.get("samplers"); const Json* channels=animationJson.get("channels");
+            if(!samplers||samplers->kind!=Json::Kind::Array||!channels||channels->kind!=Json::Kind::Array){error="GLB animation is missing samplers or channels";return false;}
+            for(const Json& channel:channels->array){
+                int samplerIndex=-1; if(!as_int(channel.get("sampler"),samplerIndex)||samplerIndex<0||static_cast<std::size_t>(samplerIndex)>=samplers->array.size()){error="GLB animation channel references an invalid sampler";return false;}
+                const Json* target=channel.get("target"); int nodeIndex=-1; if(!target||!as_int(target->get("node"),nodeIndex)||nodeIndex<0||static_cast<std::size_t>(nodeIndex)>=mesh.nodes.size()){error="GLB animation channel target node is invalid";return false;}
+                const std::string path=target->get("path")?target->get("path")->string_or():"";
+                // Morph-target weights need per-primitive delta buffers and are
+                // intentionally skipped until that deformation path is implemented.
+                if(path=="weights") continue;
+                if(path!="translation"&&path!="rotation"&&path!="scale") continue;
+                const Json& sampler=samplers->array[static_cast<std::size_t>(samplerIndex)]; int inputIndex=-1,outputIndex=-1;
+                if(!as_int(sampler.get("input"),inputIndex)||!as_int(sampler.get("output"),outputIndex)||inputIndex<0||outputIndex<0){error="GLB animation sampler accessors are invalid";return false;}
+                const Accessor* input=accessor_at(inputIndex); const Accessor* outputAccessor=accessor_at(outputIndex);
+                const BufferView* inputView=input?view_at(*input):nullptr; const BufferView* outputView=outputAccessor?view_at(*outputAccessor):nullptr;
+                if(!input||!inputView||!outputAccessor||!outputView||input->type!="SCALAR"||input->component!=5126){error="GLB animation input must be a FLOAT SCALAR accessor";return false;}
+                MeshAnimationTrack track; track.node_index=static_cast<uint32_t>(nodeIndex);
+                track.path=path=="translation"?AnimationPath::Translation:path=="rotation"?AnimationPath::Rotation:path=="scale"?AnimationPath::Scale:AnimationPath::Weights;
+                const std::string interpolation=sampler.get("interpolation")?sampler.get("interpolation")->string_or("LINEAR"):"LINEAR";
+                track.step_interpolation=interpolation=="STEP";
+                track.cubic_spline=interpolation=="CUBICSPLINE";
+                if(interpolation!="LINEAR"&&interpolation!="STEP"&&interpolation!="CUBICSPLINE"){error="unsupported GLB animation interpolation mode";return false;}
+                const std::size_t width=track.path==AnimationPath::Rotation?4u:track.path==AnimationPath::Weights?1u:3u;
+                track.value_width=static_cast<uint8_t>(width);
+                const std::size_t expectedOutputCount=input->count*(interpolation=="CUBICSPLINE"?3u:1u);
+                if(outputAccessor->count<expectedOutputCount){error="GLB animation output count is shorter than its input keyframe count";return false;}
+                const std::string expectedType=track.path==AnimationPath::Rotation?"VEC4":track.path==AnimationPath::Weights?"SCALAR":"VEC3";
+                if(track.path!=AnimationPath::Weights&&outputAccessor->type!=expectedType){error="GLB animation output accessor type does not match target path";return false;}
+                track.times.reserve(input->count); track.values.reserve(input->count);
+                if(track.cubic_spline) { track.in_tangents.reserve(input->count); track.out_tangents.reserve(input->count); }
+                for(std::size_t key=0;key<input->count;++key){
+                    float time=0.0f;
+                    if(!read_accessor_component(*input,*inputView,binary,key,0,time)||!std::isfinite(time)||time<0.0f||(key&&time<=track.times.back())){error="GLB animation keyframe times must be finite and strictly increasing";return false;}
+                    track.times.push_back(time); animation.duration=std::max(animation.duration,time);
+                    const std::size_t valueIndex=track.cubic_spline?key*3u+1u:key;
+                    std::array<float,4> value{}, inTangent{}, outTangent{};
+                    for(std::size_t c=0;c<width;++c) {
+                        if(!read_accessor_component(*outputAccessor,*outputView,binary,valueIndex,c,value[c])){error="invalid GLB animation output data";return false;}
+                        if(track.cubic_spline &&
+                           (!read_accessor_component(*outputAccessor,*outputView,binary,key*3u,c,inTangent[c]) ||
+                            !read_accessor_component(*outputAccessor,*outputView,binary,key*3u+2u,c,outTangent[c]))) {
+                            error="invalid GLB CUBICSPLINE tangent data";return false;
+                        }
+                    }
+                    track.values.push_back(value);
+                    if(track.cubic_spline) { track.in_tangents.push_back(inTangent); track.out_tangents.push_back(outTangent); }
                 }
-                visiting[index]=0; visited[index]=1; return true;
-            };
-            for (const Json& nodeIndex:roots->array) { int index=-1; if (!as_int(&nodeIndex,index)||index<0||!visit(static_cast<std::size_t>(index),Mat4{},0)) return false; }
-            traversed=true;
+                if(!track.times.empty()) animation.tracks.push_back(std::move(track));
+            }
+            if(!animation.tracks.empty()) mesh.animations.push_back(std::move(animation));
         }
     }
-    if (!traversed) {
-        for (std::size_t meshIndex=0;meshIndex<meshesJson->array.size();++meshIndex) if (!append_mesh(meshIndex,Mat4{})) return false;
+    if (const Json* extras=root.get("extras")) {
+        if (const Json* altoria=extras->get("altoria")) {
+            if (const Json* role=altoria->get("role")) mesh.asset_role=role->string_or();
+            const std::string attachment=altoria->get("attachment")?altoria->get("attachment")->string_or():std::string{};
+            if(!attachment.empty()&&!mesh.attachment.valid){mesh.attachment.name=attachment;mesh.attachment.valid=true;
+                if(const Json* t=altoria->get("translation");t&&t->kind==Json::Kind::Array&&t->array.size()==3)for(int c=0;c<3;++c)mesh.attachment.translation[static_cast<std::size_t>(c)]=static_cast<float>(t->array[static_cast<std::size_t>(c)].number_or(0.0));
+                if(const Json* r=altoria->get("rotation");r&&r->kind==Json::Kind::Array&&r->array.size()==4)for(int c=0;c<4;++c)mesh.attachment.rotation[static_cast<std::size_t>(c)]=static_cast<float>(r->array[static_cast<std::size_t>(c)].number_or(c==3?1.0:0.0));
+                if(const Json* sc=altoria->get("scale");sc&&sc->kind==Json::Kind::Array&&sc->array.size()==3)for(int c=0;c<3;++c)mesh.attachment.scale[static_cast<std::size_t>(c)]=static_cast<float>(sc->array[static_cast<std::size_t>(c)].number_or(1.0));
+            }
+        }
     }
     if (mesh.vertices.empty()||mesh.indices.empty()) { error="GLB contains no supported triangle geometry"; return false; }
     output=std::move(mesh); error.clear(); return true;
+}
+
+namespace {
+Mat4 matrix_from_array(const std::array<float,16>& values) {
+    Mat4 matrix; std::copy(values.begin(), values.end(), std::begin(matrix.v)); return matrix;
+}
+Mat4 compose_trs(const MeshNode& node, const std::array<float,3>& translation,
+                 const std::array<float,4>& rotation, const std::array<float,3>& scale) {
+    const float x=rotation[0], y=rotation[1], z=rotation[2], w=rotation[3];
+    Mat4 matrix;
+    matrix.v[0]=(1-2*y*y-2*z*z)*scale[0]; matrix.v[1]=(2*x*y+2*w*z)*scale[0]; matrix.v[2]=(2*x*z-2*w*y)*scale[0];
+    matrix.v[4]=(2*x*y-2*w*z)*scale[1]; matrix.v[5]=(1-2*x*x-2*z*z)*scale[1]; matrix.v[6]=(2*y*z+2*w*x)*scale[1];
+    matrix.v[8]=(2*x*z+2*w*y)*scale[2]; matrix.v[9]=(2*y*z-2*w*x)*scale[2]; matrix.v[10]=(1-2*x*x-2*y*y)*scale[2];
+    matrix.v[12]=translation[0]; matrix.v[13]=translation[1]; matrix.v[14]=translation[2];
+    (void)node;
+    return matrix;
+}
+bool inverse_matrix(const Mat4& input, Mat4& output) {
+    double a[4][8]{};
+    for(int row=0;row<4;++row){
+        for(int col=0;col<4;++col) a[row][col]=input.v[col*4+row];
+        a[row][row+4]=1.0;
+    }
+    for(int col=0;col<4;++col){
+        int pivot=col;
+        for(int row=col+1;row<4;++row) if(std::fabs(a[row][col])>std::fabs(a[pivot][col])) pivot=row;
+        if(std::fabs(a[pivot][col])<1e-12) return false;
+        if(pivot!=col) for(int j=0;j<8;++j) std::swap(a[pivot][j],a[col][j]);
+        const double divisor=a[col][col];
+        for(int j=0;j<8;++j) a[col][j]/=divisor;
+        for(int row=0;row<4;++row) if(row!=col){const double factor=a[row][col];for(int j=0;j<8;++j)a[row][j]-=factor*a[col][j];}
+    }
+    for(int row=0;row<4;++row) for(int col=0;col<4;++col){
+        const double v=a[row][col+4]; if(!std::isfinite(v)) return false;
+        output.v[col*4+row]=static_cast<float>(v);
+    }
+    return true;
+}
+void transform_vertex_by_matrix(MeshVertex& vertex, const Mat4& matrix) {
+    float p[3]={vertex.position[0],vertex.position[1],vertex.position[2]}, n[3]={vertex.normal[0],vertex.normal[1],vertex.normal[2]};
+    transform_position(matrix,p,vertex.position); transform_normal(matrix,n,vertex.normal);
+}
+std::array<float,4> sample_track(const MeshAnimationTrack& track, float time) {
+    if(track.values.empty()) return {};
+    if(track.values.size()==1 || time<=track.times.front()) return track.values.front();
+    if(time>=track.times.back()) return track.values.back();
+    const auto upper=std::upper_bound(track.times.begin(),track.times.end(),time);
+    const std::size_t right=static_cast<std::size_t>(upper-track.times.begin());
+    const std::size_t left=right-1;
+    if(track.step_interpolation) return track.values[left];
+    const float span=track.times[right]-track.times[left];
+    const float alpha=span>1e-7f?(time-track.times[left])/span:0.0f;
+    std::array<float,4> result{};
+    if(track.cubic_spline && left<track.out_tangents.size() && right<track.in_tangents.size()) {
+        const float t2=alpha*alpha, t3=t2*alpha;
+        const float h00=2.0f*t3-3.0f*t2+1.0f;
+        const float h10=t3-2.0f*t2+alpha;
+        const float h01=-2.0f*t3+3.0f*t2;
+        const float h11=t3-t2;
+        for(int c=0;c<track.value_width;++c) {
+            const std::size_t component=static_cast<std::size_t>(c);
+            result[component]=h00*track.values[left][component] + h10*span*track.out_tangents[left][component] +
+                h01*track.values[right][component] + h11*span*track.in_tangents[right][component];
+        }
+    } else if(track.path==AnimationPath::Rotation) {
+        auto a=track.values[left], b=track.values[right];
+        float dot=a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3];
+        if(dot<0.0f){dot=-dot;for(float& v:b)v=-v;}
+        if(dot>0.9995f){for(int i=0;i<4;++i)result[static_cast<std::size_t>(i)]=a[static_cast<std::size_t>(i)]+alpha*(b[static_cast<std::size_t>(i)]-a[static_cast<std::size_t>(i)]);}
+        else{
+            const float theta=std::acos(std::clamp(dot,-1.0f,1.0f));
+            const float sine=std::sin(theta);
+            const float wa=std::sin((1.0f-alpha)*theta)/sine, wb=std::sin(alpha*theta)/sine;
+            for(int i=0;i<4;++i)result[static_cast<std::size_t>(i)]=a[static_cast<std::size_t>(i)]*wa+b[static_cast<std::size_t>(i)]*wb;
+        }
+    } else {
+        for(int i=0;i<track.value_width;++i) {
+            const std::size_t component=static_cast<std::size_t>(i);
+            result[component]=track.values[left][component]+alpha*(track.values[right][component]-track.values[left][component]);
+        }
+    }
+    if(track.path==AnimationPath::Rotation) {
+        const float length=std::sqrt(result[0]*result[0]+result[1]*result[1]+result[2]*result[2]+result[3]*result[3]);
+        if(length>1e-7f)for(float& v:result)v/=length;else result={0,0,0,1};
+    }
+    return result;
+}
+}
+
+bool evaluate_mesh_animation(const MeshData& mesh, std::size_t animation_index, float time_seconds,
+                             std::vector<MeshVertex>& output, std::string& error) {
+    output = mesh.vertices;
+    error.clear();
+    if (mesh.vertices.empty() || mesh.primitives.empty() || mesh.nodes.empty() || !std::isfinite(time_seconds)) return true;
+
+    const bool hasAnimation = animation_index < mesh.animations.size();
+    const MeshAnimation* animation = hasAnimation ? &mesh.animations[animation_index] : nullptr;
+    float sampleTime=std::max(0.0f,time_seconds);
+    if(animation && animation->duration>1e-6f){sampleTime=std::fmod(sampleTime,animation->duration);if(sampleTime<0.0f)sampleTime+=animation->duration;}
+    std::vector<std::array<float,3>> translations(mesh.nodes.size());
+    std::vector<std::array<float,4>> rotations(mesh.nodes.size());
+    std::vector<std::array<float,3>> scales(mesh.nodes.size());
+    std::vector<unsigned char> trsTouched(mesh.nodes.size(),0);
+    for(std::size_t i=0;i<mesh.nodes.size();++i){translations[i]=mesh.nodes[i].translation;rotations[i]=mesh.nodes[i].rotation;scales[i]=mesh.nodes[i].scale;}
+    if(animation) for(const MeshAnimationTrack& track:animation->tracks){
+        if(track.node_index>=mesh.nodes.size() || track.times.empty()) continue;
+        const auto value=sample_track(track,sampleTime);
+        const std::size_t node=track.node_index;
+        if(track.path==AnimationPath::Translation){for(int c=0;c<3;++c)translations[node][static_cast<std::size_t>(c)]=value[static_cast<std::size_t>(c)];trsTouched[node]=1;}
+        else if(track.path==AnimationPath::Scale){for(int c=0;c<3;++c)scales[node][static_cast<std::size_t>(c)]=value[static_cast<std::size_t>(c)];trsTouched[node]=1;}
+        else if(track.path==AnimationPath::Rotation){for(int c=0;c<4;++c)rotations[node][static_cast<std::size_t>(c)]=value[static_cast<std::size_t>(c)];trsTouched[node]=1;}
+    }
+    std::vector<Mat4> world(mesh.nodes.size());
+    std::vector<unsigned char> state(mesh.nodes.size(),0);
+    std::function<bool(std::size_t,std::size_t)> buildWorld;
+    buildWorld=[&](std::size_t index,std::size_t depth)->bool{
+        if(index>=mesh.nodes.size()||depth>256){error="animated mesh node hierarchy is invalid or too deep";return false;}
+        if(state[index]==2)return true;
+        if(state[index]==1){error="animated mesh node hierarchy contains a cycle";return false;}
+        state[index]=1;
+        const MeshNode& node=mesh.nodes[index];
+        Mat4 local;
+        if(node.has_matrix&&!trsTouched[index]) local=matrix_from_array(node.local_matrix);
+        else local=compose_trs(node,translations[index],rotations[index],scales[index]);
+        world[index]=local;
+        if(node.parent>=0){
+            if(!buildWorld(static_cast<std::size_t>(node.parent),depth+1))return false;
+            world[index]=multiply(world[static_cast<std::size_t>(node.parent)],local);
+        }
+        state[index]=2;return true;
+    };
+    for(std::size_t i=0;i<mesh.nodes.size();++i) if(!buildWorld(i,0)) return false;
+
+    for(const MeshPrimitive& primitive:mesh.primitives){
+        if(primitive.vertex_count==0 || primitive.first_vertex>output.size() || primitive.vertex_count>output.size()-primitive.first_vertex) continue;
+        const std::size_t first=primitive.first_vertex, count=primitive.vertex_count;
+        if(primitive.skin_index>=0 && static_cast<std::size_t>(primitive.skin_index)<mesh.skins.size() &&
+           primitive.node_index>=0 && static_cast<std::size_t>(primitive.node_index)<mesh.nodes.size() &&
+           mesh.influences.size()==mesh.vertices.size()){
+            const MeshSkin& skin=mesh.skins[static_cast<std::size_t>(primitive.skin_index)];
+            std::vector<SkinMatrix> palette(skin.joints.size());
+            for(std::size_t joint=0;joint<skin.joints.size();++joint){
+                const uint32_t nodeIndex=skin.joints[joint];
+                if(nodeIndex>=world.size()){error="skin joint references a missing animated node";return false;}
+                Mat4 inverseBind; if(joint<skin.inverse_bind_matrices.size()) inverseBind=matrix_from_array(skin.inverse_bind_matrices[joint].values);
+                // glTF inverse-bind matrices already map mesh-local coordinates
+                // into each joint's bind-local space. The resulting palette is in
+                // scene space, which is the coordinate system used by this renderer.
+                Mat4 matrix=multiply(world[nodeIndex],inverseBind);
+                std::copy(std::begin(matrix.v),std::end(matrix.v),palette[joint].values.begin());
+            }
+            std::vector<MeshVertex> source(output.begin()+static_cast<std::ptrdiff_t>(first),output.begin()+static_cast<std::ptrdiff_t>(first+count));
+            std::vector<JointInfluence> influences(mesh.influences.begin()+static_cast<std::ptrdiff_t>(first),mesh.influences.begin()+static_cast<std::ptrdiff_t>(first+count));
+            std::vector<MeshVertex> deformed;
+            if(!skin_vertices(source,influences,palette,deformed,error))return false;
+            std::copy(deformed.begin(),deformed.end(),output.begin()+static_cast<std::ptrdiff_t>(first));
+        } else if(primitive.node_index>=0 && static_cast<std::size_t>(primitive.node_index)<mesh.nodes.size()){
+            // Unskinned primitive vertices are stored in node-local coordinates.
+            // Apply the full current world transform (bind pose or animated), not
+            // only the delta, so static GLB node transforms are never discarded.
+            const Mat4& nodeWorld=world[static_cast<std::size_t>(primitive.node_index)];
+            for(std::size_t vertex=first;vertex<first+count;++vertex) transform_vertex_by_matrix(output[vertex],nodeWorld);
+        }
+    }
+    return true;
 }
 
 bool encode_glb(const MeshData& mesh, std::string& output, std::string& error, const std::string& name, std::size_t max_bytes) {

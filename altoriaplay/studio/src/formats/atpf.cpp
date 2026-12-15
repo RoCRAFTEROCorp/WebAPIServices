@@ -305,18 +305,99 @@ std::string doc_to_json(const ATDocument& d) {
           << "\",\"id\":\"" << escape_json(asset.id)
           << "\",\"data_b64\":\"" << escape_json(asset.data_b64) << "\"}";
     }
+    o << "],\"binary_assets\":[";
+    for (size_t i = 0; i < d.binary_assets.size(); ++i) {
+        if (i) o << ',';
+        const auto& asset = d.binary_assets[i];
+        o << "{\"id\":\"" << escape_json(asset.id)
+          << "\",\"kind\":\"" << escape_json(asset.kind)
+          << "\",\"instance_id\":\"" << escape_json(asset.instance_id)
+          << "\",\"vertex_format\":\"" << escape_json(asset.vertex_format)
+          << "\",\"index_format\":\"" << escape_json(asset.index_format)
+          << "\",\"mime_type\":\"" << escape_json(asset.mime_type)
+          << "\",\"owner_asset_id\":\"" << escape_json(asset.owner_asset_id)
+          << "\",\"texture_slot\":\"" << escape_json(asset.texture_slot)
+          << "\",\"asset_role\":\"" << escape_json(asset.asset_role)
+          << "\",\"attachment_name\":\"" << escape_json(asset.attachment_name)
+          << "\",\"attachment_translation\":[" << asset.attachment_translation[0] << ',' << asset.attachment_translation[1] << ',' << asset.attachment_translation[2] << ']'
+          << ",\"attachment_rotation\":[" << asset.attachment_rotation[0] << ',' << asset.attachment_rotation[1] << ',' << asset.attachment_rotation[2] << ',' << asset.attachment_rotation[3] << ']'
+          << ",\"attachment_scale\":[" << asset.attachment_scale[0] << ',' << asset.attachment_scale[1] << ',' << asset.attachment_scale[2] << ']'
+          << ",\"base_color\":[" << asset.base_color[0] << ',' << asset.base_color[1] << ',' << asset.base_color[2] << ',' << asset.base_color[3] << ']'
+          << ",\"emissive\":[" << asset.emissive[0] << ',' << asset.emissive[1] << ',' << asset.emissive[2] << ']'
+          << ",\"metallic\":" << asset.metallic
+          << ",\"roughness\":" << asset.roughness
+          << ",\"alpha_cutoff\":" << asset.alpha_cutoff
+          << ",\"normal_scale\":" << asset.normal_scale
+          << ",\"occlusion_strength\":" << asset.occlusion_strength
+          << ",\"alpha_mode\":\"" << escape_json(asset.alpha_mode) << '\"'
+          << ",\"double_sided\":" << (asset.double_sided ? "true" : "false")
+          << ",\"material_index\":" << asset.material_index
+          << ",\"vertex_offset\":" << asset.vertex_offset
+          << ",\"vertex_length\":" << asset.vertex_length
+          << ",\"index_offset\":" << asset.index_offset
+          << ",\"index_length\":" << asset.index_length
+          << ",\"data_offset\":" << asset.data_offset
+          << ",\"data_length\":" << asset.data_length
+          << ",\"vertex_count\":" << asset.vertex_count
+          << ",\"vertex_stride\":" << asset.vertex_stride
+          << ",\"index_count\":" << asset.index_count << '}';
+    }
     o << "]}";
     return o.str();
 }
 
 const J* member(const J&j,const char*k){auto*o=std::get_if<J::Obj>(&j.v);if(!o)return nullptr;auto i=o->find(k);return i==o->end()?nullptr:&i->second;}
 bool getstr(const J&j,const char*k,std::string&o){auto*x=member(j,k);if(!x)return false;auto*s=std::get_if<std::string>(&x->v);if(!s)return false;o=*s;return true;}
+bool get_u64(const J& j, const char* key, uint64_t& out) {
+    const J* value = member(j, key);
+    if (!value) return false;
+    const auto* number = std::get_if<double>(&value->v);
+    if (!number || !std::isfinite(*number) || *number < 0.0 ||
+        *number > 9007199254740991.0 || std::floor(*number) != *number) return false;
+    out = static_cast<uint64_t>(*number);
+    return true;
+}
+bool get_u32(const J& j, const char* key, uint32_t& out) {
+    uint64_t value = 0;
+    if (!get_u64(j, key, value) || value > std::numeric_limits<uint32_t>::max()) return false;
+    out = static_cast<uint32_t>(value);
+    return true;
+}
+bool get_optional_float_array(const J& j, const char* key, float* output, std::size_t count) {
+    const J* value = member(j, key);
+    if (!value) return true;
+    const auto* array = std::get_if<J::Arr>(&value->v);
+    if (!array || array->size() != count) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto* number = std::get_if<double>(&(*array)[i].v);
+        if (!number || !std::isfinite(*number) || std::fabs(*number) > std::numeric_limits<float>::max()) return false;
+        output[i] = static_cast<float>(*number);
+    }
+    return true;
+}
+bool get_optional_float(const J& j, const char* key, float& output) {
+    const J* value = member(j, key);
+    if (!value) return true;
+    const auto* number = std::get_if<double>(&value->v);
+    if (!number || !std::isfinite(*number) || std::fabs(*number) > std::numeric_limits<float>::max()) return false;
+    output = static_cast<float>(*number);
+    return true;
+}
+bool get_optional_bool(const J& j, const char* key, bool& output) {
+    const J* value = member(j, key);
+    if (!value) return true;
+    const auto* boolean = std::get_if<bool>(&value->v);
+    if (!boolean) return false;
+    output = *boolean;
+    return true;
+}
 bool validate_instance_hierarchy(const ATDocument& doc, std::string& err);
 bool parse_doc(const std::string&json,ATDocument&doc,std::string&err){J root;Parser p(json);if(!p.parse(root)){err="invalid JSON document";return false;}std::string name,engine;if(!getstr(root,"name",name)||!getstr(root,"engine_version",engine)){err="document name or engine_version missing";return false;}doc=ATDocument{};doc.name=name;getstr(root,"description",doc.description);if(const J* game_id=member(root,"platform_game_id")){if(auto* number=std::get_if<double>(&game_id->v);number && *number>=0 && *number<=9007199254740991.0)doc.platform_game_id=static_cast<uint64_t>(*number);}doc.engine_version=engine;
  if(const J* world=member(root,"world"))doc.world_json=dump_json(*world);
  auto*inst=member(root,"instances");if(!inst){err="instances array missing";return false;}auto*a=std::get_if<J::Arr>(&inst->v);if(!a||a->size()>100000){err="instances must be an array of at most 100000 entries";return false;}
  size_t instance_index=0;for(const auto&v:*a){Instance it;getstr(v,"id",it.id);getstr(v,"parent_id",it.parent_id);if(it.id.empty())it.id="legacy-"+std::to_string(++instance_index);if(!getstr(v,"class",it.class_name) && !getstr(v,"class_name",it.class_name)){err="instance class/class_name missing";return false;}if(!getstr(v,"name",it.name)||it.class_name.empty()||it.name.empty()||it.class_name.size()>128||it.name.size()>128){err="instance class/name must contain 1-128 characters";return false;}auto*t=member(v,"transform");auto*ta=t?std::get_if<J::Arr>(&t->v):nullptr;if(!ta||ta->size()!=16){err="instance transform must contain 16 numbers";return false;}for(int k=0;k<16;k++){auto*n=std::get_if<double>(&(*ta)[k].v);if(!n||!std::isfinite(*n)||std::fabs(*n)>std::numeric_limits<float>::max()){err="invalid transform number";return false;}it.transform[k]=static_cast<float>(*n);}auto*props=member(v,"properties");if(props){auto*po=std::get_if<J::Obj>(&props->v);if(!po){err="instance properties must be an object";return false;}it.properties_json=dump_json(*props);for(const auto&kv:*po){auto*x=std::get_if<std::string>(&kv.second.v);if(x)it.properties[kv.first]=*x;}}doc.instances.push_back(std::move(it));}
  auto*assets=member(root,"assets");if(assets){auto*aa=std::get_if<J::Arr>(&assets->v);if(!aa||aa->size()>10000){err="assets must be an array of at most 10000 entries";return false;}for(const auto&v:*aa){Asset a;getstr(v,"kind",a.kind);getstr(v,"id",a.id);getstr(v,"data_b64",a.data_b64);doc.assets.push_back(std::move(a));}}
+ auto*binaryAssets=member(root,"binary_assets");if(binaryAssets){auto*ba=std::get_if<J::Arr>(&binaryAssets->v);if(!ba||ba->size()>10000){err="binary_assets must be an array of at most 10000 entries";return false;}for(const auto&v:*ba){BinaryAssetRef a;getstr(v,"id",a.id);getstr(v,"kind",a.kind);getstr(v,"instance_id",a.instance_id);getstr(v,"vertex_format",a.vertex_format);getstr(v,"index_format",a.index_format);getstr(v,"mime_type",a.mime_type);getstr(v,"owner_asset_id",a.owner_asset_id);getstr(v,"texture_slot",a.texture_slot);getstr(v,"asset_role",a.asset_role);getstr(v,"attachment_name",a.attachment_name);if(!get_optional_float_array(v,"attachment_translation",a.attachment_translation,3)||!get_optional_float_array(v,"attachment_rotation",a.attachment_rotation,4)||!get_optional_float_array(v,"attachment_scale",a.attachment_scale,3)||!get_optional_float_array(v,"base_color",a.base_color,4)||!get_optional_float_array(v,"emissive",a.emissive,3)||!get_optional_float(v,"metallic",a.metallic)||!get_optional_float(v,"roughness",a.roughness)||!get_optional_float(v,"alpha_cutoff",a.alpha_cutoff)||!get_optional_float(v,"normal_scale",a.normal_scale)||!get_optional_float(v,"occlusion_strength",a.occlusion_strength)||!get_optional_bool(v,"double_sided",a.double_sided)){err="binary asset attachment/material fields contain invalid values";return false;}getstr(v,"alpha_mode",a.alpha_mode);if(!get_u32(v,"material_index",a.material_index)||!get_u64(v,"vertex_offset",a.vertex_offset)||!get_u64(v,"vertex_length",a.vertex_length)||!get_u64(v,"index_offset",a.index_offset)||!get_u64(v,"index_length",a.index_length)||!get_u64(v,"data_offset",a.data_offset)||!get_u64(v,"data_length",a.data_length)||!get_u32(v,"vertex_count",a.vertex_count)||!get_u32(v,"vertex_stride",a.vertex_stride)||!get_u32(v,"index_count",a.index_count)){err="binary asset metadata contains a missing or invalid integer field";return false;}doc.binary_assets.push_back(std::move(a));}}
  if (!validate_instance_hierarchy(doc, err)) return false;
  return true;
 }
@@ -362,6 +443,82 @@ bool validate_instance_hierarchy(const ATDocument& doc, std::string& err) {
  return true;
 }
 
+bool validate_binary_assets(const ATDocument& doc, std::size_t tail_size, bool has_tail, std::string& err) {
+ if (doc.binary_assets.size() > 10000) { err = "too many ATPF binary asset references"; return false; }
+ if (!has_tail && !doc.binary_assets.empty()) { err = "binary_assets are only valid in ATPF places with a binary tail"; return false; }
+ std::unordered_map<std::string, bool> ids;
+ std::unordered_map<std::string, bool> meshIds;
+ std::unordered_map<std::string, std::string> instances;
+ for (const auto& instance : doc.instances) instances.emplace(instance.id, instance.class_name);
+ for (const auto& asset : doc.binary_assets) {
+  if (asset.id.empty() || asset.id.size() > 128 || !ids.emplace(asset.id, true).second) {
+   err = "binary asset IDs must be unique non-empty strings of at most 128 characters"; return false;
+  }
+  if (asset.asset_role.size() > 64 || asset.attachment_name.size() > 128) {
+   err = "binary asset role or attachment name exceeds its length limit"; return false;
+  }
+  for (float value : asset.attachment_translation) if (!std::isfinite(value)) { err = "binary asset attachment translation is non-finite"; return false; }
+  for (float value : asset.attachment_rotation) if (!std::isfinite(value)) { err = "binary asset attachment rotation is non-finite"; return false; }
+  for (float value : asset.attachment_scale) if (!std::isfinite(value) || std::fabs(value) > 10000.0f) { err = "binary asset attachment scale is invalid"; return false; }
+  for (float value : asset.base_color) if (!std::isfinite(value) || value < 0.0f || value > 1.0f) { err = "binary mesh base color must use finite normalized channels"; return false; }
+  for (float value : asset.emissive) if (!std::isfinite(value) || value < 0.0f || value > 1.0f) { err = "binary mesh emissive factor must use finite normalized channels"; return false; }
+  if (!std::isfinite(asset.metallic) || asset.metallic < 0.0f || asset.metallic > 1.0f ||
+      !std::isfinite(asset.roughness) || asset.roughness < 0.04f || asset.roughness > 1.0f ||
+      !std::isfinite(asset.alpha_cutoff) || asset.alpha_cutoff < 0.0f || asset.alpha_cutoff > 1.0f ||
+      !std::isfinite(asset.normal_scale) || asset.normal_scale < 0.0f || asset.normal_scale > 8.0f ||
+      !std::isfinite(asset.occlusion_strength) || asset.occlusion_strength < 0.0f || asset.occlusion_strength > 1.0f ||
+      (asset.alpha_mode != "OPAQUE" && asset.alpha_mode != "MASK" && asset.alpha_mode != "BLEND")) {
+   err = "binary mesh PBR factors or alpha mode are outside supported ranges"; return false;
+  }
+  if (asset.kind == "mesh") {
+   const uint32_t expectedStride = asset.vertex_format == "P3F32" ? 12u :
+       asset.vertex_format == "P3N3F32" ? 24u : asset.vertex_format == "P3N3UV2F32" ? 32u : 0u;
+   if (!expectedStride || asset.vertex_stride != expectedStride || asset.vertex_count == 0 || asset.index_count == 0 ||
+       (asset.index_format != "U16" && asset.index_format != "U32") || asset.material_index > 1024u) {
+    err = "binary mesh must use P3F32, P3N3F32 or P3N3UV2F32 vertices and U16/U32 indices"; return false;
+   }
+   const uint64_t expectedVertexBytes = static_cast<uint64_t>(asset.vertex_count) * asset.vertex_stride;
+   const uint64_t expectedIndexBytes = static_cast<uint64_t>(asset.index_count) * (asset.index_format == "U16" ? 2u : 4u);
+   if (expectedVertexBytes != asset.vertex_length || expectedIndexBytes != asset.index_length ||
+       asset.vertex_offset > tail_size || asset.vertex_length > tail_size - asset.vertex_offset ||
+       asset.index_offset > tail_size || asset.index_length > tail_size - asset.index_offset || asset.instance_id.empty()) {
+    err = "binary mesh buffer ranges, counts, or instance_id do not match the ATPF tail"; return false;
+   }
+   const auto instance = instances.find(asset.instance_id);
+   if (instance == instances.end() || instance->second != "MeshPart") {
+    err = "binary mesh instance_id must reference an existing MeshPart instance"; return false;
+   }
+   if (asset.index_count % 3u != 0u) { err = "binary mesh index_count must describe complete triangles"; return false; }
+   const auto* tail = doc.binary_tail.data();
+   for (uint32_t index = 0; index < asset.index_count; ++index) {
+    uint32_t vertexIndex = 0;
+    const uint64_t offset = asset.index_offset + static_cast<uint64_t>(index) * (asset.index_format == "U16" ? 2u : 4u);
+    if (asset.index_format == "U16") {
+     vertexIndex = static_cast<uint32_t>(tail[offset]) | (static_cast<uint32_t>(tail[offset + 1]) << 8);
+    } else {
+     vertexIndex = static_cast<uint32_t>(tail[offset]) | (static_cast<uint32_t>(tail[offset + 1]) << 8) |
+                   (static_cast<uint32_t>(tail[offset + 2]) << 16) | (static_cast<uint32_t>(tail[offset + 3]) << 24);
+    }
+    if (vertexIndex >= asset.vertex_count) { err = "binary mesh index references a vertex outside its declared vertex range"; return false; }
+   }
+   meshIds.emplace(asset.id, true);
+  } else if (asset.kind == "texture") {
+   if (asset.owner_asset_id.empty() || (asset.texture_slot != "baseColor" && asset.texture_slot != "metallicRoughness" && asset.texture_slot != "normal" && asset.texture_slot != "occlusion" && asset.texture_slot != "emissive") || asset.data_length == 0 || asset.data_offset > tail_size || asset.data_length > tail_size - asset.data_offset || asset.material_index > 1024u ||
+       (asset.mime_type != "image/png" && asset.mime_type != "image/jpeg" && asset.mime_type != "image/webp")) {
+    err = "binary texture must reference a bounded PNG, JPEG or WebP range in the ATPF tail"; return false;
+   }
+  } else {
+   err = "unsupported ATPF binary asset kind (expected mesh or texture)"; return false;
+  }
+ }
+ for (const auto& asset : doc.binary_assets) {
+  if (asset.kind == "texture" && meshIds.find(asset.owner_asset_id) == meshIds.end()) {
+   err = "binary texture owner_asset_id must reference a mesh binary asset in this place"; return false;
+  }
+ }
+ return true;
+}
+
 bool read_container_bytes(const std::string& raw, const char magic[4], ATDocument& doc,
                           std::string& err, bool tail) {
     if (raw.size() < 12 || raw.size() > (tail ? kMaxPlaceBytes : kMaxAssetBytes) ||
@@ -390,6 +547,7 @@ bool read_container_bytes(const std::string& raw, const char magic[4], ATDocumen
     if (tail) {
         parsed.binary_tail.assign(raw.begin() + static_cast<std::ptrdiff_t>(12u + payload_size), raw.end());
     }
+    if (!validate_binary_assets(parsed, parsed.binary_tail.size(), tail, err)) return false;
     doc = std::move(parsed);
     return true;
 }
@@ -414,6 +572,7 @@ bool read_container(const std::string& path, const char magic[4], ATDocument& do
 
 bool write_container(const std::string& path, const char magic[4], const ATDocument& doc, std::string& err, bool tail) {
  if (!validate_instance_hierarchy(doc, err)) return false;
+ if (!validate_binary_assets(doc, doc.binary_tail.size(), tail, err)) return false;
  std::string json = doc_to_json(doc);
  const uint64_t max_file_size = tail ? kMaxPlaceBytes : kMaxAssetBytes;
  const uint64_t file_size = 12ULL + static_cast<uint64_t>(json.size()) + (tail ? doc.binary_tail.size() : 0ULL);

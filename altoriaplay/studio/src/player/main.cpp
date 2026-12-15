@@ -27,12 +27,15 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QImage>
 #include <QKeyEvent>
 #include <QNetworkReply>
 #include <QSet>
 #include <QToolBar>
 #include <QVector3D>
 #include <QVector4D>
+#include <QQuaternion>
+#include <QRegularExpression>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -69,6 +72,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <limits>
@@ -201,6 +205,191 @@ bool parseEmbeddedAvatarMesh(const std::string& bytes, altoria::engine::MeshData
     return false;
 }
 
+bool decodeAtpfInstanceMesh(const ATDocument& document, const std::string& instanceId,
+                            altoria::engine::MeshData& output, QString& errorText) {
+    using altoria::BinaryAssetRef;
+    using altoria::engine::MeshData;
+    using altoria::engine::MeshMaterial;
+    using altoria::engine::MeshPrimitive;
+    using altoria::engine::MeshTexture;
+    const auto& tail = document.binary_tail;
+    output = MeshData{};
+    std::vector<const BinaryAssetRef*> meshRefs;
+    for (const auto& reference : document.binary_assets) {
+        if (reference.kind == "mesh" && reference.instance_id == instanceId)
+            meshRefs.push_back(&reference);
+    }
+    if (meshRefs.empty()) return false;
+    for (const BinaryAssetRef* reference : meshRefs) {
+        if (reference->asset_role != "mesh") { output.asset_role = reference->asset_role; break; }
+    }
+
+    const auto readU32 = [&tail](uint64_t offset, uint32_t& value) -> bool {
+        if (offset > tail.size() || tail.size() - static_cast<std::size_t>(offset) < 4u) return false;
+        const auto* p = tail.data() + static_cast<std::size_t>(offset);
+        value = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        return true;
+    };
+    const auto readFloat = [&readU32](uint64_t offset, float& value) -> bool {
+        uint32_t bits = 0;
+        if (!readU32(offset, bits)) return false;
+        std::memcpy(&value, &bits, sizeof(value));
+        return std::isfinite(value);
+    };
+    output.bounds_min[0] = output.bounds_min[1] = output.bounds_min[2] = std::numeric_limits<float>::max();
+    output.bounds_max[0] = output.bounds_max[1] = output.bounds_max[2] = std::numeric_limits<float>::lowest();
+    std::vector<uint8_t> generatedNormalVertexFlags;
+
+    for (const BinaryAssetRef* reference : meshRefs) {
+        const std::size_t baseVertex = output.vertices.size();
+        const std::size_t firstIndex = output.indices.size();
+        if (baseVertex + reference->vertex_count > 2'000'000u ||
+            firstIndex + reference->index_count > 6'000'000u ||
+            reference->vertex_offset > tail.size() || reference->vertex_length > tail.size() - reference->vertex_offset ||
+            reference->index_offset > tail.size() || reference->index_length > tail.size() - reference->index_offset) {
+            errorText = QStringLiteral("ATPF mesh reference exceeds the binary-tail bounds or mesh limits.");
+            return false;
+        }
+        const bool hasNormals = reference->vertex_format != "P3F32";
+        const bool hasUv = reference->vertex_format == "P3N3UV2F32";
+        const std::size_t stride = reference->vertex_stride;
+        for (uint32_t vertexIndex = 0; vertexIndex < reference->vertex_count; ++vertexIndex) {
+            const uint64_t offset = reference->vertex_offset + static_cast<uint64_t>(vertexIndex) * stride;
+            altoria::engine::MeshVertex vertex{};
+            if (!readFloat(offset, vertex.position[0]) || !readFloat(offset + 4, vertex.position[1]) ||
+                !readFloat(offset + 8, vertex.position[2])) {
+                errorText = QStringLiteral("ATPF vertex buffer contains a truncated or non-finite position.");
+                return false;
+            }
+            if (hasNormals && (!readFloat(offset + 12, vertex.normal[0]) ||
+                               !readFloat(offset + 16, vertex.normal[1]) ||
+                               !readFloat(offset + 20, vertex.normal[2]))) {
+                errorText = QStringLiteral("ATPF vertex buffer contains a truncated or non-finite normal.");
+                return false;
+            }
+            if (hasUv && (!readFloat(offset + 24, vertex.uv[0]) || !readFloat(offset + 28, vertex.uv[1]))) {
+                errorText = QStringLiteral("ATPF vertex buffer contains a truncated or non-finite UV coordinate.");
+                return false;
+            }
+            for (int axis = 0; axis < 3; ++axis) {
+                output.bounds_min[axis] = std::min(output.bounds_min[axis], vertex.position[axis]);
+                output.bounds_max[axis] = std::max(output.bounds_max[axis], vertex.position[axis]);
+            }
+            output.vertices.push_back(vertex);
+            generatedNormalVertexFlags.push_back(hasNormals ? 0u : 1u);
+        }
+        for (uint32_t index = 0; index < reference->index_count; ++index) {
+            uint32_t value = 0;
+            const uint64_t offset = reference->index_offset + static_cast<uint64_t>(index) *
+                (reference->index_format == "U16" ? 2u : 4u);
+            if (reference->index_format == "U16") {
+                if (offset > tail.size() || tail.size() - static_cast<std::size_t>(offset) < 2u) {
+                    errorText = QStringLiteral("ATPF 16-bit index buffer is truncated.");
+                    return false;
+                }
+                value = static_cast<uint32_t>(tail[static_cast<std::size_t>(offset)]) |
+                        (static_cast<uint32_t>(tail[static_cast<std::size_t>(offset + 1)]) << 8);
+            } else if (!readU32(offset, value)) {
+                errorText = QStringLiteral("ATPF 32-bit index buffer is truncated.");
+                return false;
+            }
+            if (value >= reference->vertex_count) {
+                errorText = QStringLiteral("ATPF index references a vertex outside its mesh range.");
+                return false;
+            }
+            output.indices.push_back(static_cast<uint32_t>(baseVertex + value));
+        }
+        if (reference->material_index >= 1024u) {
+            errorText = QStringLiteral("ATPF material index exceeds the Player safety limit.");
+            return false;
+        }
+        if (output.materials.size() <= reference->material_index)
+            output.materials.resize(static_cast<std::size_t>(reference->material_index) + 1u);
+        auto& meshMaterial = output.materials[reference->material_index];
+        std::copy(std::begin(reference->base_color), std::end(reference->base_color), meshMaterial.base_color);
+        std::copy(std::begin(reference->emissive), std::end(reference->emissive), meshMaterial.emissive);
+        meshMaterial.metallic = reference->metallic;
+        meshMaterial.roughness = reference->roughness;
+        meshMaterial.alpha_cutoff = reference->alpha_cutoff;
+        meshMaterial.normal_scale = reference->normal_scale;
+        meshMaterial.occlusion_strength = reference->occlusion_strength;
+        meshMaterial.alpha_mask = reference->alpha_mode == "MASK";
+        meshMaterial.alpha_blend = reference->alpha_mode == "BLEND";
+        meshMaterial.double_sided = reference->double_sided;
+        MeshPrimitive primitive;
+        primitive.first_index = static_cast<uint32_t>(firstIndex);
+        primitive.index_count = reference->index_count;
+        primitive.material_index = reference->material_index;
+        primitive.first_vertex = static_cast<uint32_t>(baseVertex);
+        primitive.vertex_count = reference->vertex_count;
+        output.primitives.push_back(primitive);
+
+        if (!reference->attachment_name.empty() && !output.attachment.valid) {
+            output.attachment.valid = true;
+            output.attachment.name = reference->attachment_name;
+            std::copy(std::begin(reference->attachment_translation), std::end(reference->attachment_translation),
+                      output.attachment.translation.begin());
+            std::copy(std::begin(reference->attachment_rotation), std::end(reference->attachment_rotation),
+                      output.attachment.rotation.begin());
+            std::copy(std::begin(reference->attachment_scale), std::end(reference->attachment_scale),
+                      output.attachment.scale.begin());
+        }
+    }
+
+    for (const auto& primitive : output.primitives) {
+        const std::size_t end = static_cast<std::size_t>(primitive.first_index) + primitive.index_count;
+        for (std::size_t i = primitive.first_index; i + 2 < end; i += 3) {
+            const uint32_t ia = output.indices[i], ib = output.indices[i + 1], ic = output.indices[i + 2];
+            if (ia >= generatedNormalVertexFlags.size() || ib >= generatedNormalVertexFlags.size() || ic >= generatedNormalVertexFlags.size() ||
+                !generatedNormalVertexFlags[ia] || !generatedNormalVertexFlags[ib] || !generatedNormalVertexFlags[ic]) continue;
+            auto& a = output.vertices[ia]; auto& b = output.vertices[ib]; auto& c = output.vertices[ic];
+            const float ux = b.position[0] - a.position[0], uy = b.position[1] - a.position[1], uz = b.position[2] - a.position[2];
+            const float vx = c.position[0] - a.position[0], vy = c.position[1] - a.position[1], vz = c.position[2] - a.position[2];
+            const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+            for (auto* vertex : {&a, &b, &c}) { vertex->normal[0] += nx; vertex->normal[1] += ny; vertex->normal[2] += nz; }
+        }
+    }
+    for (std::size_t i = 0; i < output.vertices.size(); ++i) if (generatedNormalVertexFlags[i]) {
+        auto& vertex = output.vertices[i];
+        const float length = std::sqrt(vertex.normal[0] * vertex.normal[0] + vertex.normal[1] * vertex.normal[1] + vertex.normal[2] * vertex.normal[2]);
+        if (length > 1e-7f) for (float& component : vertex.normal) component /= length;
+        else { vertex.normal[0] = 0.0f; vertex.normal[1] = 1.0f; vertex.normal[2] = 0.0f; }
+    }
+
+    for (const BinaryAssetRef& reference : document.binary_assets) {
+        if (reference.kind != "texture" || reference.owner_asset_id.empty()) continue;
+        const bool ownerMatches = std::any_of(meshRefs.begin(), meshRefs.end(), [&](const BinaryAssetRef* meshRef) {
+            return meshRef->id == reference.owner_asset_id;
+        });
+        if (!ownerMatches) continue;
+        if (reference.data_offset > tail.size() || reference.data_length > tail.size() - reference.data_offset ||
+            reference.data_length > 64u * 1024u * 1024u || reference.material_index >= output.materials.size()) {
+            errorText = QStringLiteral("ATPF texture reference is outside the tail or references a missing material.");
+            return false;
+        }
+        MeshTexture texture;
+        texture.mime_type = reference.mime_type;
+        texture.bytes.assign(tail.begin() + static_cast<std::ptrdiff_t>(reference.data_offset),
+                             tail.begin() + static_cast<std::ptrdiff_t>(reference.data_offset + reference.data_length));
+        const int textureIndex = static_cast<int>(output.textures.size());
+        output.textures.push_back(std::move(texture));
+        auto& material = output.materials[reference.material_index];
+        if (reference.texture_slot == "baseColor") material.base_color_texture = textureIndex;
+        else if (reference.texture_slot == "metallicRoughness") material.metallic_roughness_texture = textureIndex;
+        else if (reference.texture_slot == "normal") material.normal_texture = textureIndex;
+        else if (reference.texture_slot == "occlusion") material.occlusion_texture = textureIndex;
+        else if (reference.texture_slot == "emissive") material.emissive_texture = textureIndex;
+    }
+    if (output.vertices.empty() || output.indices.empty()) {
+        errorText = QStringLiteral("ATPF binary mesh manifest contains no usable triangle geometry.");
+        return false;
+    }
+    errorText.clear();
+    return true;
+}
+
+
 bool decodeAvatarMeshAsset(const QByteArray& payload, altoria::engine::MeshData& mesh,
                            QString& errorText) {
     if (payload.isEmpty() || payload.size() > 128 * 1024 * 1024) {
@@ -226,6 +415,13 @@ bool decodeAvatarMeshAsset(const QByteArray& payload, altoria::engine::MeshData&
             ? QStringLiteral("The downloaded item is not a supported GLB, OBJ, ATPM, ATML or ATXM model.")
             : QString::fromStdString(parseError);
         return false;
+    }
+
+    // ATPF assets may reference raw geometry and texture ranges in their tail.
+    for (const auto& instance : model.instances) {
+        if (instance.class_name != "MeshPart") continue;
+        QString binaryError;
+        if (decodeAtpfInstanceMesh(model, instance.id, mesh, binaryError)) return true;
     }
 
     // Model files can carry mesh bytes as document assets, or as a base64
@@ -269,6 +465,7 @@ bool decodeAvatarMeshAsset(const QByteArray& payload, altoria::engine::MeshData&
     return false;
 }
 
+
 class GameViewport final : public QOpenGLWidget, protected QOpenGLFunctions {
     struct AvatarAppearance {
         QColor head{QStringLiteral("#e5b79b")};
@@ -283,6 +480,7 @@ class GameViewport final : public QOpenGLWidget, protected QOpenGLFunctions {
         QVector3D target;
         qint64 accountUserId = 0;
         float gaitPhase = 0.0f;
+        bool moving = false;
         bool initialized = false;
     };
     struct AvatarMeshResource {
@@ -293,7 +491,10 @@ class GameViewport final : public QOpenGLWidget, protected QOpenGLFunctions {
         QOpenGLBuffer vertexBuffer{QOpenGLBuffer::VertexBuffer};
         QOpenGLBuffer indexBuffer{QOpenGLBuffer::IndexBuffer};
         QOpenGLVertexArrayObject vao;
+        std::vector<GLuint> textureObjects;
+        std::vector<altoria::engine::MeshVertex> frameVertices;
         bool uploaded = false;
+        bool hasUploadedFrame = false;
     };
 public:
     explicit GameViewport(QWidget* parent = nullptr) : QOpenGLWidget(parent) {
@@ -334,6 +535,23 @@ public:
             }
             if (instance.class_name != "MeshPart") continue;
 
+            auto binaryResource = std::make_shared<AvatarMeshResource>();
+            QString binaryError;
+            if (decodeAtpfInstanceMesh(*document_, instance.id, binaryResource->mesh, binaryError)) {
+                binaryResource->name = QString::fromStdString(instance.name);
+                for (const auto& reference : document_->binary_assets) {
+                    if (reference.kind == "mesh" && reference.instance_id == instance.id && reference.asset_role != "mesh") {
+                        binaryResource->assetType = QString::fromStdString(reference.asset_role);
+                        break;
+                    }
+                }
+                if (binaryResource->assetType.isEmpty() && !binaryResource->mesh.asset_role.empty())
+                    binaryResource->assetType = QString::fromStdString(binaryResource->mesh.asset_role);
+                if (binaryResource->assetType.isEmpty()) binaryResource->assetType = QStringLiteral("MeshPart");
+                documentMeshes_.emplace(instance.id, std::move(binaryResource));
+                continue;
+            }
+
             QByteArray encoded;
             QJsonParseError jsonError{};
             const QJsonDocument properties = QJsonDocument::fromJson(
@@ -361,6 +579,8 @@ public:
             QString decodeError;
             if (!decodeAvatarMeshAsset(encoded, resource->mesh, decodeError)) continue;
             resource->name = QString::fromStdString(instance.name);
+            if (!resource->mesh.asset_role.empty())
+                resource->assetType = QString::fromStdString(resource->mesh.asset_role);
             documentMeshes_.emplace(instance.id, std::move(resource));
         }
         update();
@@ -446,6 +666,10 @@ public:
         resource->assetType = assetType;
         resource->name = name;
         resource->mesh = std::move(mesh);
+        if (!resource->mesh.asset_role.empty() &&
+            (resource->assetType.isEmpty() || resource->assetType.compare(QStringLiteral("MeshPart"), Qt::CaseInsensitive) == 0 ||
+             resource->assetType.compare(QStringLiteral("Accessory"), Qt::CaseInsensitive) == 0))
+            resource->assetType = QString::fromStdString(resource->mesh.asset_role);
         auto& items = avatarMeshes_[userId];
         for (auto& existing : items) {
             if (existing && existing->itemId == itemId) {
@@ -467,12 +691,15 @@ public:
         input.sprint = keys_.contains(Qt::Key_Shift);
         controller_.step(dt, input, groundHeight_);
         const float localMove = std::abs(input.move_x) + std::abs(input.move_z);
-        if (localMove > 0.05f) gaitPhase_ += dt * (input.sprint ? 12.0f : 8.0f);
+        localMoving_ = localMove > 0.05f;
+        if (localMoving_) gaitPhase_ += dt * (input.sprint ? 12.0f : 8.0f);
         else gaitPhase_ *= std::max(0.0f, 1.0f - dt * 5.0f);
         const float interpolation = 1.0f - std::exp(-12.0f * std::clamp(dt, 0.0f, 0.1f));
         for (auto& entry : remotePlayers_) {
             const QVector3D delta = entry.second.target - entry.second.position;
-            if (delta.lengthSquared() > 0.0025f) entry.second.gaitPhase += dt * 8.0f;
+            entry.second.moving = delta.lengthSquared() > 0.0025f;
+            if (entry.second.moving) entry.second.gaitPhase += dt * 8.0f;
+            else entry.second.gaitPhase *= std::max(0.0f, 1.0f - dt * 5.0f);
             entry.second.position += delta * interpolation;
         }
         update();
@@ -508,6 +735,8 @@ public:
             for (auto& group : avatarMeshes_) {
                 for (auto& resource : group.second) {
                     if (!resource) continue;
+                    if (!resource->textureObjects.empty())
+                        glDeleteTextures(static_cast<GLsizei>(resource->textureObjects.size()), resource->textureObjects.data());
                     resource->vao.destroy();
                     resource->vertexBuffer.destroy();
                     resource->indexBuffer.destroy();
@@ -515,6 +744,8 @@ public:
             }
             for (auto& entry : documentMeshes_) {
                 if (!entry.second) continue;
+                if (!entry.second->textureObjects.empty())
+                    glDeleteTextures(static_cast<GLsizei>(entry.second->textureObjects.size()), entry.second->textureObjects.data());
                 entry.second->vao.destroy();
                 entry.second->vertexBuffer.destroy();
                 entry.second->indexBuffer.destroy();
@@ -545,12 +776,138 @@ protected:
         initializeOpenGLFunctions();
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
-        const char* vertexShader =
-            "#version 330 core\nlayout(location=0) in vec3 aPosition; uniform mat4 uMvp; "
-            "void main(){ gl_Position=uMvp*vec4(aPosition,1.0); }";
-        const char* fragmentShader =
-            "#version 330 core\nout vec4 fragColor; uniform vec4 uColor; "
-            "void main(){ fragColor=uColor; }";
+        const char* vertexShader = R"GLSL(#version 330 core
+layout(location=0) in vec3 aPosition;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUv;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform mat3 uNormalMatrix;
+uniform int uMeshMode;
+out vec3 vWorldPosition;
+out vec3 vWorldNormal;
+out vec2 vUv;
+void main() {
+    vec4 worldPosition = uModel * vec4(aPosition, 1.0);
+    vWorldPosition = worldPosition.xyz;
+    vWorldNormal = normalize(uNormalMatrix * aNormal);
+    vUv = aUv;
+    gl_Position = uMvp * vec4(aPosition, 1.0);
+}
+)GLSL";
+        const char* fragmentShader = R"GLSL(#version 330 core
+in vec3 vWorldPosition;
+in vec3 vWorldNormal;
+in vec2 vUv;
+out vec4 fragColor;
+uniform vec4 uColor;
+uniform int uMeshMode;
+uniform vec4 uBaseColorFactor;
+uniform vec3 uEmissiveFactor;
+uniform float uMetallic;
+uniform float uRoughness;
+uniform float uNormalScale;
+uniform float uOcclusionStrength;
+uniform float uAlphaCutoff;
+uniform int uAlphaMask;
+uniform int uDoubleSided;
+uniform vec3 uCameraPosition;
+uniform int uHasBaseColorTexture;
+uniform int uHasMetallicRoughnessTexture;
+uniform int uHasNormalTexture;
+uniform int uHasOcclusionTexture;
+uniform int uHasEmissiveTexture;
+uniform sampler2D uBaseColorTexture;
+uniform sampler2D uMetallicRoughnessTexture;
+uniform sampler2D uNormalTexture;
+uniform sampler2D uOcclusionTexture;
+uniform sampler2D uEmissiveTexture;
+const float PI = 3.14159265359;
+vec3 srgbToLinear(vec3 value) {
+    vec3 low = value / 12.92;
+    vec3 high = pow((value + vec3(0.055)) / 1.055, vec3(2.4));
+    return mix(low, high, step(vec3(0.04045), value));
+}
+float distributionGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float nDotH = max(dot(N, H), 0.0);
+    float nDotH2 = nDotH * nDotH;
+    float denominator = nDotH2 * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denominator * denominator, 0.0001);
+}
+float geometrySchlickGGX(float nDotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return nDotV / max(nDotV * (1.0 - k) + k, 0.0001);
+}
+vec3 fresnelSchlick(float cosine, vec3 f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+}
+void main() {
+    if (uMeshMode == 0) {
+        fragColor = uColor;
+        return;
+    }
+    vec4 baseColor = uColor * uBaseColorFactor;
+    if (uHasBaseColorTexture != 0) {
+        vec4 sampledBase = texture(uBaseColorTexture, vUv);
+        baseColor.rgb *= srgbToLinear(sampledBase.rgb);
+        baseColor.a *= sampledBase.a;
+    }
+    if (uAlphaMask != 0 && baseColor.a < uAlphaCutoff) discard;
+
+    vec3 N = normalize(vWorldNormal);
+    if (uDoubleSided != 0 && !gl_FrontFacing) N = -N;
+    if (uHasNormalTexture != 0) {
+        vec3 dp1 = dFdx(vWorldPosition);
+        vec3 dp2 = dFdy(vWorldPosition);
+        vec2 duv1 = dFdx(vUv);
+        vec2 duv2 = dFdy(vUv);
+        float determinant = duv1.x * duv2.y - duv1.y * duv2.x;
+        if (abs(determinant) > 0.000001) {
+            vec3 T = normalize((dp1 * duv2.y - dp2 * duv1.y) / determinant);
+            vec3 B = normalize((-dp1 * duv2.x + dp2 * duv1.x) / determinant);
+            vec3 sampledNormal = texture(uNormalTexture, vUv).xyz * 2.0 - 1.0;
+            sampledNormal.xy *= uNormalScale;
+            N = normalize(mat3(T, B, N) * sampledNormal);
+        }
+    }
+
+    float metallic = clamp(uMetallic, 0.0, 1.0);
+    float roughness = clamp(uRoughness, 0.04, 1.0);
+    if (uHasMetallicRoughnessTexture != 0) {
+        vec4 mr = texture(uMetallicRoughnessTexture, vUv);
+        roughness = clamp(roughness * mr.g, 0.04, 1.0);
+        metallic = clamp(metallic * mr.b, 0.0, 1.0);
+    }
+    float ao = 1.0;
+    if (uHasOcclusionTexture != 0) {
+        float sampledAo = texture(uOcclusionTexture, vUv).r;
+        ao = mix(1.0, sampledAo, clamp(uOcclusionStrength, 0.0, 1.0));
+    }
+    vec3 emissive = uEmissiveFactor;
+    if (uHasEmissiveTexture != 0) emissive *= srgbToLinear(texture(uEmissiveTexture, vUv).rgb);
+
+    vec3 albedo = max(baseColor.rgb, vec3(0.0));
+    vec3 V = normalize(uCameraPosition - vWorldPosition);
+    vec3 L = normalize(vec3(-0.45, 0.82, 0.35));
+    vec3 H = normalize(V + L);
+    float nDotL = max(dot(N, L), 0.0);
+    float nDotV = max(dot(N, V), 0.001);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+    float D = distributionGGX(N, H, roughness);
+    float G = geometrySchlickGGX(nDotV, roughness) * geometrySchlickGGX(nDotL, roughness);
+    vec3 specular = (D * G * F) / max(4.0 * nDotV * max(nDotL, 0.001), 0.001);
+    vec3 diffuseWeight = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 direct = (diffuseWeight * albedo / PI + specular) * nDotL * vec3(2.2, 2.15, 2.0);
+    vec3 ambient = albedo * vec3(0.16, 0.18, 0.22) * ao;
+    vec3 linearColor = ambient + direct + emissive;
+    vec3 mapped = linearColor / (linearColor + vec3(1.0));
+    fragColor = vec4(pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2)), baseColor.a);
+}
+)GLSL";
         if (!program_.addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShader) ||
             !program_.addShaderFromSourceCode(QOpenGLShader::Fragment, fragmentShader) ||
             !program_.link()) {
@@ -575,6 +932,15 @@ protected:
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * static_cast<int>(sizeof(float)), nullptr);
         cubeBuffer_.release();
         cubeVao_.release();
+        program_.bind();
+        program_.setUniformValue("uBaseColorTexture", 0);
+        program_.setUniformValue("uMetallicRoughnessTexture", 1);
+        program_.setUniformValue("uNormalTexture", 2);
+        program_.setUniformValue("uOcclusionTexture", 3);
+        program_.setUniformValue("uEmissiveTexture", 4);
+        program_.setUniformValue("uMeshMode", 0);
+        program_.release();
+        animationClock_.start();
     }
 
     void resizeGL(int width, int height) override {
@@ -598,6 +964,8 @@ protected:
         const QMatrix4x4 vp = projection * view;
 
         program_.bind();
+        program_.setUniformValue("uMeshMode", 0);
+        program_.setUniformValue("uCameraPosition", eye);
         cubeVao_.bind();
 
         if (document_) {
@@ -628,6 +996,9 @@ protected:
                     if (parsed.isValid()) color = parsed;
                 }
                 setColor(color);
+                program_.setUniformValue("uMeshMode", 0);
+                program_.setUniformValue("uModel", model);
+                program_.setUniformValue("uNormalMatrix", model.normalMatrix());
                 program_.setUniformValue("uMvp", vp * model);
                 glDrawArrays(GL_TRIANGLES, 0, 36);
             }
@@ -636,12 +1007,6 @@ protected:
         // The player is a segmented R15-style rig, not the old single blue
         // placeholder block. Each body region is coloured from the platform
         // appearance response; remote rigs use the account ID in server state.
-        drawR15Avatar(vp, QVector3D(player.x, player.y, player.z), localAccountUserId_, gaitPhase_);
-        for (const auto& entry : remotePlayers_) {
-            const auto& remote = entry.second;
-            drawR15Avatar(vp, remote.position, remote.accountUserId, remote.gaitPhase);
-        }
-
         cubeVao_.release();
 
         // Draw uploaded, real mesh geometry after cuboids. The same GLB/OBJ
@@ -664,12 +1029,16 @@ protected:
                             std::clamp(std::abs(parts[2].toFloat()), 0.1f, 10000.0f));
                 }
                 fitMeshToBox(*found->second, model, targetSize);
-                drawMeshResource(*found->second, vp, model, QColor("#c5ccd6"));
+                drawMeshResource(*found->second, vp, model, QColor(Qt::white),
+                                 static_cast<float>(animationClock_.elapsed()) / 1000.0f);
             }
         }
-        drawAvatarMeshes(vp, localAccountUserId_, QVector3D(player.x, player.y, player.z));
+        const float animationTime = static_cast<float>(animationClock_.elapsed()) / 1000.0f;
+        drawAvatarMeshes(vp, localAccountUserId_, QVector3D(player.x, player.y, player.z),
+                         gaitPhase_, animationTime, localMoving_);
         for (const auto& entry : remotePlayers_)
-            drawAvatarMeshes(vp, entry.second.accountUserId, entry.second.position);
+            drawAvatarMeshes(vp, entry.second.accountUserId, entry.second.position,
+                             entry.second.gaitPhase, animationTime, entry.second.moving);
         program_.release();
     }
 
@@ -688,7 +1057,8 @@ protected:
         glDrawArrays(GL_TRIANGLES, 0, 36);
     }
 
-    void drawR15Avatar(const QMatrix4x4& vp, const QVector3D& root, qint64 accountUserId, float gaitPhase) {
+    void drawR15Avatar(const QMatrix4x4& vp, const QVector3D& root, qint64 accountUserId,
+                       float gaitPhase, const QSet<QString>& customParts = {}) {
         AvatarAppearance fallback;
         if (accountUserId == 0) {
             fallback.torso = QColor("#d28b39");
@@ -703,37 +1073,38 @@ protected:
             return QVector3D(root.x() + x, root.y() + y, root.z() + z);
         };
 
-        // Legs and feet. The feet extend slightly forward (-Z), matching the
-        // Player movement convention used by the local controller.
-        drawCuboid(vp, at(-0.19f, 0.76f, 0.0f), QVector3D(0.32f, 0.55f, 0.34f), look.leftLeg, sway * 40.0f);
-        drawCuboid(vp, at(-0.19f, 0.31f, -0.015f), QVector3D(0.29f, 0.45f, 0.30f), look.leftLeg, sway * 24.0f);
-        drawCuboid(vp, at(-0.19f, 0.105f, -0.075f), QVector3D(0.34f, 0.20f, 0.52f), look.leftLeg);
-        drawCuboid(vp, at(0.19f, 0.76f, 0.0f), QVector3D(0.32f, 0.55f, 0.34f), look.rightLeg, opposite * 40.0f);
-        drawCuboid(vp, at(0.19f, 0.31f, -0.015f), QVector3D(0.29f, 0.45f, 0.30f), look.rightLeg, opposite * 24.0f);
-        drawCuboid(vp, at(0.19f, 0.105f, -0.075f), QVector3D(0.34f, 0.20f, 0.52f), look.rightLeg);
-
-        // Torso, waist, neck and head.
-        drawCuboid(vp, at(0.0f, 1.12f, 0.0f), QVector3D(0.68f, 0.32f, 0.32f), look.torso);
-        drawCuboid(vp, at(0.0f, 1.53f, 0.0f), QVector3D(0.76f, 0.58f, 0.35f), look.torso);
-        drawCuboid(vp, at(0.0f, 1.86f, 0.0f), QVector3D(0.18f, 0.16f, 0.18f), look.head);
-        drawCuboid(vp, at(0.0f, 2.14f, 0.0f), QVector3D(0.56f, 0.56f, 0.54f), look.head);
-
-        // Arms are split into upper/lower segments and hands. The small gait
-        // rotation makes movement readable without pretending the server has
-        // supplied skeletal animation clips.
-        drawCuboid(vp, at(-0.52f, 1.55f, 0.0f), QVector3D(0.25f, 0.49f, 0.28f), look.leftArm, opposite * 42.0f);
-        drawCuboid(vp, at(-0.53f, 1.12f, -0.01f), QVector3D(0.23f, 0.40f, 0.25f), look.leftArm, opposite * 32.0f);
-        drawCuboid(vp, at(-0.53f, 0.86f, -0.015f), QVector3D(0.25f, 0.18f, 0.26f), look.leftArm);
-        drawCuboid(vp, at(0.52f, 1.55f, 0.0f), QVector3D(0.25f, 0.49f, 0.28f), look.rightArm, sway * 42.0f);
-        drawCuboid(vp, at(0.53f, 1.12f, -0.01f), QVector3D(0.23f, 0.40f, 0.25f), look.rightArm, sway * 32.0f);
-        drawCuboid(vp, at(0.53f, 0.86f, -0.015f), QVector3D(0.25f, 0.18f, 0.26f), look.rightArm);
-
-        // Minimal front-face detail so the head reads as a character rather
-        // than another unmarked rectangular primitive.
-        const QColor faceDetail("#292d36");
-        drawCuboid(vp, at(-0.12f, 2.17f, -0.273f), QVector3D(0.055f, 0.065f, 0.018f), faceDetail);
-        drawCuboid(vp, at(0.12f, 2.17f, -0.273f), QVector3D(0.055f, 0.065f, 0.018f), faceDetail);
-        drawCuboid(vp, at(0.0f, 2.015f, -0.276f), QVector3D(0.12f, 0.025f, 0.018f), faceDetail);
+        if (!customParts.contains(QStringLiteral("leftleg"))) {
+            drawCuboid(vp, at(-0.19f, 0.76f, 0.0f), QVector3D(0.32f, 0.55f, 0.34f), look.leftLeg, sway * 40.0f);
+            drawCuboid(vp, at(-0.19f, 0.31f, -0.015f), QVector3D(0.29f, 0.45f, 0.30f), look.leftLeg, sway * 24.0f);
+            drawCuboid(vp, at(-0.19f, 0.105f, -0.075f), QVector3D(0.34f, 0.20f, 0.52f), look.leftLeg);
+        }
+        if (!customParts.contains(QStringLiteral("rightleg"))) {
+            drawCuboid(vp, at(0.19f, 0.76f, 0.0f), QVector3D(0.32f, 0.55f, 0.34f), look.rightLeg, opposite * 40.0f);
+            drawCuboid(vp, at(0.19f, 0.31f, -0.015f), QVector3D(0.29f, 0.45f, 0.30f), look.rightLeg, opposite * 24.0f);
+            drawCuboid(vp, at(0.19f, 0.105f, -0.075f), QVector3D(0.34f, 0.20f, 0.52f), look.rightLeg);
+        }
+        if (!customParts.contains(QStringLiteral("torso"))) {
+            drawCuboid(vp, at(0.0f, 1.12f, 0.0f), QVector3D(0.68f, 0.32f, 0.32f), look.torso);
+            drawCuboid(vp, at(0.0f, 1.53f, 0.0f), QVector3D(0.76f, 0.58f, 0.35f), look.torso);
+        }
+        if (!customParts.contains(QStringLiteral("head"))) {
+            drawCuboid(vp, at(0.0f, 1.86f, 0.0f), QVector3D(0.18f, 0.16f, 0.18f), look.head);
+            drawCuboid(vp, at(0.0f, 2.14f, 0.0f), QVector3D(0.56f, 0.56f, 0.54f), look.head);
+            const QColor faceDetail("#292d36");
+            drawCuboid(vp, at(-0.12f, 2.17f, -0.273f), QVector3D(0.055f, 0.065f, 0.018f), faceDetail);
+            drawCuboid(vp, at(0.12f, 2.17f, -0.273f), QVector3D(0.055f, 0.065f, 0.018f), faceDetail);
+            drawCuboid(vp, at(0.0f, 2.015f, -0.276f), QVector3D(0.12f, 0.025f, 0.018f), faceDetail);
+        }
+        if (!customParts.contains(QStringLiteral("leftarm"))) {
+            drawCuboid(vp, at(-0.52f, 1.55f, 0.0f), QVector3D(0.25f, 0.49f, 0.28f), look.leftArm, opposite * 42.0f);
+            drawCuboid(vp, at(-0.53f, 1.12f, -0.01f), QVector3D(0.23f, 0.40f, 0.25f), look.leftArm, opposite * 32.0f);
+            drawCuboid(vp, at(-0.53f, 0.86f, -0.015f), QVector3D(0.25f, 0.18f, 0.26f), look.leftArm);
+        }
+        if (!customParts.contains(QStringLiteral("rightarm"))) {
+            drawCuboid(vp, at(0.52f, 1.55f, 0.0f), QVector3D(0.25f, 0.49f, 0.28f), look.rightArm, sway * 42.0f);
+            drawCuboid(vp, at(0.53f, 1.12f, -0.01f), QVector3D(0.23f, 0.40f, 0.25f), look.rightArm, sway * 32.0f);
+            drawCuboid(vp, at(0.53f, 0.86f, -0.015f), QVector3D(0.25f, 0.18f, 0.26f), look.rightArm);
+        }
     }
 
     bool ensureMeshUploaded(AvatarMeshResource& resource) {
@@ -746,51 +1117,166 @@ protected:
         if (!resource.vao.create() || !resource.vertexBuffer.create() || !resource.indexBuffer.create()) return false;
         resource.vao.bind();
         resource.vertexBuffer.bind();
-        resource.vertexBuffer.setUsagePattern(QOpenGLBuffer::StaticDraw);
+        resource.vertexBuffer.setUsagePattern((!mesh.nodes.empty() || !mesh.skins.empty() || !mesh.animations.empty())
+            ? QOpenGLBuffer::DynamicDraw : QOpenGLBuffer::StaticDraw);
         resource.vertexBuffer.allocate(mesh.vertices.data(), static_cast<int>(mesh.vertices.size() * sizeof(altoria::engine::MeshVertex)));
+        const int stride = static_cast<int>(sizeof(altoria::engine::MeshVertex));
         glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, static_cast<int>(sizeof(altoria::engine::MeshVertex)), nullptr);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride,
+            reinterpret_cast<const void*>(offsetof(altoria::engine::MeshVertex, position)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+            reinterpret_cast<const void*>(offsetof(altoria::engine::MeshVertex, normal)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
+            reinterpret_cast<const void*>(offsetof(altoria::engine::MeshVertex, uv)));
         resource.indexBuffer.bind();
         resource.indexBuffer.setUsagePattern(QOpenGLBuffer::StaticDraw);
         resource.indexBuffer.allocate(mesh.indices.data(), static_cast<int>(mesh.indices.size() * sizeof(uint32_t)));
         resource.vertexBuffer.release();
         resource.vao.release();
+
+        resource.textureObjects.assign(mesh.textures.size(), 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        for (std::size_t index = 0; index < mesh.textures.size(); ++index) {
+            const auto& source = mesh.textures[index];
+            if (source.bytes.empty() || source.bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+                continue;
+            QImage image = QImage::fromData(reinterpret_cast<const uchar*>(source.bytes.data()),
+                                            static_cast<int>(source.bytes.size()));
+            if (image.isNull()) continue; // KTX2 or unsupported image plugin: material falls back to its factors.
+            image = image.convertToFormat(QImage::Format_RGBA8888).mirrored(false, true);
+            if (image.isNull() || image.width() <= 0 || image.height() <= 0) continue;
+            GLuint texture = 0;
+            glGenTextures(1, &texture);
+            if (!texture) continue;
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, image.constBits());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glGenerateMipmap(GL_TEXTURE_2D);
+            resource.textureObjects[index] = texture;
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         resource.uploaded = true;
         return true;
     }
 
-    void drawMeshResource(AvatarMeshResource& resource, const QMatrix4x4& vp,
-                          const QMatrix4x4& model, const QColor& fallbackColor) {
-        if (!ensureMeshUploaded(resource)) return;
-        resource.vao.bind();
-        const auto& primitives = resource.mesh.primitives;
-        if (primitives.empty()) {
-            setColor(fallbackColor);
-            program_.setUniformValue("uMvp", vp * model);
-            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(resource.mesh.indices.size()),
-                           GL_UNSIGNED_INT, nullptr);
-        } else {
-            for (const auto& primitive : primitives) {
-                if (primitive.index_count == 0 ||
-                    static_cast<std::size_t>(primitive.first_index) + primitive.index_count > resource.mesh.indices.size())
-                    continue;
-                QColor color = fallbackColor;
-                if (primitive.material_index < resource.mesh.materials.size()) {
-                    const auto& material = resource.mesh.materials[primitive.material_index];
-                    color = QColor::fromRgbF(
-                        std::clamp(material.base_color[0], 0.0f, 1.0f),
-                        std::clamp(material.base_color[1], 0.0f, 1.0f),
-                        std::clamp(material.base_color[2], 0.0f, 1.0f),
-                        std::clamp(material.base_color[3], 0.0f, 1.0f));
-                }
-                setColor(color);
-                program_.setUniformValue("uMvp", vp * model);
-                const std::uintptr_t offset = static_cast<std::uintptr_t>(primitive.first_index) * sizeof(uint32_t);
-                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(primitive.index_count),
-                               GL_UNSIGNED_INT, reinterpret_cast<const void*>(offset));
+    void bindMaterialTexture(AvatarMeshResource& resource, int unit, int textureIndex,
+                             const char* uniformName, const char* presentUniform) {
+        GLuint texture = 0;
+        if (textureIndex >= 0 && static_cast<std::size_t>(textureIndex) < resource.textureObjects.size())
+            texture = resource.textureObjects[static_cast<std::size_t>(textureIndex)];
+        glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + unit));
+        glBindTexture(GL_TEXTURE_2D, texture);
+        program_.setUniformValue(uniformName, unit);
+        program_.setUniformValue(presentUniform, texture ? 1 : 0);
+    }
+
+    std::size_t selectAnimationClip(const altoria::engine::MeshData& mesh, bool moving) const {
+        if (mesh.animations.empty()) return (std::numeric_limits<std::size_t>::max)();
+        const QStringList preferred = moving
+            ? QStringList{QStringLiteral("walk"), QStringLiteral("run"), QStringLiteral("locomotion"), QStringLiteral("move")}
+            : QStringList{QStringLiteral("idle"), QStringLiteral("stand"), QStringLiteral("rest"), QStringLiteral("breath")};
+        for (const QString& keyword : preferred) {
+            for (std::size_t index = 0; index < mesh.animations.size(); ++index) {
+                const QString name = QString::fromStdString(mesh.animations[index].name).toLower();
+                if (name.contains(keyword) && !mesh.animations[index].tracks.empty()) return index;
             }
         }
+        for (std::size_t index = 0; index < mesh.animations.size(); ++index)
+            if (!mesh.animations[index].tracks.empty()) return index;
+        return (std::numeric_limits<std::size_t>::max)();
+    }
+
+    void drawMeshResource(AvatarMeshResource& resource, const QMatrix4x4& vp,
+                          const QMatrix4x4& model, const QColor& fallbackColor,
+                          float animationTime = 0.0f, bool moving = false) {
+        if (!ensureMeshUploaded(resource)) return;
+        const auto& mesh = resource.mesh;
+        if (!mesh.nodes.empty()) {
+            const std::size_t clip = selectAnimationClip(mesh, moving);
+            std::string animationError;
+            if (altoria::engine::evaluate_mesh_animation(mesh, clip, animationTime,
+                                                         resource.frameVertices, animationError) &&
+                resource.frameVertices.size() == mesh.vertices.size() &&
+                resource.frameVertices.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max() /
+                    sizeof(altoria::engine::MeshVertex))) {
+                resource.vertexBuffer.bind();
+                resource.vertexBuffer.write(0, resource.frameVertices.data(),
+                    static_cast<int>(resource.frameVertices.size() * sizeof(altoria::engine::MeshVertex)));
+                resource.vertexBuffer.release();
+                resource.hasUploadedFrame = true;
+            }
+        }
+
+        program_.setUniformValue("uMeshMode", 1);
+        program_.setUniformValue("uModel", model);
+        program_.setUniformValue("uNormalMatrix", model.normalMatrix());
+        program_.setUniformValue("uMvp", vp * model);
+        resource.vao.bind();
+
+        const auto drawPrimitive = [&](uint32_t firstIndex, uint32_t indexCount, uint32_t materialIndex) {
+            if (!indexCount || static_cast<std::size_t>(firstIndex) + indexCount > mesh.indices.size()) return;
+            altoria::engine::MeshMaterial defaultMaterial;
+            const altoria::engine::MeshMaterial* material = &defaultMaterial;
+            if (materialIndex < mesh.materials.size()) material = &mesh.materials[materialIndex];
+            setColor(fallbackColor);
+            program_.setUniformValue("uBaseColorFactor", QVector4D(
+                std::clamp(material->base_color[0], 0.0f, 1.0f),
+                std::clamp(material->base_color[1], 0.0f, 1.0f),
+                std::clamp(material->base_color[2], 0.0f, 1.0f),
+                std::clamp(material->base_color[3], 0.0f, 1.0f)));
+            program_.setUniformValue("uEmissiveFactor", QVector3D(
+                std::clamp(material->emissive[0], 0.0f, 1.0f),
+                std::clamp(material->emissive[1], 0.0f, 1.0f),
+                std::clamp(material->emissive[2], 0.0f, 1.0f)));
+            program_.setUniformValue("uMetallic", std::clamp(material->metallic, 0.0f, 1.0f));
+            program_.setUniformValue("uRoughness", std::clamp(material->roughness, 0.04f, 1.0f));
+            program_.setUniformValue("uNormalScale", std::clamp(material->normal_scale, 0.0f, 8.0f));
+            program_.setUniformValue("uOcclusionStrength", std::clamp(material->occlusion_strength, 0.0f, 1.0f));
+            program_.setUniformValue("uAlphaCutoff", std::clamp(material->alpha_cutoff, 0.0f, 1.0f));
+            program_.setUniformValue("uAlphaMask", material->alpha_mask ? 1 : 0);
+            program_.setUniformValue("uDoubleSided", material->double_sided ? 1 : 0);
+            bindMaterialTexture(resource, 0, material->base_color_texture, "uBaseColorTexture", "uHasBaseColorTexture");
+            bindMaterialTexture(resource, 1, material->metallic_roughness_texture, "uMetallicRoughnessTexture", "uHasMetallicRoughnessTexture");
+            bindMaterialTexture(resource, 2, material->normal_texture, "uNormalTexture", "uHasNormalTexture");
+            bindMaterialTexture(resource, 3, material->occlusion_texture, "uOcclusionTexture", "uHasOcclusionTexture");
+            bindMaterialTexture(resource, 4, material->emissive_texture, "uEmissiveTexture", "uHasEmissiveTexture");
+            if (material->double_sided) glDisable(GL_CULL_FACE);
+            else glEnable(GL_CULL_FACE);
+            if (material->alpha_blend) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glDepthMask(GL_FALSE);
+            }
+            const std::uintptr_t offset = static_cast<std::uintptr_t>(firstIndex) * sizeof(uint32_t);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indexCount), GL_UNSIGNED_INT,
+                           reinterpret_cast<const void*>(offset));
+            if (material->alpha_blend) {
+                glDepthMask(GL_TRUE);
+                glDisable(GL_BLEND);
+            }
+            glDisable(GL_CULL_FACE);
+        };
+
+        if (mesh.primitives.empty()) {
+            drawPrimitive(0, static_cast<uint32_t>(mesh.indices.size()), 0);
+        } else {
+            for (const auto& primitive : mesh.primitives)
+                drawPrimitive(primitive.first_index, primitive.index_count, primitive.material_index);
+        }
+        for (int unit = 4; unit >= 0; --unit) {
+            glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + unit));
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        glActiveTexture(GL_TEXTURE0);
         resource.vao.release();
+        program_.setUniformValue("uMeshMode", 0);
     }
 
     void fitMeshToBox(const AvatarMeshResource& resource, QMatrix4x4& model, const QVector3D& targetSize) {
@@ -799,33 +1285,203 @@ protected:
         const QVector3D maximum(mesh.bounds_max[0], mesh.bounds_max[1], mesh.bounds_max[2]);
         const QVector3D extent = maximum - minimum;
         const QVector3D center = (minimum + maximum) * 0.5f;
-        const QVector3D safeExtent(std::max(0.001f, extent.x()), std::max(0.001f, extent.y()), std::max(0.001f, extent.z()));
-        model.scale(targetSize.x() / safeExtent.x(), targetSize.y() / safeExtent.y(), targetSize.z() / safeExtent.z());
+        const float safeX = std::max(0.001f, extent.x());
+        const float safeY = std::max(0.001f, extent.y());
+        const float safeZ = std::max(0.001f, extent.z());
+        // Uniform scale preserves the original mesh proportions instead of stretching it.
+        const float scale = std::min({targetSize.x() / safeX, targetSize.y() / safeY, targetSize.z() / safeZ});
+        model.scale(scale);
         model.translate(-center);
     }
 
-    void drawAvatarMeshes(const QMatrix4x4& vp, qint64 userId, const QVector3D& root) {
+    void fitMeshToCharacter(const AvatarMeshResource& resource, QMatrix4x4& model,
+                            const QVector3D& root) {
+        const auto& mesh = resource.mesh;
+        const QVector3D minimum(mesh.bounds_min[0], mesh.bounds_min[1], mesh.bounds_min[2]);
+        const QVector3D maximum(mesh.bounds_max[0], mesh.bounds_max[1], mesh.bounds_max[2]);
+        const QVector3D extent = maximum - minimum;
+        const QVector3D center((minimum.x() + maximum.x()) * 0.5f, minimum.y(),
+                               (minimum.z() + maximum.z()) * 0.5f);
+        const float scale = 2.4f / std::max(0.001f, extent.y());
+        model.translate(root);
+        model.scale(scale);
+        model.translate(-center);
+    }
+
+    QString avatarRoleKey(const AvatarMeshResource& resource) const {
+        QString key = resource.assetType + QLatin1Char(' ') + resource.name + QLatin1Char(' ') +
+                      QString::fromStdString(resource.mesh.asset_role);
+        key = key.toLower();
+        key.remove(QRegularExpression(QStringLiteral("[^a-z0-9]")));
+        return key;
+    }
+
+    QColor avatarPartColor(qint64 userId, const QString& part) const {
+        AvatarAppearance fallback;
+        if (userId == 0) {
+            fallback.torso = QColor("#d28b39");
+            fallback.leftLeg = QColor("#3d4658");
+            fallback.rightLeg = QColor("#3d4658");
+        }
+        const auto found = avatarAppearances_.find(userId);
+        const AvatarAppearance& appearance = found == avatarAppearances_.end() ? fallback : found->second;
+        if (part == QStringLiteral("head")) return appearance.head;
+        if (part == QStringLiteral("torso")) return appearance.torso;
+        if (part == QStringLiteral("leftarm")) return appearance.leftArm;
+        if (part == QStringLiteral("rightarm")) return appearance.rightArm;
+        if (part == QStringLiteral("leftleg")) return appearance.leftLeg;
+        if (part == QStringLiteral("rightleg")) return appearance.rightLeg;
+        return QColor(Qt::white);
+    }
+
+    QString avatarBodyPart(const AvatarMeshResource& resource) const {
+        const QString key = avatarRoleKey(resource);
+        if (key.contains(QStringLiteral("fullbody")) || key.contains(QStringLiteral("avatarbody")) ||
+            key.contains(QStringLiteral("bodymesh")) || key == QStringLiteral("body") ||
+            key == QStringLiteral("characterbody") || key.contains(QStringLiteral("wholebody")))
+            return QStringLiteral("fullbody");
+        if (key.contains(QStringLiteral("leftarm")) || key.contains(QStringLiteral("leftupperarm")) ||
+            key.contains(QStringLiteral("leftlowerarm")) || key.contains(QStringLiteral("lefthand")))
+            return QStringLiteral("leftarm");
+        if (key.contains(QStringLiteral("rightarm")) || key.contains(QStringLiteral("rightupperarm")) ||
+            key.contains(QStringLiteral("rightlowerarm")) || key.contains(QStringLiteral("righthand")))
+            return QStringLiteral("rightarm");
+        if (key.contains(QStringLiteral("leftleg")) || key.contains(QStringLiteral("leftupperleg")) ||
+            key.contains(QStringLiteral("leftlowerleg")) || key.contains(QStringLiteral("leftfoot")))
+            return QStringLiteral("leftleg");
+        if (key.contains(QStringLiteral("rightleg")) || key.contains(QStringLiteral("rightupperleg")) ||
+            key.contains(QStringLiteral("rightlowerleg")) || key.contains(QStringLiteral("rightfoot")))
+            return QStringLiteral("rightleg");
+        if (key.contains(QStringLiteral("torso")) || key.contains(QStringLiteral("upperbody")) ||
+            key.contains(QStringLiteral("lowerbody")) || key.contains(QStringLiteral("chest")) ||
+            key.contains(QStringLiteral("abdomen")))
+            return QStringLiteral("torso");
+        if (key.contains(QStringLiteral("dynamichead")) || key.contains(QStringLiteral("headmesh")) ||
+            key == QStringLiteral("head") || key.contains(QStringLiteral("avatarhead")))
+            return QStringLiteral("head");
+        return {};
+    }
+
+    bool isLayeredClothing(const AvatarMeshResource& resource) const {
+        const QString key = avatarRoleKey(resource);
+        return key.contains(QStringLiteral("layered")) || key.contains(QStringLiteral("clothing")) ||
+            key.contains(QStringLiteral("shirt")) || key.contains(QStringLiteral("pants")) ||
+            key.contains(QStringLiteral("jacket")) || key.contains(QStringLiteral("sweater")) ||
+            key.contains(QStringLiteral("skirt")) || key.contains(QStringLiteral("dress")) ||
+            key.contains(QStringLiteral("coat")) || key.contains(QStringLiteral("hoodie")) ||
+            key.contains(QStringLiteral("outerwear"));
+    }
+
+    QString inferredAttachment(const AvatarMeshResource& resource) const {
+        if (resource.mesh.attachment.valid) return QString::fromStdString(resource.mesh.attachment.name);
+        const QString key = avatarRoleKey(resource);
+        if (key.contains(QStringLiteral("hat")) || key.contains(QStringLiteral("headwear"))) return QStringLiteral("HatAttachment");
+        if (key.contains(QStringLiteral("hair"))) return QStringLiteral("HairAttachment");
+        if (key.contains(QStringLiteral("face"))) return QStringLiteral("FaceFrontAttachment");
+        if (key.contains(QStringLiteral("back"))) return QStringLiteral("BodyBackAttachment");
+        if (key.contains(QStringLiteral("front"))) return QStringLiteral("BodyFrontAttachment");
+        if (key.contains(QStringLiteral("leftshoulder"))) return QStringLiteral("LeftShoulderAttachment");
+        if (key.contains(QStringLiteral("shoulder"))) return QStringLiteral("RightShoulderAttachment");
+        if (key.contains(QStringLiteral("waist")) || key.contains(QStringLiteral("belt"))) return QStringLiteral("WaistFrontAttachment");
+        if (key.contains(QStringLiteral("leftgrip"))) return QStringLiteral("LeftGripAttachment");
+        if (key.contains(QStringLiteral("rightgrip")) || key.contains(QStringLiteral("tool"))) return QStringLiteral("RightGripAttachment");
+        return {};
+    }
+
+    QVector3D avatarAttachmentPosition(const QString& name) const {
+        if (name == QStringLiteral("HatAttachment")) return QVector3D(0.0f, 2.40f, 0.0f);
+        if (name == QStringLiteral("HairAttachment")) return QVector3D(0.0f, 2.39f, -0.035f);
+        if (name == QStringLiteral("FaceFrontAttachment")) return QVector3D(0.0f, 2.14f, -0.285f);
+        if (name == QStringLiteral("FaceCenterAttachment")) return QVector3D(0.0f, 2.14f, -0.255f);
+        if (name == QStringLiteral("NeckAttachment")) return QVector3D(0.0f, 1.91f, 0.0f);
+        if (name == QStringLiteral("BodyBackAttachment")) return QVector3D(0.0f, 1.40f, 0.205f);
+        if (name == QStringLiteral("BodyFrontAttachment")) return QVector3D(0.0f, 1.40f, -0.19f);
+        if (name == QStringLiteral("LeftShoulderAttachment")) return QVector3D(-0.69f, 1.67f, 0.0f);
+        if (name == QStringLiteral("RightShoulderAttachment")) return QVector3D(0.69f, 1.67f, 0.0f);
+        if (name == QStringLiteral("WaistFrontAttachment")) return QVector3D(0.0f, 0.98f, -0.205f);
+        if (name == QStringLiteral("WaistBackAttachment")) return QVector3D(0.0f, 0.98f, 0.205f);
+        if (name == QStringLiteral("LeftGripAttachment")) return QVector3D(-0.53f, 0.84f, -0.02f);
+        if (name == QStringLiteral("RightGripAttachment")) return QVector3D(0.53f, 0.84f, -0.02f);
+        return QVector3D();
+    }
+
+    void drawAvatarMeshes(const QMatrix4x4& vp, qint64 userId, const QVector3D& root,
+                          float gaitPhase, float animationTime, bool moving) {
         const auto found = avatarMeshes_.find(userId);
-        if (found == avatarMeshes_.end()) return;
-        int headIndex = 0;
+        if (found == avatarMeshes_.end()) {
+            cubeVao_.bind();
+            drawR15Avatar(vp, root, userId, gaitPhase);
+            cubeVao_.release();
+            return;
+        }
+        QSet<QString> customParts;
+        bool hasFullBody = false;
         for (const auto& resource : found->second) {
             if (!resource) continue;
-            const QString type = resource->assetType.toLower();
-            QVector3D attachment(root.x(), root.y() + 2.25f + 0.04f * headIndex, root.z());
-            QVector3D targetSize(0.82f, 0.48f, 0.82f);
-            if (type.contains(QStringLiteral("back"))) {
-                attachment = QVector3D(root.x(), root.y() + 1.42f, root.z() + 0.25f);
-                targetSize = QVector3D(0.72f, 0.82f, 0.36f);
-            } else if (type.contains(QStringLiteral("face"))) {
-                attachment = QVector3D(root.x(), root.y() + 2.12f, root.z() - 0.29f);
-                targetSize = QVector3D(0.42f, 0.30f, 0.12f);
-            } else {
-                ++headIndex;
+            const QString part = avatarBodyPart(*resource);
+            if (part == QStringLiteral("fullbody")) hasFullBody = true;
+            else if (!part.isEmpty()) customParts.insert(part);
+        }
+        if (!hasFullBody) {
+            cubeVao_.bind();
+            drawR15Avatar(vp, root, userId, gaitPhase, customParts);
+            cubeVao_.release();
+        }
+
+        // Render in deterministic layers: body replacement, skinned clothing, then accessories.
+        for (int pass = 0; pass < 3; ++pass) {
+            for (const auto& resource : found->second) {
+                if (!resource) continue;
+                const QString part = avatarBodyPart(*resource);
+                const bool body = !part.isEmpty();
+                const bool clothing = !body && isLayeredClothing(*resource);
+                if ((pass == 0 && !body) || (pass == 1 && (body || !clothing)) ||
+                    (pass == 2 && (body || clothing))) continue;
+                if (hasFullBody && part != QStringLiteral("fullbody") && body) continue;
+
+                QMatrix4x4 model;
+                if (part == QStringLiteral("fullbody")) {
+                    fitMeshToCharacter(*resource, model, root);
+                } else if (part == QStringLiteral("head")) {
+                    model.translate(root + QVector3D(0.0f, 2.14f, 0.0f));
+                    fitMeshToBox(*resource, model, QVector3D(0.58f, 0.58f, 0.56f));
+                } else if (part == QStringLiteral("torso")) {
+                    model.translate(root + QVector3D(0.0f, 1.42f, 0.0f));
+                    fitMeshToBox(*resource, model, QVector3D(0.80f, 0.82f, 0.40f));
+                } else if (part == QStringLiteral("leftarm")) {
+                    model.translate(root + QVector3D(-0.52f, 1.25f, 0.0f));
+                    fitMeshToBox(*resource, model, QVector3D(0.30f, 0.90f, 0.32f));
+                } else if (part == QStringLiteral("rightarm")) {
+                    model.translate(root + QVector3D(0.52f, 1.25f, 0.0f));
+                    fitMeshToBox(*resource, model, QVector3D(0.30f, 0.90f, 0.32f));
+                } else if (part == QStringLiteral("leftleg")) {
+                    model.translate(root + QVector3D(-0.19f, 0.60f, 0.0f));
+                    fitMeshToBox(*resource, model, QVector3D(0.38f, 1.15f, 0.42f));
+                } else if (part == QStringLiteral("rightleg")) {
+                    model.translate(root + QVector3D(0.19f, 0.60f, 0.0f));
+                    fitMeshToBox(*resource, model, QVector3D(0.38f, 1.15f, 0.42f));
+                } else if (clothing) {
+                    if (!resource->mesh.skins.empty()) {
+                        model.translate(root);
+                    } else {
+                        fitMeshToCharacter(*resource, model, root);
+                    }
+                } else {
+                    const QString attachmentName = inferredAttachment(*resource);
+                    const QVector3D anchor = avatarAttachmentPosition(attachmentName);
+                    model.translate(root + anchor);
+                    if (resource->mesh.attachment.valid) {
+                        const auto& attachment = resource->mesh.attachment;
+                        model.translate(QVector3D(attachment.translation[0], attachment.translation[1], attachment.translation[2]));
+                        model.rotate(QQuaternion(attachment.rotation[3], attachment.rotation[0],
+                                                  attachment.rotation[1], attachment.rotation[2]).normalized());
+                        model.scale(attachment.scale[0], attachment.scale[1], attachment.scale[2]);
+                    }
+                }
+                const QColor meshTint = (body && part != QStringLiteral("fullbody"))
+                    ? avatarPartColor(userId, part) : QColor(Qt::white);
+                drawMeshResource(*resource, vp, model, meshTint, animationTime, moving);
             }
-            QMatrix4x4 model;
-            model.translate(attachment);
-            fitMeshToBox(*resource, model, targetSize);
-            drawMeshResource(*resource, vp, model, QColor("#d5d9e2"));
         }
     }
 
@@ -884,6 +1540,8 @@ private:
     std::unordered_map<std::string, std::shared_ptr<AvatarMeshResource>> documentMeshes_;
     qint64 localAccountUserId_ = 0;
     float gaitPhase_ = 0.0f;
+    bool localMoving_ = false;
+    QElapsedTimer animationClock_;
     QString shaderError_;
     float cameraYaw_ = 0.65f;
     float cameraElevation_ = 0.38f;

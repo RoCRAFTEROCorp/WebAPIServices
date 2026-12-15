@@ -203,14 +203,28 @@ bool skin_vertices(const std::vector<MeshVertex>& source,const std::vector<Joint
     for(std::size_t i=0;i<source.size();++i){float sum=0;for(float w:influences[i].weights){if(!std::isfinite(w)||w<0){error="skin weights must be finite and non-negative";return false;}sum+=w;}
         if(sum<=1e-7f) continue;
         float p[4]={0,0,0,1},n[3]={0,0,0};
-        for(int influence=0;influence<4;++influence){const float weight=influences[i].weights[influence]/sum;if(weight<=0)continue;const auto joint=influences[i].joints[influence];if(joint>=palette.size()){error="skin influence references a joint outside the palette";return false;}const auto& m=palette[joint].values;
+        for(int influence=0;influence<8;++influence){const float weight=influences[i].weights[influence]/sum;if(weight<=0)continue;const auto joint=influences[i].joints[influence];if(joint>=palette.size()){error="skin influence references a joint outside the palette";return false;}const auto& m=palette[joint].values;
             const float vx=source[i].position[0],vy=source[i].position[1],vz=source[i].position[2];
             p[0]+=(m[0]*vx+m[4]*vy+m[8]*vz+m[12])*weight;
             p[1]+=(m[1]*vx+m[5]*vy+m[9]*vz+m[13])*weight;
             p[2]+=(m[2]*vx+m[6]*vy+m[10]*vz+m[14])*weight;
-            n[0]+=(m[0]*source[i].normal[0]+m[4]*source[i].normal[1]+m[8]*source[i].normal[2])*weight;
-            n[1]+=(m[1]*source[i].normal[0]+m[5]*source[i].normal[1]+m[9]*source[i].normal[2])*weight;
-            n[2]+=(m[2]*source[i].normal[0]+m[6]*source[i].normal[1]+m[10]*source[i].normal[2])*weight;
+            // Normals use the inverse-transpose of each joint's linear transform;
+            // applying the position matrix directly breaks non-uniform bone scales.
+            const float a=m[0], b=m[4], c=m[8], d=m[1], e=m[5], f=m[9], g=m[2], h=m[6], k=m[10];
+            const float determinant=a*(e*k-f*h)-b*(d*k-f*g)+c*(d*h-e*g);
+            if (std::fabs(determinant) > 1e-10f) {
+                const float invDet = 1.0f / determinant;
+                const float nx = ((e*k-f*h)*source[i].normal[0] + (f*g-d*k)*source[i].normal[1] + (d*h-e*g)*source[i].normal[2]) * invDet;
+                const float ny = ((c*h-b*k)*source[i].normal[0] + (a*k-c*g)*source[i].normal[1] + (b*g-a*h)*source[i].normal[2]) * invDet;
+                const float nz = ((b*f-c*e)*source[i].normal[0] + (c*d-a*f)*source[i].normal[1] + (a*e-b*d)*source[i].normal[2]) * invDet;
+                n[0] += nx * weight;
+                n[1] += ny * weight;
+                n[2] += nz * weight;
+            } else {
+                n[0] += source[i].normal[0] * weight;
+                n[1] += source[i].normal[1] * weight;
+                n[2] += source[i].normal[2] * weight;
+            }
         }
         output[i].position[0]=p[0];output[i].position[1]=p[1];output[i].position[2]=p[2];
         const float length=std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);if(length>1e-7f){output[i].normal[0]=n[0]/length;output[i].normal[1]=n[1]/length;output[i].normal[2]=n[2]/length;}

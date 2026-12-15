@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdint>
+#include <cstring>
+#include <array>
 #include <iostream>
 #include <string>
 
@@ -117,6 +119,117 @@ int main() {
             unicodeDoc.name != std::string("Rocket ") + "\xF0\x9F\x9A\x80") {
             std::cerr << "ATPF parser failed valid UTF-16 surrogate pair decoding: " << unicodeError << '\n';
             ok = false;
+        }
+    }
+
+    // ATPF self-describing binary-tail manifest: geometry, U16 indices,
+    // texture ownership, avatar role and attachment transforms survive a round-trip.
+    {
+        ATDocument binaryDoc = document;
+        Instance meshPart;
+        meshPart.id = generate_instance_id();
+        meshPart.class_name = "MeshPart";
+        meshPart.name = "ManifestMesh";
+        const Instance* binaryWorkspace = find_service(binaryDoc, "Workspace");
+        if (!binaryWorkspace || !add_instance(binaryDoc, meshPart, binaryWorkspace->id, error)) {
+            std::cerr << "could not add binary MeshPart instance: " << error << '\n';
+            ok = false;
+        } else {
+            const auto appendFloat = [&](float value) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &value, sizeof(bits));
+                for (int shift = 0; shift < 32; shift += 8)
+                    binaryDoc.binary_tail.push_back(static_cast<uint8_t>((bits >> shift) & 0xffu));
+            };
+            const float vertexData[] = {
+                -1,0,0, 0,0,1, 0,0,
+                 1,0,0, 0,0,1, 1,0,
+                 0,1,0, 0,0,1, 0.5f,1
+            };
+            for (float value : vertexData) appendFloat(value);
+            for (uint16_t index : {uint16_t(0), uint16_t(1), uint16_t(2)}) {
+                binaryDoc.binary_tail.push_back(static_cast<uint8_t>(index & 0xffu));
+                binaryDoc.binary_tail.push_back(static_cast<uint8_t>((index >> 8) & 0xffu));
+            }
+            // Eight-byte PNG signature is sufficient for container ownership
+            // validation; the runtime image decoder validates actual image data.
+            const uint8_t pngSignature[] = {0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a};
+            const uint64_t textureOffset = binaryDoc.binary_tail.size();
+            binaryDoc.binary_tail.insert(binaryDoc.binary_tail.end(), std::begin(pngSignature), std::end(pngSignature));
+
+            BinaryAssetRef meshRef;
+            meshRef.id = "mesh-main";
+            meshRef.kind = "mesh";
+            meshRef.instance_id = binaryDoc.instances.back().id;
+            meshRef.vertex_format = "P3N3UV2F32";
+            meshRef.index_format = "U16";
+            meshRef.vertex_count = 3;
+            meshRef.vertex_stride = 32;
+            meshRef.vertex_offset = 0;
+            meshRef.vertex_length = 96;
+            meshRef.index_offset = 96;
+            meshRef.index_length = 6;
+            meshRef.index_count = 3;
+            meshRef.asset_role = "accessory";
+            meshRef.attachment_name = "HatAttachment";
+            meshRef.attachment_translation[1] = 0.05f;
+            meshRef.base_color[0] = 0.25f;
+            meshRef.emissive[1] = 0.1f;
+            meshRef.metallic = 0.6f;
+            meshRef.roughness = 0.35f;
+            meshRef.alpha_cutoff = 0.4f;
+            meshRef.normal_scale = 0.75f;
+            meshRef.occlusion_strength = 0.8f;
+            meshRef.alpha_mode = "MASK";
+            meshRef.double_sided = true;
+            binaryDoc.binary_assets.push_back(meshRef);
+
+            BinaryAssetRef textureRef;
+            textureRef.id = "texture-base";
+            textureRef.kind = "texture";
+            textureRef.owner_asset_id = "mesh-main";
+            textureRef.texture_slot = "baseColor";
+            textureRef.mime_type = "image/png";
+            textureRef.data_offset = textureOffset;
+            textureRef.data_length = sizeof(pngSignature);
+            binaryDoc.binary_assets.push_back(textureRef);
+
+            const auto manifestPath = dir / "binary-manifest.atpf";
+            ATDocument decoded;
+            std::string manifestError;
+            if (!write_atpf(manifestPath.string(), binaryDoc, manifestError) ||
+                !read_atpf(manifestPath.string(), decoded, manifestError) ||
+                decoded.binary_assets.size() != 2 || decoded.binary_tail != binaryDoc.binary_tail ||
+                decoded.binary_assets.front().attachment_name != "HatAttachment" ||
+                decoded.binary_assets.front().asset_role != "accessory" ||
+                decoded.binary_assets.front().attachment_translation[1] != 0.05f ||
+                decoded.binary_assets.front().base_color[0] != 0.25f ||
+                decoded.binary_assets.front().emissive[1] != 0.1f ||
+                decoded.binary_assets.front().metallic != 0.6f ||
+                decoded.binary_assets.front().roughness != 0.35f ||
+                decoded.binary_assets.front().normal_scale != 0.75f ||
+                decoded.binary_assets.front().occlusion_strength != 0.8f ||
+                decoded.binary_assets.front().alpha_mode != "MASK" ||
+                !decoded.binary_assets.front().double_sided ||
+                decoded.binary_assets.back().owner_asset_id != "mesh-main") {
+                std::cerr << "ATPF binary manifest round-trip failed: " << manifestError << '\n';
+                ok = false;
+            }
+
+            ATDocument invalidIndices = binaryDoc;
+            invalidIndices.binary_tail[100] = 0xff;
+            invalidIndices.binary_tail[101] = 0x7f;
+            if (write_atpf((dir / "bad-binary-index.atpf").string(), invalidIndices, manifestError)) {
+                std::cerr << "ATPF writer accepted a binary index outside the vertex range\n";
+                ok = false;
+            }
+
+            ATDocument invalidTexture = binaryDoc;
+            invalidTexture.binary_assets.back().owner_asset_id = "missing-mesh";
+            if (write_atpf((dir / "bad-binary-texture-owner.atpf").string(), invalidTexture, manifestError)) {
+                std::cerr << "ATPF writer accepted a texture with a missing mesh owner\n";
+                ok = false;
+            }
         }
     }
 
