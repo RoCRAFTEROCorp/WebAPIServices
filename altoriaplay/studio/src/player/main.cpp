@@ -12,6 +12,11 @@
 #include <QColor>
 #include <QCryptographicHash>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QAbstractItemView>
+#include <QUrl>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
 #include <QFile>
@@ -835,14 +840,47 @@ public:
         auto* avatarLayout = new QVBoxLayout(avatarPage);
         avatarSummary_ = new QLabel(QStringLiteral("Avatar appearance"), avatarPage);
         avatarSummary_->setWordWrap(true);
+        auto* avatarCategoryRow = new QHBoxLayout;
+        avatarCategoryFilter_ = new QComboBox(avatarPage);
+        avatarCategoryFilter_->addItem(QStringLiteral("All avatar categories"), QString());
+        auto* refreshAvatarCategories = new QPushButton(QStringLiteral("Load categories"), avatarPage);
+        avatarCategoryRow->addWidget(new QLabel(QStringLiteral("Category:"), avatarPage));
+        avatarCategoryRow->addWidget(avatarCategoryFilter_, 1);
+        avatarCategoryRow->addWidget(refreshAvatarCategories);
+        avatarWearList_ = new QListWidget(avatarPage);
+        avatarWearList_->setSelectionMode(QAbstractItemView::NoSelection);
         auto* avatarActions = new QHBoxLayout;
         auto* refreshAvatar = new QPushButton(QStringLiteral("Refresh avatar"), avatarPage);
         auto* editColors = new QPushButton(QStringLiteral("Edit body colors"), avatarPage);
+        auto* applyAvatar = new QPushButton(QStringLiteral("Apply selected owned items"), avatarPage);
         avatarActions->addWidget(refreshAvatar);
         avatarActions->addWidget(editColors);
-        avatarLayout->addWidget(avatarSummary_, 1);
+        avatarActions->addWidget(applyAvatar);
+        avatarLayout->addWidget(avatarSummary_);
+        avatarLayout->addLayout(avatarCategoryRow);
+        avatarLayout->addWidget(avatarWearList_, 1);
         avatarLayout->addLayout(avatarActions);
         tabs->addTab(avatarPage, QStringLiteral("Avatar"));
+
+        auto* accountPage = new QWidget(tabs);
+        auto* accountLayout = new QVBoxLayout(accountPage);
+        auto* accountInfo = new QLabel(QStringLiteral("Authenticated account settings, privacy, notifications and credentials."), accountPage);
+        accountInfo->setWordWrap(true);
+        auto* editUserSettings = new QPushButton(QStringLiteral("Privacy, visibility and preferences"), accountPage);
+        auto* editAccount = new QPushButton(QStringLiteral("Change username / email"), accountPage);
+        auto* editProfile = new QPushButton(QStringLiteral("Edit profile and profile images"), accountPage);
+        auto* changePassword = new QPushButton(QStringLiteral("Change password"), accountPage);
+        accountLayout->addWidget(accountInfo);
+        accountLayout->addWidget(editUserSettings);
+        accountLayout->addWidget(editAccount);
+        accountLayout->addWidget(editProfile);
+        accountLayout->addWidget(changePassword);
+        accountLayout->addStretch(1);
+        tabs->addTab(accountPage, QStringLiteral("Account settings"));
+        connect(editUserSettings, &QPushButton::clicked, this, [this] { editAuthenticatedUserSettings(); });
+        connect(editAccount, &QPushButton::clicked, this, [this] { editAuthenticatedAccount(); });
+        connect(editProfile, &QPushButton::clicked, this, [this] { editAuthenticatedProfile(); });
+        connect(changePassword, &QPushButton::clicked, this, [this] { changeAuthenticatedPassword(); });
 
         connect(refreshCatalog, &QPushButton::clicked, this, [this] { loadCatalog(); });
         connect(catalogList_, &QListWidget::currentRowChanged, this, [this](int) { updateCatalogDetails(); });
@@ -853,6 +891,14 @@ public:
         connect(removeWorn, &QPushButton::clicked, this, [this] { removeSelectedAvatarItem(); });
         connect(refreshAvatar, &QPushButton::clicked, this, [this] { loadAvatar(); });
         connect(editColors, &QPushButton::clicked, this, [this] { editAvatarColors(); });
+        connect(refreshAvatarCategories, &QPushButton::clicked, this, [this] { loadAvatarCategories(); });
+        connect(avatarCategoryFilter_, &QComboBox::currentIndexChanged, this, [this](int) { loadInventory(); });
+        connect(applyAvatar, &QPushButton::clicked, this, [this] { applyAvatarItems(); });
+        connect(avatarWearList_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
+            const qint64 id = item->data(Qt::UserRole).toLongLong();
+            if (item->checkState() == Qt::Checked) selectedAvatarWearIds_.insert(id);
+            else selectedAvatarWearIds_.remove(id);
+        });
 
         connect(refreshGames, &QPushButton::clicked, this, [this] { loadGames(); });
         connect(downloadGame, &QPushButton::clicked, this, [this] { downloadSelectedGame(); });
@@ -886,7 +932,7 @@ public:
 
         statusBar()->showMessage(QStringLiteral("Signed in to AltoriaPlay."));
         loadGames(); loadFriends(); loadChats(); loadGroups(); loadForums();
-        loadCatalog(); loadWallet(); loadAvatar();
+        loadCatalog(); loadWallet(); loadAvatar(); loadAvatarCategories();
         QNetworkReply* me = platform_->getCurrentUser();
         if (me) connect(me, &QNetworkReply::finished, this, [this, me] {
             const auto json = parseJson(me->readAll());
@@ -1123,48 +1169,60 @@ private:
         connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Purchase",r);else{QMessageBox::information(this,"Catalog","Purchase completed.");loadWallet();loadInventory();}r->deleteLater();});
     }
     void loadWallet(){auto*r=platform_->apiRequest("GET","/altoriaplay-service/economy/wallet");if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Wallet",r);else{qint64 balance=o.value("balance").toVariant().toLongLong();if(balance==0)balance=o.value("bricks").toVariant().toLongLong();walletLabel_->setText(QString("Bricks: %1").arg(balance));}r->deleteLater();});}
-    void loadInventory(){if(currentUserId_<=0)return;auto*r=platform_->apiRequest("GET",QString("/altoriaplay-service/users/%1/inventory").arg(currentUserId_));if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());inventoryItems_=jsonArrayFrom(d);inventoryList_->clear();if(r->error()!=QNetworkReply::NoError)showApiFailure("Inventory",r);else for(const auto&v:inventoryItems_){auto o=v.toObject();auto*it=new QListWidgetItem(QString("%1  ·  %2  ·  #%3%4").arg(o.value("name").toString(),o.value("category_display_name").toString(),QString::number(o.value("catalog_item_id").toVariant().toLongLong()),o.value("equipped").toBool()?"  [Equipped]":""),inventoryList_);it->setData(Qt::UserRole,o.value("catalog_item_id"));}r->deleteLater();});}
-    void wearSelectedInventoryItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/users/me/avatar/items/%1/wear").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Wear item",r);else{statusBar()->showMessage("Avatar item equipped.",4000);loadInventory();loadAvatar();}r->deleteLater();});}
-    void removeSelectedAvatarItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("DELETE",QString("/altoriaplay-service/users/me/avatar/items/%1").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Remove avatar item",r);else{statusBar()->showMessage("Avatar item removed.",4000);loadInventory();loadAvatar();}r->deleteLater();});}
-    void loadAvatar(){auto*r=platform_->getMyAvatar();if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar",r);else{avatarData_=o;const auto colors=o.value("body_colors").toObject();QStringList parts;for(auto it=colors.begin();it!=colors.end();++it)parts<<QString("%1: %2").arg(it.key(),it.value().toString());avatarSummary_->setText(QString("Body colors\n%1\n\nWorn items: %2").arg(parts.join("\n")).arg(o.value("items").toArray().size()));}r->deleteLater();});}
-    void editAvatarColors(){
-        const auto colors = avatarData_.value("body_colors").toObject();
-        QJsonObject patch;
-        const QStringList bodyParts{
-            QStringLiteral("head"), QStringLiteral("torso"),
-            QStringLiteral("left_arm"), QStringLiteral("right_arm"),
-            QStringLiteral("left_leg"), QStringLiteral("right_leg")
-        };
-        for (const QString &part : bodyParts) {
-            bool ok = false;
-            const QString prompt = part + QStringLiteral(" color (#RRGGBB):");
-            const QString currentColor = colors.value(part).toString(QStringLiteral("#B8B8B8"));
-            const QString value = QInputDialog::getText(
-                this,
-                QStringLiteral("Avatar body colors"),
-                prompt,
-                QLineEdit::Normal,
-                currentColor,
-                &ok
-            );
-            if (!ok) return;
-            if (!value.trimmed().isEmpty()) patch.insert(part, value.trimmed());
-        }
-        auto *r = platform_->apiRequest(
-            "PUT",
-            "/altoriaplay-service/users/me/avatar/body-colors",
-            {{"colors", patch}}
-        );
-        if (r) connect(r, &QNetworkReply::finished, this, [this, r] {
-            if (r->error() != QNetworkReply::NoError) showApiFailure("Avatar colors", r);
+    void loadAvatarCategories() {
+        auto* r=platform_->apiRequest("GET","/altoriaplay-service/avatar/categories"); if(!r)return;
+        connect(r,&QNetworkReply::finished,this,[this,r]{
+            auto doc=parseJson(r->readAll());
+            if(r->error()!=QNetworkReply::NoError) showApiFailure("Avatar categories",r);
             else {
-                statusBar()->showMessage("Avatar colors updated.", 4000);
-                loadAvatar();
-            }
-            r->deleteLater();
+                avatarCategories_=jsonArrayFrom(doc);
+                const QString old=avatarCategoryFilter_->currentData().toString();
+                avatarCategoryFilter_->clear(); avatarCategoryFilter_->addItem("All categories","");
+                for(const auto& v:avatarCategories_){auto c=v.toObject();auto name=c.value("displayName").toString(c.value("name").toString());auto type=c.value("categoryType").toString(c.value("name").toString());avatarCategoryFilter_->addItem(name,type);
+                    for(const auto& sv:c.value("items").toArray()){auto sub=sv.toObject();auto st=sub.value("categoryType").toString();if(!st.isEmpty())avatarCategoryFilter_->addItem("  • "+sub.value("displayName").toString(sub.value("name").toString()),st);}
+                }
+                int idx=avatarCategoryFilter_->findData(old);if(idx>=0)avatarCategoryFilter_->setCurrentIndex(idx);
+                loadInventory();
+            } r->deleteLater();
         });
     }
-
+    void loadInventory(){if(currentUserId_<=0)return;QString path=QString("/altoriaplay-service/users/%1/inventory").arg(currentUserId_);const QString cat=avatarCategoryFilter_?avatarCategoryFilter_->currentData().toString():QString();auto*r=platform_->apiRequest("GET",path);if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r,cat]{auto d=parseJson(r->readAll());inventoryItems_=jsonArrayFrom(d);inventoryList_->clear();avatarWearList_->clear();if(r->error()!=QNetworkReply::NoError)showApiFailure("Inventory",r);else {if(!avatarSelectionInitialized_){for(const auto&owned:inventoryItems_){auto item=owned.toObject();if(item.value("equipped").toBool())selectedAvatarWearIds_.insert(item.value("catalog_item_id").toVariant().toLongLong());}avatarSelectionInitialized_=true;}for(const auto&v:inventoryItems_){auto o=v.toObject();auto id=o.value("catalog_item_id").toVariant().toLongLong();const QString itemCategory=o.value("category_type").toString();const QString categoryName=o.value("category").toString();if(cat.isEmpty()||cat.compare(itemCategory,Qt::CaseInsensitive)==0||cat.compare(categoryName,Qt::CaseInsensitive)==0||cat.compare(o.value("category_display_name").toString(),Qt::CaseInsensitive)==0){auto*it=new QListWidgetItem(QString("%1  ·  %2  ·  #%3%4").arg(o.value("name").toString(),o.value("category_display_name").toString(),QString::number(id),o.value("equipped").toBool()?"  [Equipped]":""));it->setData(Qt::UserRole,id);inventoryList_->addItem(it);}
+            const QString type=o.value("asset_type").toString().toLower();const bool wearable=type.contains("hat")||type.contains("accessory")||type=="accessories"||type=="decal"||type.contains("shirt")||type.contains("pants")||type.contains("head")||type.contains("bodyparts")||type.contains("hair")||type.contains("shoe")||type.contains("gear")||type.contains("animation")||type=="faces"||type=="tshirt";if(wearable&&(cat.isEmpty()||cat.compare(itemCategory,Qt::CaseInsensitive)==0||cat.compare(categoryName,Qt::CaseInsensitive)==0||cat.compare(o.value("category_display_name").toString(),Qt::CaseInsensitive)==0)){auto*w=new QListWidgetItem(QString("%1 (#%2)").arg(o.value("name").toString()).arg(id),avatarWearList_);w->setData(Qt::UserRole,id);w->setFlags(w->flags()|Qt::ItemIsUserCheckable);w->setCheckState(selectedAvatarWearIds_.contains(id)?Qt::Checked:Qt::Unchecked);}
+        }}r->deleteLater();});}
+    void wearSelectedInventoryItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/users/me/avatar/items/%1/wear").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Wear item",r);else{statusBar()->showMessage("Avatar item equipped.",4000);selectedAvatarWearIds_.clear();avatarSelectionInitialized_=false;loadInventory();loadAvatar();}r->deleteLater();});}
+    void removeSelectedAvatarItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("DELETE",QString("/altoriaplay-service/users/me/avatar/items/%1").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Remove avatar item",r);else{statusBar()->showMessage("Avatar item removed.",4000);selectedAvatarWearIds_.clear();avatarSelectionInitialized_=false;loadInventory();loadAvatar();}r->deleteLater();});}
+    void applyAvatarItems(){QJsonArray ids;for(qint64 id:selectedAvatarWearIds_)if(id>0)ids.append(static_cast<double>(id));auto*r=platform_->apiRequest("PATCH","/altoriaplay-service/users/me/avatar",{{"catalog_item_ids",ids}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Apply avatar",r);else{statusBar()->showMessage("Avatar outfit saved.",4000);selectedAvatarWearIds_.clear();avatarSelectionInitialized_=false;loadAvatar();loadInventory();}r->deleteLater();});}
+    void loadAvatar(){auto*r=platform_->getMyAvatar();if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar",r);else{avatarData_=o;const auto colors=o.value("body_colors").toObject();QStringList parts;for(auto it=colors.begin();it!=colors.end();++it)parts<<QString("%1: %2").arg(it.key(),it.value().toString());avatarSummary_->setText(QString("Body colors\n%1\n\nWorn items: %2").arg(parts.join("\n")).arg(o.value("items").toArray().size()));}r->deleteLater();});}
+    void editAvatarColors(){
+        const auto colors=avatarData_.value("body_colors").toObject();QJsonObject patch;
+        const QStringList bodyParts{"head","torso","left_arm","right_arm","left_leg","right_leg"};
+        for(const QString&part:bodyParts){bool ok=false;const QString prompt=part+QStringLiteral(" color (#RRGGBB):");const QString current=colors.value(part).toString("#B8B8B8");const QString value=QInputDialog::getText(this,"Avatar body colors",prompt,QLineEdit::Normal,current,&ok);if(!ok)return;if(!value.trimmed().isEmpty())patch.insert(part,value.trimmed());}
+        auto*r=platform_->apiRequest("PUT","/altoriaplay-service/users/me/avatar/body-colors",{{"colors",patch}});
+        if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar colors",r);else{statusBar()->showMessage("Avatar colors updated.",4000);loadAvatar();}r->deleteLater();});
+    }
+    void editAuthenticatedUserSettings(){
+        auto*r=platform_->apiRequest("GET","/altoriaplay-service/users/me/settings");if(!r)return;
+        connect(r,&QNetworkReply::finished,this,[this,r]{auto root=apiObjectFrom(parseJson(r->readAll()));if(r->error()!=QNetworkReply::NoError){showApiFailure("User settings",r);r->deleteLater();return;}auto s=root.value("settings").toObject();bool ok=false;
+            const QStringList keys{"friend_request_privacy","message_privacy","presence_visibility","activity_visibility","profile_search_visibility","games_visibility","friends_visibility","chat_visibility","inventory_visibility","groups_visibility","forums_visibility"};
+            for(const auto&k:keys){QStringList opts=(k=="profile_search_visibility"||k=="games_visibility"||k=="friends_visibility"||k=="chat_visibility"||k=="inventory_visibility"||k=="groups_visibility"||k=="forums_visibility")?QStringList{"public","friends","nobody"}:QStringList{"everyone","friends","nobody"};auto cur=s.value(k).toString(opts.first());auto val=QInputDialog::getItem(this,"Privacy settings",k,opts,qMax(0,opts.indexOf(cur)),false,&ok);if(!ok){r->deleteLater();return;}s.insert(k,val);}
+            auto theme=QInputDialog::getItem(this,"Preferences","theme",{"system","light","dark"},0,false,&ok);if(!ok){r->deleteLater();return;}s.insert("theme",theme);
+            auto lang=QInputDialog::getText(this,"Preferences","language (e.g. es-ES):",QLineEdit::Normal,s.value("language").toString("en"),&ok);if(!ok){r->deleteLater();return;}s.insert("language",lang);
+            for(const auto&k:QStringList{"show_online_status","allow_group_invites","email_notifications","push_notifications"})s.insert(k,QMessageBox::question(this,"Preferences",k,QMessageBox::Yes|QMessageBox::No)==QMessageBox::Yes);
+            auto*save=platform_->apiRequest("PATCH","/altoriaplay-service/users/me/settings",s);if(save)connect(save,&QNetworkReply::finished,this,[this,save]{if(save->error()!=QNetworkReply::NoError)showApiFailure("Save settings",save);else statusBar()->showMessage("User settings saved.",4000);save->deleteLater();});r->deleteLater();
+        });
+    }
+    void editAuthenticatedProfile(){
+        auto*r=platform_->apiRequest("GET","/altoriaplay-service/users/me/profile");if(!r)return;
+        connect(r,&QNetworkReply::finished,this,[this,r]{auto p=apiObjectFrom(parseJson(r->readAll()));if(r->error()!=QNetworkReply::NoError){showApiFailure("Profile",r);r->deleteLater();return;}bool ok=false;
+            QJsonObject body;
+            const QStringList keys{"display_name","bio","avatar_url","profile_banner_url","website"};
+            const QStringList labels{"Display name","Bio","Avatar image URL","Profile banner URL","Website URL"};
+            for(int i=0;i<keys.size();++i){QString current=p.value(keys[i]).toString();QString value;if(keys[i]=="bio")value=QInputDialog::getMultiLineText(this,"Edit profile",labels[i],current,&ok);else value=QInputDialog::getText(this,"Edit profile",labels[i],QLineEdit::Normal,current,&ok);if(!ok){r->deleteLater();return;}body.insert(keys[i],value);}
+            auto*save=platform_->apiRequest("PATCH","/altoriaplay-service/users/me/profile",body);if(save)connect(save,&QNetworkReply::finished,this,[this,save]{if(save->error()!=QNetworkReply::NoError)showApiFailure("Save profile",save);else statusBar()->showMessage("Profile updated.",4000);save->deleteLater();});r->deleteLater();
+        });
+    }
+    void editAuthenticatedAccount(){bool ok=false;auto pw=QInputDialog::getText(this,"Account","Current password:",QLineEdit::Password,{},&ok);if(!ok||pw.isEmpty())return;auto un=QInputDialog::getText(this,"Account","New username (blank to keep):",QLineEdit::Normal,{},&ok);if(!ok)return;auto em=QInputDialog::getText(this,"Account","New email (blank to keep):",QLineEdit::Normal,{},&ok);if(!ok||(un.trimmed().isEmpty()&&em.trimmed().isEmpty()))return;QJsonObject body{{"current_password",pw}};if(!un.trimmed().isEmpty())body.insert("username",un.trimmed());if(!em.trimmed().isEmpty())body.insert("email",em.trimmed());auto*r=platform_->apiRequest("PATCH","/altoriaplay-service/users/me/account",body);if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Account",r);else statusBar()->showMessage("Account updated.",4000);r->deleteLater();});}
+    void changeAuthenticatedPassword(){bool ok=false;auto old=QInputDialog::getText(this,"Password","Current password:",QLineEdit::Password,{},&ok);if(!ok||old.isEmpty())return;auto next=QInputDialog::getText(this,"Password","New password (8-72 characters):",QLineEdit::Password,{},&ok);if(!ok||next.isEmpty())return;auto*r=platform_->apiRequest("PUT","/altoriaplay-service/users/me/password",{{"current_password",old},{"new_password",next}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Password",r);else QMessageBox::information(this,"Password changed","Sessions were revoked; sign in again.");r->deleteLater();});}
     qint64 selectedGroupId() const {
         auto* item = groupsList_ ? groupsList_->currentItem() : nullptr;
         return item ? item->data(Qt::UserRole).toLongLong() : 0;
@@ -1261,7 +1319,7 @@ private:
             QString info=QString("%1\n%2\nOwner ID: %3\nMembers: %4\n\n")
                 .arg(g.value("name").toString(),g.value("description").toString()).arg(g.value("owner_id").toVariant().toLongLong()).arg(members.size());
             for(const auto& v:members){auto m=v.toObject();info+=QString("%1 (@%2) — %3 [ID %4]\\n").arg(m.value("display_name").toString(),m.value("username").toString(),m.value("role").toString()).arg(m.value("user_id").toVariant().toLongLong());}
-            QStringList actions={"Invite friend","Edit group name/description","Change join policy / member cap","View roles","Create role","Edit role","Delete group role","Change member role","Remove member","Ban member","Unban member","Transfer ownership","Delete group"};
+            QStringList actions={"Invite friend","Edit group name/description","Set group icon/cover URLs","Change join policy / member cap","View roles","Create role","Edit role","Delete group role","Change member role","Remove member","Ban member","Unban member","Transfer ownership","Delete group"};
             bool ok=false; auto action=QInputDialog::getItem(this,"Manage group",info+"\\nChoose an action:",actions,0,false,&ok);
             if(ok) groupManagementAction(id,g,action);
             reply->deleteLater();
@@ -1282,6 +1340,12 @@ private:
             auto* upload=platform_->uploadGroupImages("PATCH",base+"/settings",{{"name",n},{"description",d}},icon,cover);
             if(upload) connect(upload,&QNetworkReply::finished,this,[this,upload]{if(upload->error()!=QNetworkReply::NoError)showApiFailure("Group settings",upload);else statusBar()->showMessage("Group settings and images updated.",4000);upload->deleteLater();loadGroups();});
             else QMessageBox::warning(this,"Group settings","Could not open one of the selected image files.");
+        }
+        else if(action=="Set group icon/cover URLs"){
+            const auto icon=QInputDialog::getText(this,"Group images","Icon URL (empty clears it):",QLineEdit::Normal,g.value("icon_url").toString(),&ok);if(!ok)return;
+            const auto cover=QInputDialog::getText(this,"Group images","Cover/banner URL (empty clears it):",QLineEdit::Normal,g.value("cover_url").toString(),&ok);if(!ok)return;
+            auto* r=platform_->apiRequest("PATCH",base+"/settings",{{"icon_url",icon.trimmed()},{"cover_url",cover.trimmed()}});
+            if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Group images",r);else statusBar()->showMessage("Group icon and cover updated.",4000);r->deleteLater();loadGroups();});
         }
         else if(action=="Change join policy / member cap"){auto p=QInputDialog::getItem(this,"Group config","Join policy:",{"open","invite_only","closed"},0,false,&ok);if(!ok)return;int cap=QInputDialog::getInt(this,"Group config","Maximum members:",g.value("config").toObject().value("max_members").toInt(500),1,10000,1,&ok);if(ok)call("PATCH",base+"/config",{{"config_json",QJsonObject{{"join_policy",p},{"max_members",cap}}}});}
         else if(action=="View roles"){auto*r=platform_->apiRequest("GET",base+"/roles");if(r)connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());if(r->error()!=QNetworkReply::NoError)showApiFailure("Group roles",r);else QMessageBox::information(this,"Group roles",QString::fromUtf8(QJsonDocument(jsonArrayFrom(d)).toJson(QJsonDocument::Indented)));r->deleteLater();});}
@@ -1635,6 +1699,11 @@ private:
     QListWidget* gamesList_ = nullptr;
     QListWidget* catalogList_ = nullptr;
     QListWidget* inventoryList_ = nullptr;
+    QListWidget* avatarWearList_ = nullptr;
+    QComboBox* avatarCategoryFilter_ = nullptr;
+    QJsonArray avatarCategories_;
+    QSet<qint64> selectedAvatarWearIds_;
+    bool avatarSelectionInitialized_ = false;
     QLabel* catalogDetails_ = nullptr;
     QLabel* walletLabel_ = nullptr;
     QLabel* avatarSummary_ = nullptr;
