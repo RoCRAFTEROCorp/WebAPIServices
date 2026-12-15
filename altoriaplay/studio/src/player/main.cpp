@@ -55,6 +55,9 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QShortcut>
+#include <QFocusEvent>
+#include <QKeySequence>
 #include <QStringList>
 #include <QTabWidget>
 #include <QTimer>
@@ -130,6 +133,41 @@ QJsonArray jsonArrayFrom(const QJsonDocument& document, const QString& field = {
     return {};
 }
 
+QStringList coreBackpackEntries(const ATDocument& document) {
+    std::unordered_map<std::string, const altoria::Instance*> byId;
+    byId.reserve(document.instances.size());
+    for (const auto& instance : document.instances) byId.emplace(instance.id, &instance);
+
+    QStringList entries;
+    for (const auto& instance : document.instances) {
+        if (instance.class_name != "Tool" && instance.class_name != "HopperBin") continue;
+        bool belongsToInventory = false;
+        std::string parentId = instance.parent_id;
+        for (int depth = 0; depth < 16 && !parentId.empty(); ++depth) {
+            const auto parentIt = byId.find(parentId);
+            if (parentIt == byId.end()) break;
+            const auto& parent = *parentIt->second;
+            if (parent.name == "StarterPack") {
+                belongsToInventory = true;
+                break;
+            }
+            const auto localPlayer = parent.properties.find("local_player");
+            if (parent.class_name == "Player" && localPlayer != parent.properties.end() && localPlayer->second == "true") {
+                belongsToInventory = true;
+                break;
+            }
+            parentId = parent.parent_id;
+        }
+        if (belongsToInventory) {
+            const QString name = QString::fromUtf8(instance.name.data(), static_cast<qsizetype>(instance.name.size())).trimmed();
+            if (!name.isEmpty()) entries.push_back(name);
+        }
+    }
+    entries.removeDuplicates();
+    entries.sort(Qt::CaseInsensitive);
+    return entries;
+}
+
 QString gameCacheDirectory() {
     const QString root = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     QDir dir(root);
@@ -161,6 +199,8 @@ public:
     void setDocument(const ATDocument* document) {
         document_ = document;
         groundHeight_ = 0.0f;
+        spawnX_ = 0.0f;
+        spawnZ_ = 0.0f;
         if (!document_) return;
         for (const auto& instance : document_->instances) {
             if (instance.class_name == "SpawnLocation") {
@@ -171,7 +211,9 @@ public:
                     if (parts.size() >= 2) halfHeight = std::max(0.1f, std::abs(parts[1].toFloat()) * 0.5f);
                 }
                 groundHeight_ = instance.transform[13] + halfHeight;
-                controller_.respawn(instance.transform[12], groundHeight_, instance.transform[14]);
+                spawnX_ = instance.transform[12];
+                spawnZ_ = instance.transform[14];
+                controller_.respawn(spawnX_, groundHeight_, spawnZ_);
                 break;
             }
         }
@@ -189,7 +231,14 @@ public:
             const float y = static_cast<float>(position[1].toDouble());
             const float z = static_cast<float>(position[2].toDouble());
             if (playerId == localPlayerId) {
+                const float reportedMaxHealth = static_cast<float>(player.value(QStringLiteral("max_health")).toDouble(serverMaxHealth_));
+                if (std::isfinite(reportedMaxHealth) && reportedMaxHealth > 0.0f) {
+                    serverMaxHealth_ = std::clamp(reportedMaxHealth, 1.0f, 100000.0f);
+                    controller_.configure(16.0f, 50.0f, serverMaxHealth_);
+                }
                 const float serverHealth = static_cast<float>(player.value(QStringLiteral("health")).toDouble(controller_.health()));
+                if (serverHealth > 0.0f && !controller_.alive())
+                    controller_.respawn(x, y, z);
                 if (serverHealth < controller_.health()) controller_.take_damage(controller_.health() - serverHealth);
                 else if (serverHealth > controller_.health()) controller_.heal(serverHealth - controller_.health());
                 // The dedicated server is authoritative. Correct position from its
@@ -234,8 +283,28 @@ public:
 
     const altoria::engine::CharacterMotion& motion() const { return controller_.motion(); }
     float health() const { return controller_.health(); }
-    float maxHealth() const { return controller_.max_health(); }
-    std::function<void(int)> onCoreKey;
+    float maxHealth() const { return serverMaxHealth_; }
+    void clearInput() { keys_.clear(); orbiting_ = false; unsetCursor(); update(); }
+    void clearRemotePlayers() { remotePlayers_.clear(); update(); }
+    void resetServerSession() {
+        remotePlayers_.clear();
+        keys_.clear();
+        serverMaxHealth_ = 100.0f;
+        controller_.configure(16.0f, 50.0f, serverMaxHealth_);
+        controller_.respawn(spawnX_, groundHeight_, spawnZ_);
+        update();
+    }
+    void applyRespawn(float health, float maxHealth) {
+        keys_.clear();
+        if (std::isfinite(maxHealth) && maxHealth > 0.0f) {
+            serverMaxHealth_ = std::clamp(maxHealth, 1.0f, 100000.0f);
+            controller_.configure(16.0f, 50.0f, serverMaxHealth_);
+        }
+        controller_.respawn(spawnX_, groundHeight_, spawnZ_);
+        if (std::isfinite(health) && health >= 0.0f && health < controller_.health())
+            controller_.take_damage(controller_.health() - health);
+        update();
+    }
     ~GameViewport() override {
         if (context()) {
             makeCurrent();
@@ -256,6 +325,11 @@ public:
     bool sprinting() const { return keys_.contains(Qt::Key_Shift); }
 
 protected:
+    void focusOutEvent(QFocusEvent* event) override {
+        clearInput();
+        QOpenGLWidget::focusOutEvent(event);
+    }
+
     void initializeGL() override {
         initializeOpenGLFunctions();
         glEnable(GL_DEPTH_TEST);
@@ -362,7 +436,6 @@ protected:
     }
 
     void keyPressEvent(QKeyEvent* event) override {
-        if ((event->key() == Qt::Key_Tab || event->key() == Qt::Key_Escape) && onCoreKey) { onCoreKey(event->key()); event->accept(); return; }
         if (event->key() == Qt::Key_W || event->key() == Qt::Key_A || event->key() == Qt::Key_S ||
             event->key() == Qt::Key_D || event->key() == Qt::Key_Space || event->key() == Qt::Key_Shift) {
             keys_.insert(event->key()); event->accept(); return;
@@ -405,6 +478,9 @@ private:
     altoria::engine::CharacterController controller_;
     float groundHeight_ = 0.0f;
     QSet<int> keys_;
+    float spawnX_ = 0.0f;
+    float spawnZ_ = 0.0f;
+    float serverMaxHealth_ = 100.0f;
     QOpenGLShaderProgram program_;
     QOpenGLVertexArrayObject cubeVao_;
     QOpenGLBuffer cubeBuffer_{QOpenGLBuffer::VertexBuffer};
@@ -464,8 +540,21 @@ public:
 
         playerListDock_ = new QDockWidget(QStringLiteral("Players (Tab)"), this);
         playerList_ = new QListWidget(playerListDock_); playerListDock_->setWidget(playerList_);
+        auto* waitingPlayers = new QListWidgetItem(QStringLiteral("Waiting for players…"), playerList_);
+        waitingPlayers->setData(Qt::UserRole, qint64(-1));
         addDockWidget(Qt::RightDockWidgetArea, playerListDock_); playerListDock_->hide();
-        viewport_->onCoreKey = [this](int key) { if (key == Qt::Key_Tab) togglePlayerList(); else toggleEscapeMenu(); };
+        auto* playerListShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), this);
+        playerListShortcut->setContext(Qt::WindowShortcut);
+        connect(playerListShortcut, &QShortcut::activated, this, [this] {
+            if (QApplication::activeModalWidget() || (escapeMenu_ && escapeMenu_->isVisible())) return;
+            togglePlayerList();
+        });
+        auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+        escapeShortcut->setContext(Qt::WindowShortcut);
+        connect(escapeShortcut, &QShortcut::activated, this, [this] {
+            if (QApplication::activeModalWidget()) return;
+            toggleEscapeMenu();
+        });
         userLabel_->setText(QStringLiteral("%1 · connecting…").arg(loggedInName_.isEmpty() ? QStringLiteral("Logged-in user") : loggedInName_));
 
         statusBar()->showMessage(QStringLiteral("WASD: move · Space: jump · Shift: sprint · Right mouse: orbit · Wheel: zoom"));
@@ -498,6 +587,24 @@ public:
             statusBar()->showMessage(QStringLiteral("AltoriaPlay returned invalid matchmaking details."), 7000);
             return;
         }
+        if (networkClient_) {
+            networkClient_->shutdown();
+            networkClient_.reset();
+        }
+        networkConnected_ = false;
+        serverAuthenticated_ = false;
+        localPlayerId_ = 0;
+        serverJoinTicket_.clear();
+        inputSequence_ = 0;
+        inputAccumulator_ = 0.0f;
+        if (viewport_) viewport_->resetServerSession();
+        if (playerList_) {
+            playerList_->clear();
+            auto* waiting = new QListWidgetItem(QStringLiteral("Waiting for players…"), playerList_);
+            waiting->setData(Qt::UserRole, qint64(-1));
+        }
+        if (healthBar_) { healthBar_->setRange(0, 100); healthBar_->setValue(100); healthBar_->setFormat(QStringLiteral("Health %v / %m")); }
+        if (userLabel_) userLabel_->setText(loggedInName_.isEmpty() ? QStringLiteral("Logged-in user · connecting…") : loggedInName_ + QStringLiteral(" · connecting…"));
         networkClient_ = altoria::create_network_client(transport.toStdString());
         if (!networkClient_) {
             statusBar()->showMessage(QStringLiteral("This Player build does not include the server's %1 transport.").arg(transport), 8000);
@@ -592,6 +699,19 @@ private:
                 networkConnected_ = false;
                 serverAuthenticated_ = false;
                 if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Disconnected from game server"));
+                if (userLabel_) userLabel_->setText(QStringLiteral("%1 · disconnected").arg(loggedInName_.isEmpty() ? QStringLiteral("Player") : loggedInName_));
+                localPlayerId_ = 0;
+                if (playerList_) {
+                    playerList_->clear();
+                    auto* waiting = new QListWidgetItem(QStringLiteral("Disconnected"), playerList_);
+                    waiting->setData(Qt::UserRole, qint64(-1));
+                }
+                if (healthBar_) {
+                    healthBar_->setRange(0, 100);
+                    healthBar_->setValue(0);
+                    healthBar_->setFormat(QStringLiteral("Disconnected"));
+                }
+                if (viewport_) { viewport_->clearInput(); viewport_->clearRemotePlayers(); }
                 statusBar()->showMessage(QStringLiteral("Disconnected from game server."));
             } else if (event.type == altoria::NetworkEventType::Connected) {
                 // The server's hello message is the point at which the client
@@ -614,13 +734,28 @@ private:
                     const QJsonArray statePlayers = object.value(QStringLiteral("players")).toArray();
                     viewport_->applyServerSnapshot(statePlayers, localPlayerId_);
                     refreshCorePlayerList(statePlayers);
-                    if (healthBar_) healthBar_->setValue(qBound(0, qRound(viewport_->health()), 100));
+                    if (healthBar_) {
+                        const int maximum = qBound(1, qRound(viewport_->maxHealth()), 100000);
+                        healthBar_->setRange(0, maximum);
+                        healthBar_->setValue(qBound(0, qRound(viewport_->health()), maximum));
+                        healthBar_->setFormat(QStringLiteral("Health %1 / %2").arg(qRound(viewport_->health())).arg(maximum));
+                    }
                 } else if (type == QStringLiteral("chat")) {
                     const qint64 sender = object.value(QStringLiteral("sender_id")).toVariant().toLongLong();
                     const QString body = object.value(QStringLiteral("body")).toString();
                     gameChatHistory_->addItem(QStringLiteral("Player %1: %2").arg(sender).arg(body));
                     gameChatHistory_->scrollToBottom();
                 } else if (type == QStringLiteral("character_respawned")) {
+                    const float acknowledgedMax = static_cast<float>(object.value(QStringLiteral("max_health")).toDouble(viewport_ ? viewport_->maxHealth() : 100.0f));
+                    const float acknowledgedHealth = static_cast<float>(object.value(QStringLiteral("health")).toDouble(acknowledgedMax));
+                    if (viewport_) viewport_->applyRespawn(acknowledgedHealth, acknowledgedMax);
+                    if (healthBar_ && viewport_) {
+                        const int maximum = qBound(1, qRound(viewport_->maxHealth()), 100000);
+                        const int current = qBound(0, qRound(viewport_->health()), maximum);
+                        healthBar_->setRange(0, maximum);
+                        healthBar_->setValue(current);
+                        healthBar_->setFormat(QStringLiteral("Health %1 / %2").arg(current).arg(maximum));
+                    }
                     statusBar()->showMessage(QStringLiteral("Character respawned."), 3500);
                 } else if (type == QStringLiteral("report_result")) {
                     statusBar()->showMessage(object.value(QStringLiteral("ok")).toBool() ? QStringLiteral("Report received by this game server.") : QStringLiteral("Report was rejected."), 5000);
@@ -651,34 +786,89 @@ private:
 
     void refreshCorePlayerList(const QJsonArray& players) {
         if (!playerList_) return;
-        playerList_->clear();
+        QHash<qint64, QListWidgetItem*> existing;
+        for (int i = 0; i < playerList_->count(); ++i) {
+            QListWidgetItem* item = playerList_->item(i);
+            const qint64 key = item->data(Qt::UserRole).toLongLong();
+            if (key > 0 || key == -1) existing.insert(key, item);
+        }
+        QSet<qint64> seen;
         for (const auto& value : players) {
             const QJsonObject player = value.toObject();
             const qint64 id = player.value(QStringLiteral("id")).toVariant().toLongLong();
-            playerList_->addItem(QStringLiteral("%1%2").arg(id == localPlayerId_ ? QStringLiteral("You · ") : QString{}).arg(QStringLiteral("Player %1").arg(id)));
+            if (id <= 0) continue;
+            seen.insert(id);
+            const QString localName = loggedInName_.trimmed().isEmpty()
+                ? QStringLiteral("Player %1").arg(id) : loggedInName_.trimmed();
+            QString label = id == localPlayerId_ ? QStringLiteral("You · %1").arg(localName)
+                                                  : QStringLiteral("Player %1").arg(id);
+            QListWidgetItem* item = existing.value(id, nullptr);
+            if (!item) {
+                item = new QListWidgetItem(playerList_);
+                item->setData(Qt::UserRole, id);
+            }
+            if (item->text() != label) item->setText(label);
+            item->setToolTip(QStringLiteral("Server player ID: %1").arg(id));
+        }
+        for (int i = playerList_->count() - 1; i >= 0; --i) {
+            QListWidgetItem* item = playerList_->item(i);
+            const qint64 itemId = item->data(Qt::UserRole).toLongLong();
+            if (itemId != -1 && !seen.contains(itemId)) delete playerList_->takeItem(i);
+        }
+        if (seen.isEmpty()) {
+            if (!existing.contains(-1)) {
+                auto* waiting = new QListWidgetItem(QStringLiteral("Waiting for players…"), playerList_);
+                waiting->setData(Qt::UserRole, qint64(-1));
+            } else {
+                existing.value(-1)->setText(QStringLiteral("Waiting for players…"));
+            }
+        } else if (existing.contains(-1)) {
+            const int row = playerList_->row(existing.value(-1));
+            if (row >= 0) delete playerList_->takeItem(row);
         }
     }
+
     void togglePlayerList() {
         if (!playerListDock_) return;
         playerListDock_->setVisible(!playerListDock_->isVisible());
+        if (playerListDock_->isVisible()) playerListDock_->raise();
+        if (viewport_) viewport_->setFocus(Qt::ShortcutFocusReason);
     }
+
     void showBackpack() {
-        QStringList tools;
-        for (const auto& instance : document_.instances)
-            if (instance.class_name == "Tool" || instance.class_name == "HopperBin") tools << QString::fromStdString(instance.name);
-        QMessageBox::information(this, QStringLiteral("Backpack"), tools.isEmpty() ? QStringLiteral("Your backpack is empty.") : tools.join(QStringLiteral("\n")));
+        const QStringList tools = coreBackpackEntries(document_);
+        QMessageBox::information(this, QStringLiteral("Backpack"),
+            tools.isEmpty() ? QStringLiteral("Your backpack is empty. Tools placed in StarterPack, StarterGear or the local Player's Backpack will appear here.")
+                            : tools.join(QStringLiteral("\n")));
+        if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
     }
-    void requestCharacterReset() {
-        if (!networkClient_ || !serverAuthenticated_) { viewport_->setFocus(); return; }
-        QJsonObject command; command.insert(QStringLiteral("type"), QStringLiteral("reset_character"));
-        networkClient_->send_on_channel(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString(), altoria::NetworkChannel::Control, true);
-        viewport_->setFocus();
+
+    void requestCharacterAction(const QString& action) {
+        if (!networkClient_ || !networkConnected_ || !serverAuthenticated_) {
+            statusBar()->showMessage(QStringLiteral("You must be connected to the game server to do that."), 4500);
+            if (viewport_) viewport_->setFocus();
+            return;
+        }
+        QJsonObject command;
+        command.insert(QStringLiteral("type"), action);
+        networkClient_->send_on_channel(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString(),
+                                        altoria::NetworkChannel::Control, true);
+        if (viewport_) viewport_->setFocus();
     }
+
     void toggleEscapeMenu() {
-        if (escapeMenu_ && escapeMenu_->isVisible()) { escapeMenu_->hide(); viewport_->setFocus(); return; }
+        if (escapeMenu_ && escapeMenu_->isVisible()) {
+            escapeMenu_->hide();
+            if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+            return;
+        }
+        if (viewport_) viewport_->clearInput();
         if (!escapeMenu_) {
-            escapeMenu_ = new QDialog(this); escapeMenu_->setWindowTitle(QStringLiteral("Game Menu"));
+            escapeMenu_ = new QDialog(this);
+            escapeMenu_->setWindowTitle(QStringLiteral("Game Menu"));
+            escapeMenu_->setModal(false);
             auto* layout = new QVBoxLayout(escapeMenu_);
+            auto* resume = new QPushButton(QStringLiteral("Resume game"), escapeMenu_);
             auto* players = new QPushButton(QStringLiteral("Player list"), escapeMenu_);
             auto* settings = new QPushButton(QStringLiteral("In-game settings"), escapeMenu_);
             auto* controls = new QPushButton(QStringLiteral("CoreControls · Help"), escapeMenu_);
@@ -686,40 +876,110 @@ private:
             auto* reset = new QPushButton(QStringLiteral("Reset character"), escapeMenu_);
             auto* respawn = new QPushButton(QStringLiteral("Respawn"), escapeMenu_);
             auto* exit = new QPushButton(QStringLiteral("Exit game"), escapeMenu_);
-            for (auto* b : {players, settings, controls, report, reset, respawn, exit}) layout->addWidget(b);
-            connect(players, &QPushButton::clicked, this, [this] { togglePlayerList(); });
+            for (auto* b : {resume, players, settings, controls, report, reset, respawn, exit}) layout->addWidget(b);
+            connect(resume, &QPushButton::clicked, this, [this] {
+                if (escapeMenu_) escapeMenu_->hide();
+                if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+            });
+            connect(players, &QPushButton::clicked, this, [this] {
+                if (escapeMenu_) escapeMenu_->hide();
+                if (playerListDock_) { playerListDock_->show(); playerListDock_->raise(); }
+                if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+            });
             connect(settings, &QPushButton::clicked, this, [this] { showGameSettings(); });
-            connect(controls, &QPushButton::clicked, this, [this] { QMessageBox::information(this, QStringLiteral("CoreControls"), QStringLiteral("WASD: move\nSpace: jump\nShift: sprint\nRight mouse: orbit camera\nMouse wheel: zoom\nTab: player list\nEsc: game menu")); });
+            connect(controls, &QPushButton::clicked, this, [this] {
+                QMessageBox::information(this, QStringLiteral("CoreControls"),
+                    QStringLiteral("WASD: move\nSpace: jump\nShift: sprint\nRight mouse: orbit camera\nMouse wheel: zoom\nTab: player list\nEsc: game menu"));
+                if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+            });
             connect(report, &QPushButton::clicked, this, [this] { reportPlayer(); });
-            connect(reset, &QPushButton::clicked, this, [this] { requestCharacterReset(); });
-            connect(respawn, &QPushButton::clicked, this, [this] { requestCharacterReset(); });
+            connect(reset, &QPushButton::clicked, this, [this] {
+                if (escapeMenu_) escapeMenu_->hide();
+                requestCharacterAction(QStringLiteral("reset_character"));
+            });
+            connect(respawn, &QPushButton::clicked, this, [this] {
+                if (escapeMenu_) escapeMenu_->hide();
+                requestCharacterAction(QStringLiteral("respawn"));
+            });
             connect(exit, &QPushButton::clicked, this, [this] { close(); });
+            auto* menuEscape = new QShortcut(QKeySequence(Qt::Key_Escape), escapeMenu_);
+            menuEscape->setContext(Qt::WidgetWithChildrenShortcut);
+            connect(menuEscape, &QShortcut::activated, this, [this] {
+                if (escapeMenu_) escapeMenu_->hide();
+                if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+            });
+            auto* menuPlayers = new QShortcut(QKeySequence(Qt::Key_Tab), escapeMenu_);
+            menuPlayers->setContext(Qt::WidgetWithChildrenShortcut);
+            connect(menuPlayers, &QShortcut::activated, this, [this] {
+                if (escapeMenu_) escapeMenu_->hide();
+                if (playerListDock_) { playerListDock_->show(); playerListDock_->raise(); }
+                if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+            });
         }
-        escapeMenu_->show(); escapeMenu_->raise();
+        escapeMenu_->show();
+        escapeMenu_->raise();
     }
+
     void showGameSettings() {
-        QDialog dialog(this); dialog.setWindowTitle(QStringLiteral("In-game settings")); auto* layout = new QVBoxLayout(&dialog);
-        QCheckBox* showChat = new QCheckBox(QStringLiteral("Show in-game chat panel"), &dialog); showChat->setChecked(chatDock_ && chatDock_->isVisible());
-        QCheckBox* showPlayers = new QCheckBox(QStringLiteral("Show player list"), &dialog); showPlayers->setChecked(playerListDock_ && playerListDock_->isVisible());
-        layout->addWidget(showChat); layout->addWidget(showPlayers);
-        auto* apply = new QPushButton(QStringLiteral("Apply"), &dialog); layout->addWidget(apply);
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("In-game settings"));
+        auto* layout = new QVBoxLayout(&dialog);
+        QCheckBox* showChat = new QCheckBox(QStringLiteral("Show in-game chat panel"), &dialog);
+        showChat->setChecked(chatDock_ && chatDock_->isVisible());
+        QCheckBox* showPlayers = new QCheckBox(QStringLiteral("Show player list"), &dialog);
+        showPlayers->setChecked(playerListDock_ && playerListDock_->isVisible());
+        layout->addWidget(showChat);
+        layout->addWidget(showPlayers);
+        auto* apply = new QPushButton(QStringLiteral("Apply"), &dialog);
+        layout->addWidget(apply);
         connect(apply, &QPushButton::clicked, &dialog, &QDialog::accept);
         if (dialog.exec() == QDialog::Accepted) {
             if (playerListDock_) playerListDock_->setVisible(showPlayers->isChecked());
             if (chatDock_) chatDock_->setVisible(showChat->isChecked());
         }
+        if (escapeMenu_) escapeMenu_->raise();
     }
+
     void reportPlayer() {
-        if (!networkClient_ || !serverAuthenticated_ || !playerList_) return;
+        if (!networkClient_ || !networkConnected_ || !serverAuthenticated_ || !playerList_) {
+            QMessageBox::information(this, QStringLiteral("Report player"), QStringLiteral("Connect to a game server before reporting a player."));
+            return;
+        }
         QStringList candidates;
-        for (int i=0;i<playerList_->count();++i) if (!playerList_->item(i)->text().contains(QStringLiteral("You ·"))) candidates << playerList_->item(i)->text();
-        if (candidates.isEmpty()) { QMessageBox::information(this, QStringLiteral("Report player"), QStringLiteral("There are no other players in this server.")); return; }
-        bool ok=false; const QString target = QInputDialog::getItem(this, QStringLiteral("Report player"), QStringLiteral("Player"), candidates, 0, false, &ok); if (!ok) return;
-        QString reason = QInputDialog::getText(this, QStringLiteral("Report player"), QStringLiteral("Reason (max 512 UTF-8 bytes):"), QLineEdit::Normal, {}, &ok).trimmed(); if (!ok || reason.isEmpty()) return;
-        while (reason.toUtf8().size() > 512) reason.chop(1);
-        bool idOk=false; const qint64 id = target.section(' ', -1).toLongLong(&idOk); if (!idOk) return;
-        QJsonObject command; command.insert(QStringLiteral("type"), QStringLiteral("report_player")); command.insert(QStringLiteral("target_player_id"), double(id)); command.insert(QStringLiteral("reason"), reason);
-        networkClient_->send_on_channel(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString(), altoria::NetworkChannel::Control, true);
+        QList<qint64> candidateIds;
+        for (int i = 0; i < playerList_->count(); ++i) {
+            const QListWidgetItem* item = playerList_->item(i);
+            const qint64 id = item->data(Qt::UserRole).toLongLong();
+            if (id > 0 && id != localPlayerId_) {
+                candidates.push_back(item->text());
+                candidateIds.push_back(id);
+            }
+        }
+        if (candidates.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("Report player"), QStringLiteral("There are no other players in this server."));
+            return;
+        }
+        bool ok = false;
+        const QString target = QInputDialog::getItem(this, QStringLiteral("Report player"), QStringLiteral("Player"), candidates, 0, false, &ok);
+        if (!ok) return;
+        const int selected = candidates.indexOf(target);
+        if (selected < 0 || selected >= candidateIds.size()) return;
+        QString reason = QInputDialog::getText(this, QStringLiteral("Report player"),
+            QStringLiteral("Reason (max 512 UTF-8 bytes):"), QLineEdit::Normal, {}, &ok).trimmed();
+        if (!ok || reason.isEmpty()) return;
+        while (reason.toUtf8().size() > 512 && !reason.isEmpty()) {
+            int removeCount = 1;
+            if (reason.size() >= 2 && reason.at(reason.size() - 1).isLowSurrogate() &&
+                reason.at(reason.size() - 2).isHighSurrogate()) removeCount = 2;
+            reason.chop(removeCount);
+        }
+        QJsonObject command;
+        command.insert(QStringLiteral("type"), QStringLiteral("report_player"));
+        command.insert(QStringLiteral("target_player_id"), static_cast<double>(candidateIds[selected]));
+        command.insert(QStringLiteral("reason"), reason);
+        networkClient_->send_on_channel(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString(),
+                                        altoria::NetworkChannel::Control, true);
+        if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
     }
 
     void sendInGameChat() {

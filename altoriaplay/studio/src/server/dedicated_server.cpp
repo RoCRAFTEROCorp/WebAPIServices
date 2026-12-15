@@ -725,11 +725,17 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message, N
             std::to_string(peer) + ",\"body\":\"" + json_escape(body) + "\"}";
         network_->broadcast_on_channel(payload, NetworkChannel::Chat, true);
     } else if (type == "respawn" || type == "reset_character") {
+        if (channel != NetworkChannel::Control) { ++stats_.rejected_messages; return; }
         auto playerIt = players_.find(peer);
         if (playerIt == players_.end()) { ++stats_.rejected_messages; return; }
         playerIt->second.controller.respawn(spawn_x_, spawn_y_, spawn_z_);
-        network_->send(peer, "{\"type\":\"character_respawned\",\"health\":100}");
+        std::ostringstream respawned;
+        respawned << "{\"type\":\"character_respawned\",\"health\":"
+                  << playerIt->second.controller.health() << ",\"max_health\":"
+                  << playerIt->second.controller.max_health() << "}";
+        network_->send_on_channel(peer, respawned.str(), NetworkChannel::Control, true);
     } else if (type == "report_player") {
+        if (channel != NetworkChannel::Control) { ++stats_.rejected_messages; return; }
         const uint64_t target = json_u32_field(message, "target_player_id", 0);
         std::string reason = json_string_field(message, "reason");
         if (target == 0 || target == peer || reason.empty() || reason.size() > 512 || players_.find(target) == players_.end()) {
@@ -739,11 +745,23 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message, N
         }
         // Reports are acknowledged and retained in the dedicated server diagnostic log.
         for (char& ch : reason) if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
-        last_error_ = "Player report: reporter=" + std::to_string(peer) + ", target=" +
+        const std::string reportLine = "Player report: reporter=" + std::to_string(peer) + ", target=" +
             std::to_string(target) + ", reason=" + reason;
-        { std::ofstream reports("player_reports.log", std::ios::app);
-          if (reports) reports << last_error_ << '\n'; }
-        network_->send(peer, "{\"type\":\"report_result\",\"ok\":true}");
+        bool persisted = false;
+        {
+            std::ofstream reports("player_reports.log", std::ios::app);
+            if (reports) {
+                reports << reportLine << '\n';
+                reports.flush();
+                persisted = static_cast<bool>(reports);
+            }
+        }
+        if (persisted) {
+            network_->send_on_channel(peer, "{\"type\":\"report_result\",\"ok\":true}", NetworkChannel::Control, true);
+        } else {
+            ++stats_.rejected_messages;
+            network_->send_on_channel(peer, "{\"type\":\"report_result\",\"ok\":false,\"reason\":\"report_storage_failed\"}", NetworkChannel::Control, true);
+        }
     } else if (type == "ping") {
         network_->send_on_channel(peer, "{\"type\":\"pong\",\"tick\":" + std::to_string(stats_.ticks) + "}", NetworkChannel::Control, true);
     } else if (type == "snapshot") {

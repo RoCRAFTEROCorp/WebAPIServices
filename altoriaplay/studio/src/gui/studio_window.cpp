@@ -22,6 +22,8 @@
 #include <QActionGroup>
 #include <QColorDialog>
 #include <QKeySequence>
+#include <QShortcut>
+#include <QFocusEvent>
 #include <QLineEdit>
 #include <QLineF>
 #include <QLinearGradient>
@@ -162,6 +164,42 @@ QJsonValue apiResponseData(const QByteArray& body) {
 
 QStringList parseVector(const QString& value) {
     return value.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+}
+
+
+QStringList coreBackpackEntries(const ATDocument& document) {
+    std::unordered_map<std::string, const Instance*> byId;
+    byId.reserve(document.instances.size());
+    for (const auto& instance : document.instances) byId.emplace(instance.id, &instance);
+
+    QStringList entries;
+    for (const auto& instance : document.instances) {
+        if (instance.class_name != "Tool" && instance.class_name != "HopperBin") continue;
+        bool belongsToInventory = false;
+        std::string parentId = instance.parent_id;
+        for (int depth = 0; depth < 16 && !parentId.empty(); ++depth) {
+            const auto parentIt = byId.find(parentId);
+            if (parentIt == byId.end()) break;
+            const auto& parent = *parentIt->second;
+            if (parent.name == "StarterPack") {
+                belongsToInventory = true;
+                break;
+            }
+            const auto localPlayer = parent.properties.find("local_player");
+            if (parent.class_name == "Player" && localPlayer != parent.properties.end() && localPlayer->second == "true") {
+                belongsToInventory = true;
+                break;
+            }
+            parentId = parent.parent_id;
+        }
+        if (belongsToInventory) {
+            const QString name = qstr(instance.name).trimmed();
+            if (!name.isEmpty()) entries.push_back(name);
+        }
+    }
+    entries.removeDuplicates();
+    entries.sort(Qt::CaseInsensitive);
+    return entries;
 }
 
 } // namespace
@@ -637,7 +675,7 @@ void main() {
         else if (event->key() == Qt::Key_4) setTool(Tool::Scale);
         else if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
                  event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
-                 event->key() == Qt::Key_Space || event->key() == Qt::Key_H || event->key() == Qt::Key_R) {
+                 event->key() == Qt::Key_Space || event->key() == Qt::Key_Shift || event->key() == Qt::Key_H || event->key() == Qt::Key_R) {
             if (!event->isAutoRepeat() && onPlayKeyChanged) onPlayKeyChanged(event->key(), true);
             event->accept();
         } else QOpenGLWidget::keyPressEvent(event);
@@ -647,11 +685,21 @@ void main() {
         if (cameraMoveKeys_.remove(event->key())) { event->accept(); return; }
         if (event->key() == Qt::Key_W || event->key() == Qt::Key_A ||
             event->key() == Qt::Key_S || event->key() == Qt::Key_D ||
-            event->key() == Qt::Key_Space || event->key() == Qt::Key_H ||
+            event->key() == Qt::Key_Space || event->key() == Qt::Key_Shift || event->key() == Qt::Key_H ||
             event->key() == Qt::Key_R) {
             if (onPlayKeyChanged) onPlayKeyChanged(event->key(), false);
             event->accept();
         } else QOpenGLWidget::keyReleaseEvent(event);
+    }
+
+    void focusOutEvent(QFocusEvent* event) override {
+        cameraMoveKeys_.clear();
+        if (onPlayKeyChanged) {
+            for (const int key : {Qt::Key_W, Qt::Key_A, Qt::Key_S, Qt::Key_D,
+                                  Qt::Key_Space, Qt::Key_Shift, Qt::Key_H, Qt::Key_R})
+                onPlayKeyChanged(key, false);
+        }
+        QOpenGLWidget::focusOutEvent(event);
     }
 
 private:
@@ -1121,6 +1169,19 @@ void StudioWindow::buildUi() {
     viewport_ = new SceneViewport(this);
     viewport_->setDocument(&document_);
     setCentralWidget(viewport_);
+
+    auto* corePlayerListShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), this);
+    corePlayerListShortcut->setContext(Qt::WindowShortcut);
+    connect(corePlayerListShortcut, &QShortcut::activated, this, [this]() {
+        if (!playing_ || QApplication::activeModalWidget() || (coreEscapeDialog_ && coreEscapeDialog_->isVisible())) return;
+        toggleCorePlayerList();
+    });
+    auto* coreEscapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    coreEscapeShortcut->setContext(Qt::WindowShortcut);
+    connect(coreEscapeShortcut, &QShortcut::activated, this, [this]() {
+        if (!playing_ || QApplication::activeModalWidget()) return;
+        toggleCoreEscapeMenu();
+    });
     viewport_->onMultiSelectionChanged = [this](const std::vector<std::string>& ids) {
         selectedIds_.clear();
         selectedIds_.insert(ids.begin(), ids.end());
@@ -1153,47 +1214,27 @@ void StudioWindow::buildUi() {
     };
     viewport_->onPlayKeyChanged = [this](int key, bool pressed) {
         if (!playing_) return;
-        if (key == Qt::Key_Tab && pressed) {
-            if (corePlayersDock_) corePlayersDock_->setVisible(!corePlayersDock_->isVisible());
-            return;
-        }
-        if (key == Qt::Key_Escape && pressed) {
-            if (!coreEscapeDialog_) {
-                coreEscapeDialog_ = new QDialog(this); coreEscapeDialog_->setWindowTitle("Playtest menu");
-                auto* menuLayout = new QVBoxLayout(coreEscapeDialog_);
-                auto* playerList = new QPushButton("Player list", coreEscapeDialog_);
-                auto* controls = new QPushButton("CoreControls — Help", coreEscapeDialog_);
-                auto* settings = new QPushButton("In-game settings", coreEscapeDialog_);
-                auto* reset = new QPushButton("Reset character", coreEscapeDialog_);
-                auto* report = new QPushButton("Report player", coreEscapeDialog_);
-                auto* exit = new QPushButton("Stop playtest", coreEscapeDialog_);
-                for (auto* button : {playerList, controls, settings, reset, report, exit}) menuLayout->addWidget(button);
-                connect(playerList, &QPushButton::clicked, this, [this] { if (corePlayersDock_) corePlayersDock_->show(); });
-                connect(controls, &QPushButton::clicked, this, [this] { QMessageBox::information(this, "CoreControls", "WASD: move\nSpace: jump\nShift: sprint\nH: debug damage\nR: respawn\nTab: player list\nEsc: menu"); });
-                connect(settings, &QPushButton::clicked, this, [this] {
-                    QDialog dialog(this); dialog.setWindowTitle("Playtest settings"); auto* layout = new QVBoxLayout(&dialog);
-                    auto* hud = new QCheckBox("Show CoreGUI health and backpack", &dialog); hud->setChecked(coreGuiDock_ && coreGuiDock_->isVisible());
-                    auto* players = new QCheckBox("Show player list", &dialog); players->setChecked(corePlayersDock_ && corePlayersDock_->isVisible());
-                    layout->addWidget(hud); layout->addWidget(players); auto* apply = new QPushButton("Apply", &dialog); layout->addWidget(apply);
-                    connect(apply, &QPushButton::clicked, &dialog, &QDialog::accept);
-                    if (dialog.exec() == QDialog::Accepted) { if (coreGuiDock_) coreGuiDock_->setVisible(hud->isChecked()); if (corePlayersDock_) corePlayersDock_->setVisible(players->isChecked()); }
-                });
-                connect(reset, &QPushButton::clicked, this, [this] { for (auto& pair : playCharacters_) pair.second.respawn(0.0f, 3.2f, 0.0f); appendOutput("Playtest character reset from CoreGUI."); });
-                connect(report, &QPushButton::clicked, this, [this] { QMessageBox::information(this, "Report player", "The Studio Playtest is a local single-player simulation and has no remote player to report. Use this feature in a multiplayer Player session."); });
-                connect(exit, &QPushButton::clicked, this, [this] { coreEscapeDialog_->hide(); stopPlay(); });
-            }
-            coreEscapeDialog_->show(); coreEscapeDialog_->raise(); return;
-        }
         if (key == Qt::Key_H && pressed) {
-            for (auto& pair : playCharacters_) pair.second.take_damage(25.0f);
-            if (coreHealthBar_ && !playCharacters_.empty()) coreHealthBar_->setValue(qBound(0, qRound(playCharacters_.begin()->second.health()), 100));
-            appendOutput("Debug damage applied to the playtest character (H: 25 damage).");
+            auto controllerIt = playCharacters_.end();
+            for (const auto& player : document_.instances) {
+                if (player.class_name != "Player") continue;
+                const auto local = player.properties.find("local_player");
+                const auto character = player.properties.find("character_id");
+                if (local != player.properties.end() && local->second == "true" && character != player.properties.end()) {
+                    controllerIt = playCharacters_.find(character->second);
+                    break;
+                }
+            }
+            if (controllerIt == playCharacters_.end() && !playCharacters_.empty()) controllerIt = playCharacters_.begin();
+            if (controllerIt != playCharacters_.end()) {
+                controllerIt->second.take_damage(25.0f);
+                refreshCoreHealth();
+                appendOutput("Debug damage applied to the local playtest character (H: 25 damage).");
+            }
             return;
         }
         if (key == Qt::Key_R && pressed) {
-            for (auto& pair : playCharacters_) pair.second.respawn(0.0f, 3.2f, 0.0f);
-            if (coreHealthBar_) coreHealthBar_->setValue(100);
-            appendOutput("Playtest character respawned at the default spawn point.");
+            resetCoreCharacter();
             return;
         }
         if (pressed) pressedPlayKeys_.insert(key);
@@ -2019,7 +2060,13 @@ void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, boo
             if (candidate.class_name == "Model" && source != candidate.properties.end())
                 oldAvatars.push_back(candidate.id);
         }
-        for (const auto& oldId : oldAvatars) remove_instance_tree(document_, oldId);
+        for (const auto& oldId : oldAvatars) {
+            playCharacters_.erase(oldId);
+            playAnimationClock_.erase(oldId);
+            playGroundHeights_.erase(oldId);
+            playCharacterRestPose_.erase(oldId);
+            remove_instance_tree(document_, oldId);
+        }
     }
     const qint64 userId = static_cast<qint64>(appearance.value("user_id").toDouble(0));
     const QString modelName = userId > 0 ? QString("PlayerAvatar_%1").arg(userId) : QString("BasicR15Avatar");
@@ -2126,6 +2173,9 @@ void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, boo
         } else {
             limb.properties["color"] = utf8(torsoColor);
         }
+        const auto initialColor = limb.properties.find("color");
+        if (initialColor != limb.properties.end())
+            limb.properties["core_original_color"] = initialColor->second;
         if (!add_instance(document_, std::move(limb), modelId, error)) {
             remove_instance_tree(document_, modelId);
             QMessageBox::warning(this, "Avatar", qstr(error));
@@ -2206,9 +2256,24 @@ void StudioWindow::insertAvatarFromAppearance(const QJsonObject& appearance, boo
             break;
         }
         controller.configure(walkSpeed, jumpPower, maxHealth);
-        controller.set_position(0.0f, 3.2f, 0.0f);
+        float spawnX = 0.0f, spawnY = 3.2f, spawnZ = 0.0f;
+        for (const auto& spawn : document_.instances) {
+            if (spawn.class_name != "SpawnLocation") continue;
+            spawnX = spawn.transform[12];
+            spawnY = spawn.transform[13] + 0.5f;
+            spawnZ = spawn.transform[14];
+            const auto size = spawn.properties.find("size");
+            if (size != spawn.properties.end()) {
+                const QStringList dimensions = parseVector(qstr(size->second));
+                if (dimensions.size() >= 2)
+                    spawnY = spawn.transform[13] + std::max(0.1f, std::abs(dimensions[1].toFloat()) * 0.5f);
+            }
+            break;
+        }
+        controller.set_position(spawnX, spawnY, spawnZ);
         playCharacters_[modelId] = controller;
         playAnimationClock_[modelId] = 0.0f;
+        playGroundHeights_[modelId] = spawnY;
     }
 
     if (runtimeSpawn) {
@@ -2697,6 +2762,168 @@ void StudioWindow::chooseMaterial() {
     appendOutput("Applied custom material color to " + qstr(instance->name));
 }
 
+void StudioWindow::toggleCorePlayerList() {
+    if (!playing_ || !corePlayersDock_) return;
+    corePlayersDock_->setVisible(!corePlayersDock_->isVisible());
+    if (corePlayersDock_->isVisible()) corePlayersDock_->raise();
+    if (viewport_) viewport_->setFocus(Qt::ShortcutFocusReason);
+}
+
+void StudioWindow::toggleCoreEscapeMenu() {
+    if (!playing_) return;
+    pressedPlayKeys_.clear();
+    if (coreEscapeDialog_ && coreEscapeDialog_->isVisible()) {
+        coreEscapeDialog_->hide();
+        if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+        return;
+    }
+    if (!coreEscapeDialog_) {
+        coreEscapeDialog_ = new QDialog(this);
+        coreEscapeDialog_->setWindowTitle("Playtest menu");
+        coreEscapeDialog_->setModal(false);
+        auto* menuLayout = new QVBoxLayout(coreEscapeDialog_);
+        auto* resume = new QPushButton("Resume playtest", coreEscapeDialog_);
+        auto* playerList = new QPushButton("Player list", coreEscapeDialog_);
+        auto* controls = new QPushButton("CoreControls — Help", coreEscapeDialog_);
+        auto* settings = new QPushButton("In-game settings", coreEscapeDialog_);
+        auto* reset = new QPushButton("Reset character", coreEscapeDialog_);
+        auto* respawn = new QPushButton("Respawn", coreEscapeDialog_);
+        auto* report = new QPushButton("Report player", coreEscapeDialog_);
+        auto* exit = new QPushButton("Stop playtest", coreEscapeDialog_);
+        for (auto* button : {resume, playerList, controls, settings, reset, respawn, report, exit})
+            menuLayout->addWidget(button);
+        connect(resume, &QPushButton::clicked, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            pressedPlayKeys_.clear();
+            if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+        });
+        connect(playerList, &QPushButton::clicked, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            if (corePlayersDock_) { corePlayersDock_->show(); corePlayersDock_->raise(); }
+            if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+        });
+        connect(controls, &QPushButton::clicked, this, [this] {
+            QMessageBox::information(this, "CoreControls",
+                "WASD: move\nSpace: jump\nShift: sprint\nH: debug damage (Studio only)\nR: respawn\nTab: player list\nEsc: game menu");
+            if (coreEscapeDialog_) coreEscapeDialog_->raise();
+        });
+        connect(settings, &QPushButton::clicked, this, [this] {
+            QDialog dialog(this);
+            dialog.setWindowTitle("Playtest settings");
+            auto* layout = new QVBoxLayout(&dialog);
+            auto* hud = new QCheckBox("Show CoreGUI health and backpack", &dialog);
+            hud->setChecked(coreGuiDock_ && coreGuiDock_->isVisible());
+            auto* players = new QCheckBox("Show player list", &dialog);
+            players->setChecked(corePlayersDock_ && corePlayersDock_->isVisible());
+            layout->addWidget(hud);
+            layout->addWidget(players);
+            auto* apply = new QPushButton("Apply", &dialog);
+            layout->addWidget(apply);
+            connect(apply, &QPushButton::clicked, &dialog, &QDialog::accept);
+            if (dialog.exec() == QDialog::Accepted) {
+                if (coreGuiDock_) coreGuiDock_->setVisible(hud->isChecked());
+                if (corePlayersDock_) corePlayersDock_->setVisible(players->isChecked());
+            }
+            if (coreEscapeDialog_) coreEscapeDialog_->raise();
+        });
+        connect(reset, &QPushButton::clicked, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            resetCoreCharacter();
+        });
+        connect(respawn, &QPushButton::clicked, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            resetCoreCharacter();
+        });
+        connect(report, &QPushButton::clicked, this, [this] {
+            QMessageBox::information(this, "Report player",
+                "This Studio Playtest is a local single-player simulation. There is no remote player to report.");
+            if (coreEscapeDialog_) coreEscapeDialog_->raise();
+        });
+        connect(exit, &QPushButton::clicked, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            stopPlay();
+        });
+        auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), coreEscapeDialog_);
+        escapeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(escapeShortcut, &QShortcut::activated, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            pressedPlayKeys_.clear();
+            if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+        });
+        auto* playerListShortcut = new QShortcut(QKeySequence(Qt::Key_Tab), coreEscapeDialog_);
+        playerListShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(playerListShortcut, &QShortcut::activated, this, [this] {
+            if (coreEscapeDialog_) coreEscapeDialog_->hide();
+            if (corePlayersDock_) { corePlayersDock_->show(); corePlayersDock_->raise(); }
+            pressedPlayKeys_.clear();
+            if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+        });
+    }
+    coreEscapeDialog_->show();
+    coreEscapeDialog_->raise();
+}
+
+void StudioWindow::resetCoreCharacter() {
+    if (!playing_ || playCharacters_.empty()) return;
+    auto controllerIt = playCharacters_.end();
+    for (const auto& player : document_.instances) {
+        if (player.class_name != "Player") continue;
+        const auto local = player.properties.find("local_player");
+        const auto character = player.properties.find("character_id");
+        if (local != player.properties.end() && local->second == "true" && character != player.properties.end()) {
+            controllerIt = playCharacters_.find(character->second);
+            break;
+        }
+    }
+    if (controllerIt == playCharacters_.end()) controllerIt = playCharacters_.begin();
+    float spawnX = 0.0f, spawnY = 3.2f, spawnZ = 0.0f;
+    for (const auto& instance : document_.instances) {
+        if (instance.class_name != "SpawnLocation") continue;
+        spawnX = instance.transform[12];
+        spawnY = instance.transform[13] + 0.5f;
+        spawnZ = instance.transform[14];
+        const auto size = instance.properties.find("size");
+        if (size != instance.properties.end()) {
+            const QStringList dimensions = parseVector(qstr(size->second));
+            if (dimensions.size() >= 2) spawnY = instance.transform[13] + std::max(0.1f, std::abs(dimensions[1].toFloat()) * 0.5f);
+        }
+        break;
+    }
+    controllerIt->second.respawn(spawnX, spawnY, spawnZ);
+    playGroundHeights_[controllerIt->first] = spawnY;
+    pressedPlayKeys_.clear();
+    refreshCoreHealth();
+    appendOutput("Local Playtest character respawned at the active spawn location.");
+    if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
+}
+
+void StudioWindow::refreshCoreHealth() {
+    if (!coreHealthBar_) return;
+    auto controllerIt = playCharacters_.end();
+    for (const auto& player : document_.instances) {
+        if (player.class_name != "Player") continue;
+        const auto local = player.properties.find("local_player");
+        const auto character = player.properties.find("character_id");
+        if (local != player.properties.end() && local->second == "true" && character != player.properties.end()) {
+            controllerIt = playCharacters_.find(character->second);
+            break;
+        }
+    }
+    if (controllerIt == playCharacters_.end() && !playCharacters_.empty()) controllerIt = playCharacters_.begin();
+    if (controllerIt == playCharacters_.end()) {
+        coreHealthBar_->setRange(0, 100);
+        coreHealthBar_->setValue(0);
+        coreHealthBar_->setFormat("Health unavailable");
+        return;
+    }
+    const auto& character = controllerIt->second;
+    const int maximum = qBound(1, qRound(character.max_health()), 100000);
+    const int current = qBound(0, qRound(character.health()), maximum);
+    coreHealthBar_->setRange(0, maximum);
+    coreHealthBar_->setValue(current);
+    coreHealthBar_->setFormat(QString("Health %1 / %2").arg(current).arg(maximum));
+}
+
 void StudioWindow::startPlay() {
     if (playing_) return;
     // Capture the edit-time document first. Script changes and physics results are
@@ -2746,7 +2973,7 @@ void StudioWindow::startPlay() {
         return;
     }
     playBodies_.clear();
-    playCharacters_.clear(); playAnimationClock_.clear(); playCharacterRestPose_.clear();
+    playCharacters_.clear(); playAnimationClock_.clear(); playGroundHeights_.clear(); playCharacterRestPose_.clear();
     for (const auto& instance : document_.instances) {
         if (instance.class_name != "Part" && instance.class_name != "MeshPart" && instance.class_name != "SpawnLocation") continue;
         // The current R15 placeholder rig is a visual assembly; do not let its
@@ -2774,20 +3001,73 @@ void StudioWindow::startPlay() {
     if (!coreGuiDock_) {
         coreGuiDock_ = new QDockWidget("CoreGUI · Playtest", this);
         coreGuiDock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
-        auto* panel = new QWidget(coreGuiDock_); auto* layout = new QVBoxLayout(panel);
-        layout->addWidget(new QLabel("LocalPlayer", panel));
-        coreHealthBar_ = new QProgressBar(panel); coreHealthBar_->setRange(0,100); coreHealthBar_->setValue(100);
+        auto* panel = new QWidget(coreGuiDock_);
+        auto* layout = new QVBoxLayout(panel);
+        coreUserLabel_ = new QLabel("LocalPlayer", panel);
+        coreUserLabel_->setObjectName("CoreGuiUserLabel");
+        layout->addWidget(coreUserLabel_);
+        coreHealthBar_ = new QProgressBar(panel);
+        coreHealthBar_->setRange(0, 100);
+        coreHealthBar_->setValue(100);
+        coreHealthBar_->setFormat("Health %v / %m");
         layout->addWidget(coreHealthBar_);
-        auto* backpack = new QPushButton("Backpack", panel); layout->addWidget(backpack);
+        auto* backpack = new QPushButton("Backpack", panel);
+        layout->addWidget(backpack);
         connect(backpack, &QPushButton::clicked, this, [this] {
-            QStringList items; for (const auto& instance : document_.instances) if (instance.class_name == "Tool" || instance.class_name == "HopperBin") items << qstr(instance.name);
-            QMessageBox::information(this, "Backpack", items.isEmpty() ? "Your backpack is empty." : items.join("\n"));
+            const QStringList items = coreBackpackEntries(document_);
+            QMessageBox::information(this, "Backpack",
+                items.isEmpty() ? "Your backpack is empty. Tools under StarterPack, StarterGear or the local Player's Backpack appear here."
+                                : items.join("\n"));
+            if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
         });
-        coreGuiDock_->setWidget(panel); addDockWidget(Qt::TopDockWidgetArea, coreGuiDock_); coreGuiDock_->show();
-        corePlayersDock_ = new QDockWidget("Players (Tab)", this); corePlayersList_ = new QListWidget(corePlayersDock_);
-        corePlayersDock_->setWidget(corePlayersList_); addDockWidget(Qt::RightDockWidgetArea, corePlayersDock_); corePlayersDock_->hide();
-    } else { coreGuiDock_->show(); }
-    if (corePlayersList_) { corePlayersList_->clear(); corePlayersList_->addItem("You · LocalPlayer"); }
+        coreGuiDock_->setWidget(panel);
+        addDockWidget(Qt::TopDockWidgetArea, coreGuiDock_);
+        corePlayersDock_ = new QDockWidget("Players (Tab)", this);
+        corePlayersList_ = new QListWidget(corePlayersDock_);
+        corePlayersDock_->setWidget(corePlayersList_);
+        addDockWidget(Qt::RightDockWidgetArea, corePlayersDock_);
+        corePlayersDock_->hide();
+    } else {
+        coreGuiDock_->show();
+    }
+    if (coreUserLabel_) coreUserLabel_->setText("LocalPlayer");
+    if (coreHealthBar_) { coreHealthBar_->setRange(0, 100); coreHealthBar_->setValue(100); }
+    if (corePlayersList_) {
+        corePlayersList_->clear();
+        auto* localItem = new QListWidgetItem("You · LocalPlayer", corePlayersList_);
+        localItem->setData(Qt::UserRole, QStringLiteral("local"));
+    }
+
+    // Refresh the account identity for the in-game CoreGUI without prompting for login.
+    if (platform_ && platform_->isAuthenticated()) {
+        if (QNetworkReply* reply = platform_->getCurrentUser()) {
+            connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+                const QByteArray body = reply->readAll();
+                const QString error = replyError(reply, body);
+                const QJsonValue data = apiResponseData(body);
+                reply->deleteLater();
+                if (!playing_ || !error.isEmpty() || !data.isObject()) return;
+                const QJsonObject user = data.toObject();
+                QString displayName = user.value("display_name").toString().trimmed();
+                if (displayName.isEmpty()) displayName = user.value("username").toString().trimmed();
+                if (displayName.isEmpty()) return;
+                qint64 accountId = user.value("id").toVariant().toLongLong();
+                if (accountId <= 0) accountId = user.value("user_id").toVariant().toLongLong();
+                for (auto& instance : document_.instances) {
+                    if (instance.class_name != "Player") continue;
+                    const auto local = instance.properties.find("local_player");
+                    if (local == instance.properties.end() || local->second != "true") continue;
+                    instance.properties["display_name"] = utf8(displayName);
+                    if (accountId > 0) instance.properties["user_id"] = std::to_string(accountId);
+                    instance.properties_json.clear();
+                    break;
+                }
+                if (coreUserLabel_) coreUserLabel_->setText(QString("LocalPlayer · %1").arg(displayName));
+                if (corePlayersList_ && corePlayersList_->count() > 0)
+                    corePlayersList_->item(0)->setText(QString("You · %1").arg(displayName));
+            });
+        }
+    }
     pressedPlayKeys_.clear();
     playVerticalVelocity_.clear();
 
@@ -2858,10 +3138,7 @@ void StudioWindow::startPlay() {
 
 void StudioWindow::stepPlay() {
     if (!playing_ || !physicsWorld_) return;
-    if (coreHealthBar_ && !playCharacters_.empty()) {
-        const auto& character = playCharacters_.begin()->second;
-        coreHealthBar_->setValue(qBound(0, qRound(character.health()), 100));
-    }
+    refreshCoreHealth();
     constexpr float dt = 1.0f / 60.0f;
     physicsWorld_->step(dt);
     for (const auto& entry : playBodies_) {
@@ -2873,18 +3150,20 @@ void StudioWindow::stepPlay() {
         instance->transform[14] = transform.position.z;
     }
 
-    constexpr float groundRootY = 3.2f;
     for (const auto& humanoid : document_.instances) {
         if (humanoid.class_name != "Humanoid" || humanoid.parent_id.empty()) continue;
         auto controllerIt = playCharacters_.find(humanoid.parent_id);
         if (controllerIt == playCharacters_.end()) continue;
         auto& controller = controllerIt->second;
+        const auto groundIt = playGroundHeights_.find(humanoid.parent_id);
+        const float groundRootY = groundIt != playGroundHeights_.end() ? groundIt->second : 3.2f;
         engine::CharacterInput input;
         if (pressedPlayKeys_.count(Qt::Key_A)) input.move_x -= 1.0f;
         if (pressedPlayKeys_.count(Qt::Key_D)) input.move_x += 1.0f;
         if (pressedPlayKeys_.count(Qt::Key_W)) input.move_z -= 1.0f;
         if (pressedPlayKeys_.count(Qt::Key_S)) input.move_z += 1.0f;
         input.jump = pressedPlayKeys_.count(Qt::Key_Space) != 0;
+        input.sprint = pressedPlayKeys_.count(Qt::Key_Shift) != 0;
         const auto before = controller.motion();
         controller.step(dt, input, groundRootY);
         const auto& motion = controller.motion();
@@ -2923,9 +3202,16 @@ void StudioWindow::stepPlay() {
             else if (partName->second == "RightUpperLeg" || partName->second == "RightLowerLeg") zOffset = swing * 0.7f;
             if (motion.state == engine::HumanoidState::Jumping) yOffset = 0.08f;
             bodyPart.transform[12] = motion.x + base->second[0];
-            bodyPart.transform[13] = motion.y + (base->second[1] - groundRootY) + yOffset;
+            // The authored R15 rest pose is based at Y=3.2. Keep that local
+            // offset independent of the actual SpawnLocation height.
+            bodyPart.transform[13] = motion.y + (base->second[1] - 3.2f) + yOffset;
             bodyPart.transform[14] = motion.z + base->second[2] + zOffset;
-            if (motion.state == engine::HumanoidState::Dead) bodyPart.properties["color"] = "#777777";
+            if (motion.state == engine::HumanoidState::Dead) {
+                bodyPart.properties["color"] = "#777777";
+            } else {
+                const auto originalColor = bodyPart.properties.find("core_original_color");
+                if (originalColor != bodyPart.properties.end()) bodyPart.properties["color"] = originalColor->second;
+            }
         }
         // Motor6D.Transform carries the same procedural pose for scripts/tools that inspect the rig.
         for (auto& joint : document_.instances) {
@@ -2990,13 +3276,16 @@ void StudioWindow::stopPlay() {
     if (coreGuiDock_) coreGuiDock_->hide();
     if (corePlayersDock_) corePlayersDock_->hide();
     if (coreEscapeDialog_) coreEscapeDialog_->hide();
+    pressedPlayKeys_.clear();
+    if (coreHealthBar_) { coreHealthBar_->setRange(0, 100); coreHealthBar_->setValue(100); }
+    if (coreUserLabel_) coreUserLabel_->setText("LocalPlayer · not playing");
     playTimer_->stop();
     if (physicsWorld_) physicsWorld_->shutdown();
     physicsWorld_.reset();
     playBodies_.clear();
     pressedPlayKeys_.clear();
     playVerticalVelocity_.clear();
-    playCharacters_.clear(); playAnimationClock_.clear(); playCharacterRestPose_.clear();
+    playCharacters_.clear(); playAnimationClock_.clear(); playGroundHeights_.clear(); playCharacterRestPose_.clear();
     serverLuauSession_.reset(); clientLuauSession_.reset();
     document_ = std::move(playSnapshot_);
     playing_ = false;

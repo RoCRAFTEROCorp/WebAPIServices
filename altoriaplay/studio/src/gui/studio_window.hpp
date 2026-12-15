@@ -31,6 +31,7 @@ class QSoundEffect;
 class QProgressBar;
 class QListWidget;
 class QDialog;
+class QLabel;
 
 namespace altoria::qt { class PlatformClient; }
 namespace altoria { class LuauPlaySession; }
@@ -115,6 +116,10 @@ private:
     void startPlay();
     void stopPlay();
     void stepPlay();
+    void toggleCorePlayerList();
+    void toggleCoreEscapeMenu();
+    void resetCoreCharacter();
+    void refreshCoreHealth();
     void saveLocalVersion();
     void autoSaveNow();
     void updateOnlineGameDetails();
@@ -154,6 +159,7 @@ private:
     std::unique_ptr<altoria::LuauPlaySession> serverLuauSession_;
     std::unique_ptr<altoria::LuauPlaySession> clientLuauSession_;
     std::map<std::string, float> playAnimationClock_;
+    std::map<std::string, float> playGroundHeights_;
     std::map<std::string, std::map<std::string, std::array<float, 3>>> playCharacterRestPose_;
     std::map<std::string, float> playVerticalVelocity_;
     QTimer* playTimer_ = nullptr;
@@ -182,6 +188,7 @@ private:
     QDockWidget* corePlayersDock_ = nullptr;
     QListWidget* corePlayersList_ = nullptr;
     QProgressBar* coreHealthBar_ = nullptr;
+    QLabel* coreUserLabel_ = nullptr;
     QDialog* coreEscapeDialog_ = nullptr;
 };
 
