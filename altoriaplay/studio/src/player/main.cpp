@@ -1319,7 +1319,7 @@ private:
             QString info=QString("%1\n%2\nOwner ID: %3\nMembers: %4\n\n")
                 .arg(g.value("name").toString(),g.value("description").toString()).arg(g.value("owner_id").toVariant().toLongLong()).arg(members.size());
             for(const auto& v:members){auto m=v.toObject();info+=QString("%1 (@%2) — %3 [ID %4]\\n").arg(m.value("display_name").toString(),m.value("username").toString(),m.value("role").toString()).arg(m.value("user_id").toVariant().toLongLong());}
-            QStringList actions={"Invite friend","Edit group name/description","Set group icon/cover URLs","Change join policy / member cap","View roles","Create role","Edit role","Delete group role","Change member role","Remove member","Ban member","Unban member","Transfer ownership","Delete group"};
+            QStringList actions={"Invite friend","Edit group name/description","Upload/replace group icon and cover from files","Set group icon/cover URLs","Change join policy / member cap","View roles","Create role","Edit role","Delete group role","Change member role","Remove member","Ban member","Unban member","Transfer ownership","Delete group"};
             bool ok=false; auto action=QInputDialog::getItem(this,"Manage group",info+"\\nChoose an action:",actions,0,false,&ok);
             if(ok) groupManagementAction(id,g,action);
             reply->deleteLater();
@@ -1340,6 +1340,27 @@ private:
             auto* upload=platform_->uploadGroupImages("PATCH",base+"/settings",{{"name",n},{"description",d}},icon,cover);
             if(upload) connect(upload,&QNetworkReply::finished,this,[this,upload]{if(upload->error()!=QNetworkReply::NoError)showApiFailure("Group settings",upload);else statusBar()->showMessage("Group settings and images updated.",4000);upload->deleteLater();loadGroups();});
             else QMessageBox::warning(this,"Group settings","Could not open one of the selected image files.");
+        }
+        else if(action=="Upload/replace group icon and cover from files"){
+            const QString icon = QFileDialog::getOpenFileName(this, "Choose group icon (Cancel skips icon)", QString(),
+                "Images (*.png *.jpg *.jpeg *.gif *.webp);;All files (*.*)");
+            const QString cover = QFileDialog::getOpenFileName(this, "Choose group cover/banner (Cancel skips cover)", QString(),
+                "Images (*.png *.jpg *.jpeg *.gif *.webp);;All files (*.*)");
+            if (icon.isEmpty() && cover.isEmpty()) {
+                QMessageBox::information(this, "Group images", "No image was selected. The group was not changed.");
+                return;
+            }
+            auto* upload = platform_->uploadGroupImages("PATCH", base + "/settings", QJsonObject{}, icon, cover);
+            if (!upload) {
+                QMessageBox::warning(this, "Group images", "Could not open one of the selected image files.");
+                return;
+            }
+            connect(upload, &QNetworkReply::finished, this, [this, upload] {
+                if (upload->error() != QNetworkReply::NoError) showApiFailure("Upload group images", upload);
+                else statusBar()->showMessage("Group icon/cover uploaded successfully.", 4000);
+                upload->deleteLater();
+                loadGroups();
+            });
         }
         else if(action=="Set group icon/cover URLs"){
             const auto icon=QInputDialog::getText(this,"Group images","Icon URL (empty clears it):",QLineEdit::Normal,g.value("icon_url").toString(),&ok);if(!ok)return;
