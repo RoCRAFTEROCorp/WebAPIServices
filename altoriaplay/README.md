@@ -1671,7 +1671,11 @@ The HTTP API is served under `/altoriaplay-service/`. AltoriaPlay Studio connect
 | GET | `/altoriaplay-service/assets/{id}/download` | Download an accessible development asset |
 | GET | `/altoriaplay-service/catalog/{id}/asset` | Download a published catalog item (or an unpublished item as its creator) |
 
-Development asset upload accepts JSON with `name`, `description`, `asset_type`, `format`, `visibility` (`private` or `public`), and `data_b64`. The decoded payload is size-limited by `altoriaplay.catalog.max_asset_bytes` (maximum 50 MiB). Each development asset receives a SHA-256 digest. Private assets are visible only to their owner except when deliberately attached as a dependency to a published game. Paid catalog item downloads require the purchaser to own the item in their inventory; free published catalog items can be downloaded publicly.
+**Authentication is mandatory for every route in the development-assets, asset-version, upload-session, game-dependency, and catalog-asset-download sections.** Send `Authorization: Bearer <token>` with a valid logged-in account. Anonymous requests receive HTTP 401, including downloads of public assets and free published catalog items.
+
+`GET /assets` returns public development assets plus private assets owned by the authenticated account. A signed-in user can read or download a public development asset; a private development asset is readable only by its owner, except when the owner deliberately attaches it as a dependency to a published game. Metadata updates, deletion, version creation, and dependency replacement are owner-only. Each asset is stored with its owner account ID and SHA-256 digest.
+
+Development asset upload accepts JSON with `name`, `description`, `asset_type`, `format`, `visibility` (`private` or `public`), and `data_b64`. The decoded payload is size-limited by `altoriaplay.catalog.max_asset_bytes` (maximum 50 MiB). Paid catalog item downloads require the purchaser to own the item in their inventory. Free published catalog items are available to authenticated users only; unpublished catalog items are available to their creator only.
 
 ### Game dependencies
 
@@ -1681,7 +1685,7 @@ Development asset upload accepts JSON with `name`, `description`, `asset_type`, 
 | PUT | `/altoriaplay-service/games/{id}/assets` | Replace dependencies; body: `{"assets":[{"asset_id":42,"required":true}]}` |
 | GET | `/altoriaplay-service/games/{id}/assets/{asset_id}/download` | Download an asset attached to a published game (or by its owner before publication) |
 
-Only the game owner can change dependencies, and every attached development asset must belong to that owner. Deleting a referenced asset returns HTTP 409 until it is detached. Published-game dependency downloads are served through the game route, so a private development asset can be intentionally shipped with that game without making it generally public. Game visibility settings also apply to dependency listing and downloads.
+Every dependency listing and download requires a valid logged-in account. Only the game owner can change dependencies, and every attached development asset must belong to that owner. Unpublished game dependencies are visible only to the game owner. For published games, authenticated viewers must also pass the owner's game-visibility settings. Deleting a referenced asset returns HTTP 409 until it is detached. Published-game dependency downloads are served through the game route, so a private development asset can be intentionally shipped with that game without making it generally public or exposing it through the standalone asset-download route.
 
 ### Engine file formats
 

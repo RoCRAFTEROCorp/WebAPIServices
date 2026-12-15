@@ -167,13 +167,14 @@ func CreateDevelopmentAsset(st *store.Store, am *auth.Manager, maxBytes int64) h
 
 func ListDevelopmentAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, authenticated := authUserID(st, am, r)
-		rows, err := st.DB.Query(`SELECT id,owner_id,name,description,asset_type,format,sha256,visibility,created_at,updated_at FROM development_assets WHERE visibility='public' OR owner_id=? ORDER BY updated_at DESC LIMIT 200`, func() int64 {
-			if authenticated {
-				return uid
-			}
-			return -1
-		}())
+		// Development asset discovery is account-scoped: callers must have a
+		// valid session. Authenticated users can see public assets plus their
+		// own private assets, never another account's private assets.
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		rows, err := st.DB.Query(`SELECT id,owner_id,name,description,asset_type,format,sha256,visibility,created_at,updated_at FROM development_assets WHERE visibility='public' OR owner_id=? ORDER BY updated_at DESC LIMIT 200`, uid)
 		if err != nil {
 			errJSON(w, 500, "asset listing failed")
 			return
@@ -196,24 +197,12 @@ func ListDevelopmentAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	}
 }
 
-// authUserID is deliberately non-failing for public asset listings.
-func authUserID(st *store.Store, am *auth.Manager, r *http.Request) (int64, bool) {
-	if am == nil {
-		return 0, false
-	}
-	header := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(header) < 7 || !strings.EqualFold(header[:7], "Bearer ") {
-		return 0, false
-	}
-	uid, err := am.Resolve(st, strings.TrimSpace(header[7:]))
-	if err != nil || uid <= 0 {
-		return 0, false
-	}
-	return uid, true
-}
-
 func GetDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid asset id")
@@ -230,8 +219,7 @@ func GetDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, 500, "asset lookup failed")
 			return
 		}
-		uid, authd := authUserID(st, am, r)
-		if a.Visibility != "public" && (!authd || uid != a.OwnerID) {
+		if a.Visibility != "public" && uid != a.OwnerID {
 			errJSON(w, 404, "asset not found")
 			return
 		}
@@ -242,6 +230,10 @@ func GetDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func DownloadDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid asset id")
@@ -260,8 +252,7 @@ func DownloadDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFun
 			errJSON(w, 500, "asset download failed")
 			return
 		}
-		uid, authd := authUserID(st, am, r)
-		if visibility != "public" && (!authd || uid != owner) {
+		if visibility != "public" && uid != owner {
 			http.NotFound(w, r)
 			return
 		}
@@ -327,6 +318,20 @@ func DeleteDevelopmentAsset(st *store.Store, am *auth.Manager) http.HandlerFunc 
 			errJSON(w, 400, "invalid asset id")
 			return
 		}
+		// Confirm ownership before looking at dependency counts so callers
+		// cannot infer whether another account's asset is attached to a game.
+		var assetOwner int64
+		if err := st.DB.QueryRow(`SELECT owner_id FROM development_assets WHERE id=?`, id).Scan(&assetOwner); err == sql.ErrNoRows {
+			http.NotFound(w, r)
+			return
+		} else if err != nil {
+			errJSON(w, 500, "asset lookup failed")
+			return
+		}
+		if assetOwner != uid {
+			http.NotFound(w, r)
+			return
+		}
 		var refs int
 		if err := st.DB.QueryRow(`SELECT COUNT(*) FROM game_assets WHERE asset_id=?`, id).Scan(&refs); err != nil {
 			errJSON(w, 500, "dependency lookup failed")
@@ -360,28 +365,31 @@ type developmentAssetVersion struct {
 	CreatedAt     int64  `json:"created_at"`
 }
 
-func assetReadableBy(st *store.Store, am *auth.Manager, r *http.Request, assetID int64) (int64, bool, error) {
+func assetReadableBy(st *store.Store, viewerID, assetID int64) (bool, error) {
 	var owner int64
 	var visibility string
 	if err := st.DB.QueryRow(`SELECT owner_id,visibility FROM development_assets WHERE id=?`, assetID).Scan(&owner, &visibility); err != nil {
-		return 0, false, err
+		return false, err
 	}
-	uid, authenticated := authUserID(st, am, r)
-	if visibility != "public" && (!authenticated || uid != owner) {
-		return owner, false, sql.ErrNoRows
+	if visibility != "public" && viewerID != owner {
+		return false, sql.ErrNoRows
 	}
-	return owner, true, nil
+	return true, nil
 }
 
 func ListDevelopmentAssetVersions(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		assetID, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid asset id")
 			return
 		}
-		if _, readable, err := assetReadableBy(st, am, r, assetID); err != nil || !readable {
-			if err == sql.ErrNoRows {
+		if readable, readErr := assetReadableBy(st, uid, assetID); readErr != nil || !readable {
+			if readErr == sql.ErrNoRows {
 				http.NotFound(w, r)
 			} else {
 				errJSON(w, 404, "asset not found")
@@ -413,9 +421,8 @@ func ListDevelopmentAssetVersions(st *store.Store, am *auth.Manager) http.Handle
 
 func CreateDevelopmentAssetVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, authenticated := authUserID(st, am, r)
+		uid, authenticated := requireAuth(st, am, w, r)
 		if !authenticated {
-			errJSON(w, 401, "authentication required")
 			return
 		}
 		assetID, err := pathInt(r, "id")
@@ -492,6 +499,10 @@ func CreateDevelopmentAssetVersion(st *store.Store, am *auth.Manager) http.Handl
 
 func DownloadDevelopmentAssetVersion(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		assetID, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid asset id")
@@ -502,7 +513,7 @@ func DownloadDevelopmentAssetVersion(st *store.Store, am *auth.Manager) http.Han
 			errJSON(w, 400, "invalid version id")
 			return
 		}
-		if _, readable, err := assetReadableBy(st, am, r, assetID); err != nil || !readable {
+		if readable, readErr := assetReadableBy(st, uid, assetID); readErr != nil || !readable {
 			http.NotFound(w, r)
 			return
 		}
@@ -630,6 +641,10 @@ func SetGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func ListGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		gid, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid game id")
@@ -645,10 +660,6 @@ func ListGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		if !published {
-			uid, okAuth := requireAuth(st, am, w, r)
-			if !okAuth {
-				return
-			}
 			if uid != owner {
 				errJSON(w, 404, "game not found")
 				return
@@ -690,6 +701,10 @@ func ListGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func DownloadCatalogAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		id, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid catalog item id")
@@ -709,19 +724,11 @@ func DownloadCatalogAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		if !published {
-			uid, okAuth := requireAuth(st, am, w, r)
-			if !okAuth {
-				return
-			}
 			if uid != owner {
 				http.NotFound(w, r)
 				return
 			}
 		} else if price > 0 {
-			uid, okAuth := requireAuth(st, am, w, r)
-			if !okAuth {
-				return
-			}
 			if uid != owner {
 				var owns int
 				if err := st.DB.QueryRow(`SELECT COUNT(*) FROM user_inventory WHERE user_id=? AND catalog_item_id=?`, uid, id).Scan(&owns); err != nil {
@@ -765,6 +772,10 @@ func DownloadCatalogAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 // intentionally publish it as a dependency of that game.
 func DownloadGameAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
 		gid, err := pathInt(r, "id")
 		if err != nil {
 			errJSON(w, 400, "invalid game id")
@@ -785,10 +796,6 @@ func DownloadGameAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		if !published {
-			uid, authenticated := requireAuth(st, am, w, r)
-			if !authenticated {
-				return
-			}
 			if uid != owner {
 				http.NotFound(w, r)
 				return

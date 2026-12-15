@@ -1,8 +1,16 @@
 # Studio development asset uploads and versions
 
 The API routes below are registered under `/altoriaplay-service` and require
-an authenticated bearer token. All upload sessions and chunks are scoped to
-the authenticated owner. Upload sessions expire after 24 hours.
+an authenticated bearer token. This requirement applies to asset listing,
+metadata, all downloads (including public assets), version operations, game
+asset dependencies, and upload sessions/chunks. Anonymous requests receive
+HTTP 401. Upload sessions and chunks are scoped to the authenticated owner and
+expire after 24 hours.
+
+`GET /assets` returns public development assets plus the authenticated account's
+private assets. A private asset can only be read directly by its owner. A signed-in
+viewer can download it through a published game's dependency route only when the
+game owner deliberately attached it and the game's visibility rules allow access.
 
 ## Create a session
 
@@ -57,5 +65,19 @@ read, modified, completed or cancelled by another user.
 
 Version downloads set an ETag containing the stored SHA-256. The handler
 recomputes the digest before returning bytes. Only the owner can create a
-version; version listing and download follow the asset's public/private access
-rules.
+version; authenticated users can list/download versions for public assets, while
+private asset versions remain restricted to the owner.
+
+## Game dependencies
+
+- `GET /games/{game_id}/assets`
+- `PUT /games/{game_id}/assets` with `{"assets":[{"asset_id":42,"required":true}]}`
+- `GET /games/{game_id}/assets/{asset_id}/download`
+
+All three routes require authentication. Only the game owner can replace the
+dependency list, and every attached development asset must be owned by that
+game owner. Unpublished games are accessible here only by their owner. Published
+games additionally apply the owner's game-visibility settings to authenticated
+viewers. A private asset intentionally attached to a published game can be
+retrieved through that game's dependency-download route, but not through its
+standalone private-asset download route by another account.
