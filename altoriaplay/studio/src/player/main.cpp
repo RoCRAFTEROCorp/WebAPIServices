@@ -795,6 +795,65 @@ public:
         forumsLayout->addLayout(forumContent, 2);
         tabs->addTab(forumsPage, QStringLiteral("Forums"));
 
+        // Economy, catalog, personal inventory, and avatar customization.
+        auto* catalogPage = new QWidget(tabs);
+        auto* catalogLayout = new QHBoxLayout(catalogPage);
+        auto* catalogSide = new QVBoxLayout;
+        catalogList_ = new QListWidget(catalogPage);
+        auto* refreshCatalog = new QPushButton(QStringLiteral("Refresh catalog"), catalogPage);
+        catalogSide->addWidget(catalogList_, 1);
+        catalogSide->addWidget(refreshCatalog);
+        auto* catalogActions = new QVBoxLayout;
+        catalogDetails_ = new QLabel(QStringLiteral("Select an item to see its details."), catalogPage);
+        catalogDetails_->setWordWrap(true);
+        walletLabel_ = new QLabel(QStringLiteral("Bricks: …"), catalogPage);
+        auto* buyItem = new QPushButton(QStringLiteral("Purchase selected item"), catalogPage);
+        auto* refreshWallet = new QPushButton(QStringLiteral("Refresh wallet"), catalogPage);
+        catalogActions->addWidget(walletLabel_);
+        catalogActions->addWidget(catalogDetails_, 1);
+        catalogActions->addWidget(buyItem);
+        catalogActions->addWidget(refreshWallet);
+        catalogLayout->addLayout(catalogSide, 1);
+        catalogLayout->addLayout(catalogActions, 2);
+        tabs->addTab(catalogPage, QStringLiteral("Catalog"));
+
+        auto* inventoryPage = new QWidget(tabs);
+        auto* inventoryLayout = new QVBoxLayout(inventoryPage);
+        inventoryList_ = new QListWidget(inventoryPage);
+        auto* inventoryActions = new QHBoxLayout;
+        auto* refreshInventory = new QPushButton(QStringLiteral("Refresh inventory"), inventoryPage);
+        auto* wearItem = new QPushButton(QStringLiteral("Wear selected"), inventoryPage);
+        auto* removeWorn = new QPushButton(QStringLiteral("Remove from avatar"), inventoryPage);
+        inventoryActions->addWidget(refreshInventory);
+        inventoryActions->addWidget(wearItem);
+        inventoryActions->addWidget(removeWorn);
+        inventoryLayout->addWidget(inventoryList_, 1);
+        inventoryLayout->addLayout(inventoryActions);
+        tabs->addTab(inventoryPage, QStringLiteral("Inventory"));
+
+        auto* avatarPage = new QWidget(tabs);
+        auto* avatarLayout = new QVBoxLayout(avatarPage);
+        avatarSummary_ = new QLabel(QStringLiteral("Avatar appearance"), avatarPage);
+        avatarSummary_->setWordWrap(true);
+        auto* avatarActions = new QHBoxLayout;
+        auto* refreshAvatar = new QPushButton(QStringLiteral("Refresh avatar"), avatarPage);
+        auto* editColors = new QPushButton(QStringLiteral("Edit body colors"), avatarPage);
+        avatarActions->addWidget(refreshAvatar);
+        avatarActions->addWidget(editColors);
+        avatarLayout->addWidget(avatarSummary_, 1);
+        avatarLayout->addLayout(avatarActions);
+        tabs->addTab(avatarPage, QStringLiteral("Avatar"));
+
+        connect(refreshCatalog, &QPushButton::clicked, this, [this] { loadCatalog(); });
+        connect(catalogList_, &QListWidget::currentRowChanged, this, [this](int) { updateCatalogDetails(); });
+        connect(buyItem, &QPushButton::clicked, this, [this] { purchaseSelectedCatalogItem(); });
+        connect(refreshWallet, &QPushButton::clicked, this, [this] { loadWallet(); });
+        connect(refreshInventory, &QPushButton::clicked, this, [this] { loadInventory(); });
+        connect(wearItem, &QPushButton::clicked, this, [this] { wearSelectedInventoryItem(); });
+        connect(removeWorn, &QPushButton::clicked, this, [this] { removeSelectedAvatarItem(); });
+        connect(refreshAvatar, &QPushButton::clicked, this, [this] { loadAvatar(); });
+        connect(editColors, &QPushButton::clicked, this, [this] { editAvatarColors(); });
+
         connect(refreshGames, &QPushButton::clicked, this, [this] { loadGames(); });
         connect(downloadGame, &QPushButton::clicked, this, [this] { downloadSelectedGame(); });
         connect(playGame, &QPushButton::clicked, this, [this] { playSelectedGame(); });
@@ -827,6 +886,7 @@ public:
 
         statusBar()->showMessage(QStringLiteral("Signed in to AltoriaPlay."));
         loadGames(); loadFriends(); loadChats(); loadGroups(); loadForums();
+        loadCatalog(); loadWallet(); loadAvatar();
         QNetworkReply* me = platform_->getCurrentUser();
         if (me) connect(me, &QNetworkReply::finished, this, [this, me] {
             const auto json = parseJson(me->readAll());
@@ -834,7 +894,7 @@ public:
                 const QJsonObject currentUser = apiObjectFrom(json);
                 const qint64 currentUserId = currentUser.value(QStringLiteral("id")).toVariant().toLongLong();
                 const QString username = profileDisplayName(currentUser, currentUserId);
-                if (currentUserId > 0) userNameCache_.insert(currentUserId, username);
+                if (currentUserId > 0) { userNameCache_.insert(currentUserId, username); currentUserId_ = currentUserId; loadInventory(); }
                 statusBar()->showMessage(QStringLiteral("Signed in as %1").arg(username));
             }
             me->deleteLater();
@@ -1033,6 +1093,41 @@ private:
         });
     }
 
+
+    qint64 selectedCatalogItemId() const {
+        const auto* item = catalogList_ ? catalogList_->currentItem() : nullptr;
+        return item ? item->data(Qt::UserRole).toLongLong() : 0;
+    }
+    qint64 selectedInventoryCatalogId() const {
+        const auto* item = inventoryList_ ? inventoryList_->currentItem() : nullptr;
+        return item ? item->data(Qt::UserRole).toLongLong() : 0;
+    }
+    void loadCatalog() {
+        auto* reply = platform_->listCatalog(); if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto doc = parseJson(reply->readAll()); catalogItems_ = jsonArrayFrom(doc);
+            catalogList_->clear();
+            if (reply->error() != QNetworkReply::NoError) showApiFailure("Catalog", reply);
+            else for (const auto& v : catalogItems_) { const auto o=v.toObject(); auto* it=new QListWidgetItem(QString("%1  ·  %2 Bricks  ·  #%3").arg(o.value("name").toString()).arg(o.value("price_bricks").toVariant().toLongLong()).arg(o.value("id").toVariant().toLongLong()),catalogList_); it->setData(Qt::UserRole,o.value("id")); }
+            reply->deleteLater(); updateCatalogDetails();
+        });
+    }
+    void updateCatalogDetails() {
+        const auto id=selectedCatalogItemId(); if(id<=0||!catalogDetails_)return;
+        for(const auto& v:catalogItems_){const auto o=v.toObject();if(o.value("id").toVariant().toLongLong()==id){catalogDetails_->setText(QString("%1\n\n%2\n\nType: %3\nPrice: %4 Bricks\nCreator: %5\nItem ID: %6").arg(o.value("name").toString(),o.value("description").toString(),o.value("asset_type").toString()).arg(o.value("price_bricks").toVariant().toLongLong()).arg(o.value("creator_id").toVariant().toLongLong()).arg(id));return;}}
+    }
+    void purchaseSelectedCatalogItem() {
+        const auto id=selectedCatalogItemId();if(id<=0)return;
+        if(QMessageBox::question(this,"Purchase item","Purchase this item with Bricks?")!=QMessageBox::Yes)return;
+        auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/catalog/%1/purchase").arg(id));if(!r)return;
+        connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Purchase",r);else{QMessageBox::information(this,"Catalog","Purchase completed.");loadWallet();loadInventory();}r->deleteLater();});
+    }
+    void loadWallet(){auto*r=platform_->apiRequest("GET","/altoriaplay-service/economy/wallet");if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Wallet",r);else{qint64 balance=o.value("balance").toVariant().toLongLong();if(balance==0)balance=o.value("bricks").toVariant().toLongLong();walletLabel_->setText(QString("Bricks: %1").arg(balance));}r->deleteLater();});}
+    void loadInventory(){if(currentUserId_<=0)return;auto*r=platform_->apiRequest("GET",QString("/altoriaplay-service/users/%1/inventory").arg(currentUserId_));if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());inventoryItems_=jsonArrayFrom(d);inventoryList_->clear();if(r->error()!=QNetworkReply::NoError)showApiFailure("Inventory",r);else for(const auto&v:inventoryItems_){auto o=v.toObject();auto*it=new QListWidgetItem(QString("%1  ·  %2  ·  #%3%4").arg(o.value("name").toString(),o.value("category_display_name").toString(),QString::number(o.value("catalog_item_id").toVariant().toLongLong()),o.value("equipped").toBool()?"  [Equipped]":""),inventoryList_);it->setData(Qt::UserRole,o.value("catalog_item_id"));}r->deleteLater();});}
+    void wearSelectedInventoryItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/users/me/avatar/items/%1/wear").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Wear item",r);else{statusBar()->showMessage("Avatar item equipped.",4000);loadInventory();loadAvatar();}r->deleteLater();});}
+    void removeSelectedAvatarItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("DELETE",QString("/altoriaplay-service/users/me/avatar/items/%1").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Remove avatar item",r);else{statusBar()->showMessage("Avatar item removed.",4000);loadInventory();loadAvatar();}r->deleteLater();});}
+    void loadAvatar(){auto*r=platform_->getMyAvatar();if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar",r);else{avatarData_=o;const auto colors=o.value("body_colors").toObject();QStringList parts;for(auto it=colors.begin();it!=colors.end();++it)parts<<QString("%1: %2").arg(it.key(),it.value().toString());avatarSummary_->setText(QString("Body colors\n%1\n\nWorn items: %2").arg(parts.join("\n")).arg(o.value("items").toArray().size()));}r->deleteLater();});}
+    void editAvatarColors(){auto colors=avatarData_.value("body_colors").toObject();QJsonObject patch;for(const QString&part:{"head","torso","left_arm","right_arm","left_leg","right_leg"}){bool ok=false;auto value=QInputDialog::getText(this,"Avatar body colors",QString::fromLatin1(part)+" color (#RRGGBB):",QLineEdit::Normal,colors.value(part).toString("#B8B8B8"),&ok);if(!ok)return;if(!value.trimmed().isEmpty())patch.insert(part,value.trimmed());}auto*r=platform_->apiRequest("PUT","/altoriaplay-service/users/me/avatar/body-colors",{{"colors",patch}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar colors",r);else{statusBar()->showMessage("Avatar colors updated.",4000);loadAvatar();}r->deleteLater();});}
 
     qint64 selectedGroupId() const {
         auto* item = groupsList_ ? groupsList_->currentItem() : nullptr;
@@ -1502,6 +1597,15 @@ private:
     QString token_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
     QListWidget* gamesList_ = nullptr;
+    QListWidget* catalogList_ = nullptr;
+    QListWidget* inventoryList_ = nullptr;
+    QLabel* catalogDetails_ = nullptr;
+    QLabel* walletLabel_ = nullptr;
+    QLabel* avatarSummary_ = nullptr;
+    QJsonArray catalogItems_;
+    QJsonArray inventoryItems_;
+    QJsonObject avatarData_;
+    qint64 currentUserId_ = 0;
     QListWidget* groupsList_ = nullptr;
     QListWidget* forumsList_ = nullptr;
     QListWidget* forumPostsList_ = nullptr;
