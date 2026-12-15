@@ -1319,7 +1319,15 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | GET | /altoriaplay-service/games/{id}/versions | List immutable published versions (owner) |
 | GET | /altoriaplay-service/games/{id}/versions/{version_id}/download | Download an immutable published build |
 | POST | /altoriaplay-service/games/{id}/join | Allocate a server and issue a one-use join ticket (signed-in user) |
-| GET | /altoriaplay-service/games/{id}/download | Download the current .ATPF |
+| GET | /altoriaplay-service/games/{id}/download | Download the complete .ATPF project (authenticated owner only) |
+
+The `/games/{id}/download` endpoint is a creator/source-export operation, not the
+Player game-launch download. It requires a valid bearer session and the authenticated
+account must own the game, whether the game is published or still a draft. Anonymous
+requests receive HTTP 401; authenticated non-owners receive HTTP 404. Publishing a
+game or making it visible in discovery does not grant other users access to its full
+`.ATPF` project source. Player matchmaking continues to use the immutable published
+version download route, subject to the published game's visibility rules.
 
 ### Matchmaking and dedicated-server control plane
 

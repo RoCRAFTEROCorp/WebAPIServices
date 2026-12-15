@@ -483,60 +483,42 @@ func PublishGame(st *store.Store, am *auth.Manager, maxBytes int64) http.Handler
 	}
 }
 
-func DownloadGame(st *store.Store, managers ...*auth.Manager) http.HandlerFunc {
+func DownloadGame(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var am *auth.Manager
-		if len(managers) > 0 {
-			am = managers[0]
+		// This endpoint exports the complete .ATPF project/source. It is
+		// intentionally owner-only, even when the game is published and
+		// visible to everyone in the Player experience.
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
 		}
+
 		id, err := pathInt(r, "id")
 		if err != nil {
-			errJSON(w, 400, "invalid game id")
+			errJSON(w, http.StatusBadRequest, "invalid game id")
 			return
 		}
+
+		// Apply ownership in the query itself so non-owners cannot distinguish
+		// a missing game from an existing game they do not own.
 		var blob []byte
-		var published bool
-		var ownerID int64
-		err = st.DB.QueryRow(`SELECT atpf_blob,published,owner_id FROM games WHERE id=?`, id).Scan(&blob, &published, &ownerID)
+		err = st.DB.QueryRow(
+			`SELECT atpf_blob FROM games WHERE id=? AND owner_id=?`,
+			id, uid,
+		).Scan(&blob)
 		if err == sql.ErrNoRows {
-			errJSON(w, 404, "game not published")
+			errJSON(w, http.StatusNotFound, "game not found")
 			return
 		}
 		if err != nil {
-			errJSON(w, 500, "game download failed")
+			errJSON(w, http.StatusInternalServerError, "game download failed")
 			return
 		}
 		if len(blob) == 0 {
-			errJSON(w, 404, "game has no saved place file")
+			errJSON(w, http.StatusNotFound, "game has no saved place file")
 			return
 		}
-		if !published {
-			// Unpublished drafts are only downloadable by their owner.
-			uid, authenticated := requireAuth(st, am, w, r)
-			if !authenticated {
-				return
-			}
-			if uid != ownerID {
-				errJSON(w, 404, "game not found")
-				return
-			}
-		} else {
-			visible, visibilityErr := userFeatureVisible(st, am, r, ownerID, "games_visibility")
-			if visibilityErr != nil {
-				errJSON(w, 500, "game privacy settings could not be read")
-				return
-			}
-			if !visible {
-				uid, authenticated := requireAuth(st, am, w, r)
-				if !authenticated {
-					return
-				}
-				if uid != ownerID {
-					errJSON(w, 404, "game not found")
-					return
-				}
-			}
-		}
+
 		w.Header().Set("Content-Type", "application/atpf")
 		w.Header().Set("Content-Disposition", `attachment; filename="place.atpf"`)
 		w.Header().Set("Content-Length", itoa(int64(len(blob))))
