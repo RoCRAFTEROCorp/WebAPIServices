@@ -33,6 +33,7 @@
 #include <QMatrix4x4>
 #include <QPointF>
 #include <QVector>
+#include <QHash>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -86,6 +87,27 @@ QJsonValue apiPayload(const QJsonDocument& document) {
 QJsonObject apiObjectFrom(const QJsonDocument& document) {
     const QJsonValue payload = apiPayload(document);
     return payload.isObject() ? payload.toObject() : QJsonObject{};
+}
+
+QString apiErrorMessage(QNetworkReply* reply) {
+    if (!reply) return QStringLiteral("The request could not be completed.");
+    const QByteArray bytes = reply->readAll();
+    const auto document = parseJson(bytes);
+    const auto object = apiObjectFrom(document);
+    for (const QString& key : {QStringLiteral("error"), QStringLiteral("message"), QStringLiteral("detail")}) {
+        const QString value = object.value(key).toString().trimmed();
+        if (!value.isEmpty()) return value;
+    }
+    const QString text = QString::fromUtf8(bytes).trimmed();
+    return text.isEmpty() ? reply->errorString() : text;
+}
+
+QString profileDisplayName(const QJsonObject& profile, qint64 userId) {
+    const QString displayName = profile.value(QStringLiteral("display_name")).toString().trimmed();
+    if (!displayName.isEmpty()) return displayName;
+    const QString username = profile.value(QStringLiteral("username")).toString().trimmed();
+    if (!username.isEmpty()) return username;
+    return userId > 0 ? QStringLiteral("User #%1").arg(userId) : QStringLiteral("Unknown user");
 }
 
 QJsonArray jsonArrayFrom(const QJsonDocument& document, const QString& field = {}) {
@@ -755,7 +777,10 @@ public:
         if (me) connect(me, &QNetworkReply::finished, this, [this, me] {
             const auto json = parseJson(me->readAll());
             if (me->error() == QNetworkReply::NoError && json.isObject()) {
-                const QString username = apiObjectFrom(json).value(QStringLiteral("username")).toString();
+                const QJsonObject currentUser = apiObjectFrom(json);
+                const qint64 currentUserId = currentUser.value(QStringLiteral("id")).toVariant().toLongLong();
+                const QString username = profileDisplayName(currentUser, currentUserId);
+                if (currentUserId > 0) userNameCache_.insert(currentUserId, username);
                 statusBar()->showMessage(QStringLiteral("Signed in as %1").arg(username));
             }
             me->deleteLater();
@@ -963,9 +988,12 @@ private:
             if (reply->error() == QNetworkReply::NoError) {
                 for (const auto& value : jsonArrayFrom(json)) {
                     const auto friendInfo = value.toObject();
+                    const qint64 friendId = friendInfo.value(QStringLiteral("id")).toVariant().toLongLong();
+                    const QString friendName = profileDisplayName(friendInfo, friendId);
+                    if (friendId > 0) userNameCache_.insert(friendId, friendName);
                     auto* item = new QListWidgetItem(QStringLiteral("%1  (#%2)")
-                        .arg(friendInfo.value(QStringLiteral("display_name")).toString(friendInfo.value(QStringLiteral("username")).toString()))
-                        .arg(friendInfo.value(QStringLiteral("id")).toVariant().toLongLong()), friendsList_);
+                        .arg(friendName)
+                        .arg(friendId), friendsList_);
                     item->setData(Qt::UserRole, friendInfo.value(QStringLiteral("id")));
                 }
             }
@@ -982,9 +1010,11 @@ private:
             if (reply->error() == QNetworkReply::NoError) {
                 for (const auto& value : jsonArrayFrom(json)) {
                     const auto request = value.toObject();
-                    auto* item = new QListWidgetItem(QStringLiteral("Request #%1 from user #%2")
-                        .arg(request.value(QStringLiteral("id")).toVariant().toLongLong())
-                        .arg(request.value(QStringLiteral("from_user_id")).toVariant().toLongLong()), requestsList_);
+                    const qint64 fromId = request.value(QStringLiteral("from_user_id")).toVariant().toLongLong();
+                    const QString fromName = request.value(QStringLiteral("from_username")).toString().trimmed();
+                    auto* item = new QListWidgetItem(QStringLiteral("%1  ·  Request #%2")
+                        .arg(fromName.isEmpty() ? QStringLiteral("User #%1").arg(fromId) : fromName)
+                        .arg(request.value(QStringLiteral("id")).toVariant().toLongLong()), requestsList_);
                     item->setData(Qt::UserRole, request.value(QStringLiteral("id")));
                 }
             }
@@ -1000,8 +1030,12 @@ private:
         QNetworkReply* reply = platform_->sendFriendRequest(userId);
         if (reply) connect(reply, &QNetworkReply::finished, this, [this, reply] {
             if (reply->error() != QNetworkReply::NoError)
-                QMessageBox::warning(this, QStringLiteral("Friend request"), reply->errorString());
-            else statusBar()->showMessage(QStringLiteral("Friend request sent."), 4000);
+                QMessageBox::warning(this, QStringLiteral("Friend request"), apiErrorMessage(reply));
+            else {
+                statusBar()->showMessage(QStringLiteral("Friend request sent."), 4000);
+                loadFriends();
+                loadFriendRequests();
+            }
             reply->deleteLater();
         });
     }
@@ -1146,9 +1180,31 @@ private:
                 for (const auto& value : jsonArrayFrom(json)) {
                     const auto message = value.toObject();
                     const qint64 senderId = message.value(QStringLiteral("sender_id")).toVariant().toLongLong();
-                    const QString author = message.value(QStringLiteral("username")).toString(
-                        QStringLiteral("User #%1").arg(senderId));
-                    messagesList_->addItem(QStringLiteral("%1: %2").arg(author, message.value(QStringLiteral("body")).toString()));
+                    const QString body = message.value(QStringLiteral("body")).toString();
+                    const QString author = message.value(QStringLiteral("display_name")).toString(
+                        message.value(QStringLiteral("username")).toString()).trimmed();
+                    auto* messageItem = new QListWidgetItem(
+                        QStringLiteral("%1: %2").arg(author.isEmpty() ? QStringLiteral("User #%1").arg(senderId) : author, body),
+                        messagesList_);
+                    if (senderId > 0 && author.isEmpty()) {
+                        const auto cached = userNameCache_.constFind(senderId);
+                        if (cached != userNameCache_.cend()) {
+                            messageItem->setText(QStringLiteral("%1: %2").arg(cached.value(), body));
+                        } else if (platform_) {
+                            QNetworkReply* profileReply = platform_->getPublicProfile(senderId);
+                            if (profileReply) connect(profileReply, &QNetworkReply::finished, this,
+                                [this, profileReply, senderId, body, chatId, messageItem] {
+                                    const auto profileJson = parseJson(profileReply->readAll());
+                                    if (profileReply->error() == QNetworkReply::NoError && profileJson.isObject()) {
+                                        const QString name = profileDisplayName(apiObjectFrom(profileJson), senderId);
+                                        userNameCache_.insert(senderId, name);
+                                        if (currentChatId_ == chatId && messagesList_->row(messageItem) >= 0)
+                                            messageItem->setText(QStringLiteral("%1: %2").arg(name, body));
+                                    }
+                                    profileReply->deleteLater();
+                                });
+                        }
+                    }
                 }
                 messagesList_->scrollToBottom();
             }
@@ -1182,6 +1238,7 @@ private:
     QLineEdit* messageInput_ = nullptr;
     QJsonArray games_;
     QJsonArray chats_;
+    QHash<qint64, QString> userNameCache_;
     bool joiningGame_ = false;
     qint64 currentChatId_ = 0;
 };
