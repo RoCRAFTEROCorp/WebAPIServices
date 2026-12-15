@@ -47,6 +47,7 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QStringList>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -1124,18 +1125,76 @@ private:
 
     void inviteFriendToSelectedChat() {
         if (currentChatId_ <= 0) {
-            QMessageBox::information(this, QStringLiteral("Invite friend"), QStringLiteral("Select a group conversation first."));
+            QMessageBox::information(this, QStringLiteral("Invite friend"),
+                QStringLiteral("Select a group conversation first."));
             return;
         }
+
+        // The API only permits invitations to group chats and (by default) to
+        // confirmed friends. Resolve the selected chat before showing the
+        // invitation dialog so users cannot accidentally target a DM.
+        bool selectedChatIsGroup = false;
+        for (const auto& value : chats_) {
+            const QJsonObject chat = value.toObject();
+            if (chat.value(QStringLiteral("id")).toVariant().toLongLong() == currentChatId_) {
+                selectedChatIsGroup = chat.value(QStringLiteral("kind")).toString() == QStringLiteral("group");
+                break;
+            }
+        }
+        if (!selectedChatIsGroup) {
+            QMessageBox::information(this, QStringLiteral("Invite friend"),
+                QStringLiteral("Invitations are only available in group conversations. Select a group chat."));
+            return;
+        }
+
+        // Build the choices from /friends rather than accepting an arbitrary
+        // numeric ID. Every returned entry is already a confirmed friend,
+        // matching the server's GroupInviteRequiresFriends policy.
+        QStringList friendChoices;
+        QVector<qint64> friendIds;
+        for (int i = 0; i < friendsList_->count(); ++i) {
+            const auto* item = friendsList_->item(i);
+            const qint64 id = item->data(Qt::UserRole).toLongLong();
+            if (id <= 0) continue;
+            friendChoices.append(item->text());
+            friendIds.append(id);
+        }
+        if (friendChoices.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("Invite friend"),
+                QStringLiteral("Your friends list is empty. Add and accept a friend before inviting them."));
+            return;
+        }
+
         bool ok = false;
-        const qint64 userId = QInputDialog::getInt(this, QStringLiteral("Invite friend"),
-            QStringLiteral("AltoriaPlay user ID:"), 1, 1, 2147483647, 1, &ok);
+        const QString selected = QInputDialog::getItem(this, QStringLiteral("Invite friend"),
+            QStringLiteral("Choose a confirmed friend to add to this group:"), friendChoices, 0, false, &ok);
         if (!ok) return;
+        const int selectedIndex = friendChoices.indexOf(selected);
+        if (selectedIndex < 0 || selectedIndex >= friendIds.size()) return;
+        const qint64 userId = friendIds.at(selectedIndex);
+
         QNetworkReply* reply = platform_->inviteFriendToChat(currentChatId_, userId);
-        if (reply) connect(reply, &QNetworkReply::finished, this, [this, reply] {
-            if (reply->error() != QNetworkReply::NoError)
-                QMessageBox::warning(this, QStringLiteral("Invite friend"), reply->errorString());
-            else statusBar()->showMessage(QStringLiteral("Friend invited to conversation."), 4000);
+        if (!reply) {
+            QMessageBox::warning(this, QStringLiteral("Invite friend"),
+                QStringLiteral("The invitation request could not be created. Check the selected chat and friend."));
+            return;
+        }
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (reply->error() != QNetworkReply::NoError) {
+                const QString serverMessage = apiErrorMessage(reply);
+                if (httpStatus == 403) {
+                    QMessageBox::warning(this, QStringLiteral("Invitation not permitted"),
+                        QStringLiteral("The server refused this invitation: %1\n\n"
+                                       "Make sure you are a member of this group and that the selected user is a confirmed friend.")
+                            .arg(serverMessage));
+                } else {
+                    QMessageBox::warning(this, QStringLiteral("Invite friend"), serverMessage);
+                }
+            } else {
+                statusBar()->showMessage(QStringLiteral("Friend invited to conversation."), 4000);
+                loadChats();
+            }
             reply->deleteLater();
         });
     }
