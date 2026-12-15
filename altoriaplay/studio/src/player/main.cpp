@@ -2801,20 +2801,75 @@ private:
     }
     void loadWallet(){auto*r=platform_->apiRequest("GET","/altoriaplay-service/economy/wallet");if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Wallet",r);else{qint64 balance=o.value("balance").toVariant().toLongLong();if(balance==0)balance=o.value("bricks").toVariant().toLongLong();walletLabel_->setText(QString("Bricks: %1").arg(balance));}r->deleteLater();});}
     void loadAvatarCategories() {
-        auto* r=platform_->apiRequest("GET","/altoriaplay-service/avatar/categories"); if(!r)return;
-        connect(r,&QNetworkReply::finished,this,[this,r]{
-            auto doc=parseJson(r->readAll());
-            if(r->error()!=QNetworkReply::NoError) showApiFailure("Avatar categories",r);
-            else {
-                avatarCategories_=jsonArrayFrom(doc);
-                const QString old=avatarCategoryFilter_->currentData().toString();
-                avatarCategoryFilter_->clear(); avatarCategoryFilter_->addItem("All categories","");
-                for(const auto& v:avatarCategories_){auto c=v.toObject();auto name=c.value("displayName").toString(c.value("name").toString());auto type=c.value("categoryType").toString(c.value("name").toString());avatarCategoryFilter_->addItem(name,type);
-                    for(const auto& sv:c.value("items").toArray()){auto sub=sv.toObject();auto st=sub.value("categoryType").toString();if(!st.isEmpty())avatarCategoryFilter_->addItem("  • "+sub.value("displayName").toString(sub.value("name").toString()),st);}
+        if (!platform_ || !avatarCategoryFilter_) return;
+        statusBar()->showMessage(QStringLiteral("Loading avatar categories…"));
+        auto* reply = platform_->apiRequest("GET", "/altoriaplay-service/avatar/categories");
+        if (!reply) {
+            statusBar()->showMessage(QStringLiteral("Could not start avatar category request."), 6000);
+            return;
+        }
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const QByteArray responseBytes = reply->readAll();
+            const auto document = parseJson(responseBytes);
+            if (reply->error() != QNetworkReply::NoError) {
+                showApiFailure("Avatar categories", reply);
+                statusBar()->showMessage(QStringLiteral("Avatar categories could not be loaded."), 6000);
+                reply->deleteLater();
+                return;
+            }
+            if (document.isNull() || document.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("Avatar categories"),
+                                     QStringLiteral("The avatar categories API returned invalid or empty JSON."));
+                reply->deleteLater();
+                return;
+            }
+
+            // The Go API wraps responses as {"ok":true,"data":{"categories":[...]}}.
+            // jsonArrayFrom() unwraps "data", but callers must still name the array field.
+            const QJsonArray categories = jsonArrayFrom(document, QStringLiteral("categories"));
+            if (categories.isEmpty()) {
+                const QJsonObject payload = apiObjectFrom(document);
+                const QString detail = payload.value(QStringLiteral("message")).toString(
+                    payload.value(QStringLiteral("error")).toString());
+                const QString message = detail.isEmpty()
+                    ? QStringLiteral("The API response did not contain a non-empty 'data.categories' array. Check that the avatar feature is enabled and categories are configured in config.json.")
+                    : detail;
+                QMessageBox::warning(this, QStringLiteral("Avatar categories"), message);
+                statusBar()->showMessage(QStringLiteral("No avatar categories were returned by the API."), 8000);
+                reply->deleteLater();
+                return;
+            }
+
+            avatarCategories_ = categories;
+            const QString previousSelection = avatarCategoryFilter_->currentData().toString();
+            avatarCategoryFilter_->clear();
+            avatarCategoryFilter_->addItem(QStringLiteral("All categories"), QString());
+            for (const QJsonValue& value : avatarCategories_) {
+                if (!value.isObject()) continue;
+                const QJsonObject category = value.toObject();
+                const QString categoryName = category.value(QStringLiteral("displayName")).toString(
+                    category.value(QStringLiteral("name")).toString());
+                const QString categoryType = category.value(QStringLiteral("categoryType")).toString(
+                    category.value(QStringLiteral("name")).toString());
+                if (!categoryName.isEmpty())
+                    avatarCategoryFilter_->addItem(categoryName, categoryType);
+
+                const QJsonArray subcategories = category.value(QStringLiteral("items")).toArray();
+                for (const QJsonValue& subValue : subcategories) {
+                    if (!subValue.isObject()) continue;
+                    const QJsonObject subcategory = subValue.toObject();
+                    const QString subName = subcategory.value(QStringLiteral("displayName")).toString(
+                        subcategory.value(QStringLiteral("name")).toString());
+                    const QString subType = subcategory.value(QStringLiteral("categoryType")).toString();
+                    if (!subName.isEmpty() && !subType.isEmpty())
+                        avatarCategoryFilter_->addItem(QStringLiteral("  • ") + subName, subType);
                 }
-                int idx=avatarCategoryFilter_->findData(old);if(idx>=0)avatarCategoryFilter_->setCurrentIndex(idx);
-                loadInventory();
-            } r->deleteLater();
+            }
+            const int previousIndex = avatarCategoryFilter_->findData(previousSelection);
+            if (previousIndex >= 0) avatarCategoryFilter_->setCurrentIndex(previousIndex);
+            statusBar()->showMessage(QStringLiteral("Loaded %1 avatar categories.").arg(categories.size()), 5000);
+            loadInventory();
+            reply->deleteLater();
         });
     }
     void loadInventory(){if(currentUserId_<=0)return;QString path=QString("/altoriaplay-service/users/%1/inventory").arg(currentUserId_);const QString cat=avatarCategoryFilter_?avatarCategoryFilter_->currentData().toString():QString();auto*r=platform_->apiRequest("GET",path);if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r,cat]{auto d=parseJson(r->readAll());inventoryItems_=jsonArrayFrom(d);inventoryList_->clear();avatarWearList_->clear();if(r->error()!=QNetworkReply::NoError)showApiFailure("Inventory",r);else {if(!avatarSelectionInitialized_){for(const auto&owned:inventoryItems_){auto item=owned.toObject();if(item.value("equipped").toBool())selectedAvatarWearIds_.insert(item.value("catalog_item_id").toVariant().toLongLong());}avatarSelectionInitialized_=true;}for(const auto&v:inventoryItems_){auto o=v.toObject();auto id=o.value("catalog_item_id").toVariant().toLongLong();const QString itemCategory=o.value("category_type").toString();const QString categoryName=o.value("category").toString();if(cat.isEmpty()||cat.compare(itemCategory,Qt::CaseInsensitive)==0||cat.compare(categoryName,Qt::CaseInsensitive)==0||cat.compare(o.value("category_display_name").toString(),Qt::CaseInsensitive)==0){auto*it=new QListWidgetItem(QString("%1  ·  %2  ·  #%3%4").arg(o.value("name").toString(),o.value("category_display_name").toString(),QString::number(id),o.value("equipped").toBool()?"  [Equipped]":""));it->setData(Qt::UserRole,id);inventoryList_->addItem(it);}
