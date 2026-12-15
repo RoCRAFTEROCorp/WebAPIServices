@@ -3,6 +3,7 @@
 #include "scripting/luau_runtime.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <chrono>
 #include <cctype>
 #include <cerrno>
@@ -723,6 +724,26 @@ void DedicatedServer::process_message(PeerID peer, const std::string& message, N
         const std::string payload = "{\"type\":\"chat\",\"sender_id\":" +
             std::to_string(peer) + ",\"body\":\"" + json_escape(body) + "\"}";
         network_->broadcast_on_channel(payload, NetworkChannel::Chat, true);
+    } else if (type == "respawn" || type == "reset_character") {
+        auto playerIt = players_.find(peer);
+        if (playerIt == players_.end()) { ++stats_.rejected_messages; return; }
+        playerIt->second.controller.respawn(spawn_x_, spawn_y_, spawn_z_);
+        network_->send(peer, "{\"type\":\"character_respawned\",\"health\":100}");
+    } else if (type == "report_player") {
+        const uint64_t target = json_u32_field(message, "target_player_id", 0);
+        std::string reason = json_string_field(message, "reason");
+        if (target == 0 || target == peer || reason.empty() || reason.size() > 512 || players_.find(target) == players_.end()) {
+            ++stats_.rejected_messages;
+            network_->send(peer, "{\"type\":\"report_result\",\"ok\":false,\"reason\":\"invalid_report\"}");
+            return;
+        }
+        // Reports are acknowledged and retained in the dedicated server diagnostic log.
+        for (char& ch : reason) if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+        last_error_ = "Player report: reporter=" + std::to_string(peer) + ", target=" +
+            std::to_string(target) + ", reason=" + reason;
+        { std::ofstream reports("player_reports.log", std::ios::app);
+          if (reports) reports << last_error_ << '\n'; }
+        network_->send(peer, "{\"type\":\"report_result\",\"ok\":true}");
     } else if (type == "ping") {
         network_->send_on_channel(peer, "{\"type\":\"pong\",\"tick\":" + std::to_string(stats_.ticks) + "}", NetworkChannel::Control, true);
     } else if (type == "snapshot") {
@@ -767,7 +788,7 @@ void DedicatedServer::broadcast_state() {
         if (!first) out << ',';
         first = false;
         out << "{\"id\":" << entry.first << ",\"p\":["
-            << motion.x << ',' << motion.y << ',' << motion.z << "],\"v\":["
+            << motion.x << ',' << motion.y << ',' << motion.z << "],\"health\":" << entry.second.controller.health() << ",\"max_health\":" << entry.second.controller.max_health() << ",\"v\":["
             << motion.velocity_x << ',' << motion.velocity_y << ',' << motion.velocity_z
             << "],\"state\":" << static_cast<int>(motion.state) << "}";
     }

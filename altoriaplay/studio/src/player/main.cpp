@@ -19,6 +19,8 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
+#include <QGroupBox>
+#include <QProgressBar>
 #include <QFile>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -187,6 +189,9 @@ public:
             const float y = static_cast<float>(position[1].toDouble());
             const float z = static_cast<float>(position[2].toDouble());
             if (playerId == localPlayerId) {
+                const float serverHealth = static_cast<float>(player.value(QStringLiteral("health")).toDouble(controller_.health()));
+                if (serverHealth < controller_.health()) controller_.take_damage(controller_.health() - serverHealth);
+                else if (serverHealth > controller_.health()) controller_.heal(serverHealth - controller_.health());
                 // The dedicated server is authoritative. Correct position from its
                 // snapshots while retaining the local input prediction between them.
                 const auto& predicted = controller_.motion();
@@ -228,6 +233,9 @@ public:
     }
 
     const altoria::engine::CharacterMotion& motion() const { return controller_.motion(); }
+    float health() const { return controller_.health(); }
+    float maxHealth() const { return controller_.max_health(); }
+    std::function<void(int)> onCoreKey;
     ~GameViewport() override {
         if (context()) {
             makeCurrent();
@@ -354,6 +362,7 @@ protected:
     }
 
     void keyPressEvent(QKeyEvent* event) override {
+        if ((event->key() == Qt::Key_Tab || event->key() == Qt::Key_Escape) && onCoreKey) { onCoreKey(event->key()); event->accept(); return; }
         if (event->key() == Qt::Key_W || event->key() == Qt::Key_A || event->key() == Qt::Key_S ||
             event->key() == Qt::Key_D || event->key() == Qt::Key_Space || event->key() == Qt::Key_Shift) {
             keys_.insert(event->key()); event->accept(); return;
@@ -412,9 +421,9 @@ private:
 class GameSessionWindow final : public QMainWindow {
 public:
     GameSessionWindow(ATDocument document, qint64 gameId, QString gameName,
-                      QString apiBase, QString token, QWidget* parent = nullptr)
+                      QString apiBase, QString token, QString loggedInName, QWidget* parent = nullptr)
         : QMainWindow(parent), document_(std::move(document)), gameId_(gameId),
-          apiBase_(std::move(apiBase)), token_(std::move(token)) {
+          apiBase_(std::move(apiBase)), token_(std::move(token)), loggedInName_(std::move(loggedInName)) {
         setWindowTitle(QStringLiteral("AltoriaPlay Player — %1").arg(gameName));
         resize(1280, 760);
         viewport_ = new GameViewport(this);
@@ -439,8 +448,25 @@ public:
         chatLayout->addLayout(chatCompose);
         chatDock->setWidget(chatPanel);
         addDockWidget(Qt::RightDockWidgetArea, chatDock);
+        chatDock_ = chatDock;
         connect(sendGameChat, &QPushButton::clicked, this, [this] { sendInGameChat(); });
         connect(gameChatInput_, &QLineEdit::returnPressed, this, [this] { sendInGameChat(); });
+
+        auto* coreHud = new QDockWidget(QStringLiteral("CoreGUI"), this);
+        coreHud->setFeatures(QDockWidget::NoDockWidgetFeatures);
+        auto* hudPanel = new QWidget(coreHud); auto* hudLayout = new QVBoxLayout(hudPanel);
+        userLabel_ = new QLabel(QStringLiteral("Player: connecting…"), hudPanel);
+        healthBar_ = new QProgressBar(hudPanel); healthBar_->setRange(0, 100); healthBar_->setValue(100);
+        auto* backpackButton = new QPushButton(QStringLiteral("Backpack"), hudPanel);
+        hudLayout->addWidget(userLabel_); hudLayout->addWidget(healthBar_); hudLayout->addWidget(backpackButton);
+        coreHud->setWidget(hudPanel); addDockWidget(Qt::TopDockWidgetArea, coreHud);
+        connect(backpackButton, &QPushButton::clicked, this, [this] { showBackpack(); });
+
+        playerListDock_ = new QDockWidget(QStringLiteral("Players (Tab)"), this);
+        playerList_ = new QListWidget(playerListDock_); playerListDock_->setWidget(playerList_);
+        addDockWidget(Qt::RightDockWidgetArea, playerListDock_); playerListDock_->hide();
+        viewport_->onCoreKey = [this](int key) { if (key == Qt::Key_Tab) togglePlayerList(); else toggleEscapeMenu(); };
+        userLabel_->setText(QStringLiteral("%1 · connecting…").arg(loggedInName_.isEmpty() ? QStringLiteral("Logged-in user") : loggedInName_));
 
         statusBar()->showMessage(QStringLiteral("WASD: move · Space: jump · Shift: sprint · Right mouse: orbit · Wheel: zoom"));
         startClientScripts();
@@ -580,16 +606,24 @@ private:
                 } else if (type == QStringLiteral("welcome")) {
                     serverAuthenticated_ = true;
                     localPlayerId_ = object.value(QStringLiteral("player_id")).toVariant().toLongLong();
+                    if (userLabel_) userLabel_->setText(QStringLiteral("%1 · Player ID %2").arg(loggedInName_.isEmpty() ? QStringLiteral("Logged-in user") : loggedInName_).arg(localPlayerId_));
                     if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Connected · server-authoritative session"));
                     statusBar()->showMessage(QStringLiteral("Connected · server-authoritative session"));
                     beginGamePresenceSession();
                 } else if (type == QStringLiteral("state")) {
-                    viewport_->applyServerSnapshot(object.value(QStringLiteral("players")).toArray(), localPlayerId_);
+                    const QJsonArray statePlayers = object.value(QStringLiteral("players")).toArray();
+                    viewport_->applyServerSnapshot(statePlayers, localPlayerId_);
+                    refreshCorePlayerList(statePlayers);
+                    if (healthBar_) healthBar_->setValue(qBound(0, qRound(viewport_->health()), 100));
                 } else if (type == QStringLiteral("chat")) {
                     const qint64 sender = object.value(QStringLiteral("sender_id")).toVariant().toLongLong();
                     const QString body = object.value(QStringLiteral("body")).toString();
                     gameChatHistory_->addItem(QStringLiteral("Player %1: %2").arg(sender).arg(body));
                     gameChatHistory_->scrollToBottom();
+                } else if (type == QStringLiteral("character_respawned")) {
+                    statusBar()->showMessage(QStringLiteral("Character respawned."), 3500);
+                } else if (type == QStringLiteral("report_result")) {
+                    statusBar()->showMessage(object.value(QStringLiteral("ok")).toBool() ? QStringLiteral("Report received by this game server.") : QStringLiteral("Report was rejected."), 5000);
                 } else if (type == QStringLiteral("chat_error")) {
                     statusBar()->showMessage(QStringLiteral("The game server rejected that chat message."), 5000);
                 } else if (type == QStringLiteral("authentication_failed") || type == QStringLiteral("rejected")) {
@@ -613,6 +647,79 @@ private:
             networkClient_->send_on_channel(QJsonDocument(input).toJson(QJsonDocument::Compact).toStdString(),
                                             altoria::NetworkChannel::Input, false);
         }
+    }
+
+    void refreshCorePlayerList(const QJsonArray& players) {
+        if (!playerList_) return;
+        playerList_->clear();
+        for (const auto& value : players) {
+            const QJsonObject player = value.toObject();
+            const qint64 id = player.value(QStringLiteral("id")).toVariant().toLongLong();
+            playerList_->addItem(QStringLiteral("%1%2").arg(id == localPlayerId_ ? QStringLiteral("You · ") : QString{}).arg(QStringLiteral("Player %1").arg(id)));
+        }
+    }
+    void togglePlayerList() {
+        if (!playerListDock_) return;
+        playerListDock_->setVisible(!playerListDock_->isVisible());
+    }
+    void showBackpack() {
+        QStringList tools;
+        for (const auto& instance : document_.instances)
+            if (instance.class_name == "Tool" || instance.class_name == "HopperBin") tools << QString::fromStdString(instance.name);
+        QMessageBox::information(this, QStringLiteral("Backpack"), tools.isEmpty() ? QStringLiteral("Your backpack is empty.") : tools.join(QStringLiteral("\n")));
+    }
+    void requestCharacterReset() {
+        if (!networkClient_ || !serverAuthenticated_) { viewport_->setFocus(); return; }
+        QJsonObject command; command.insert(QStringLiteral("type"), QStringLiteral("reset_character"));
+        networkClient_->send_on_channel(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString(), altoria::NetworkChannel::Control, true);
+        viewport_->setFocus();
+    }
+    void toggleEscapeMenu() {
+        if (escapeMenu_ && escapeMenu_->isVisible()) { escapeMenu_->hide(); viewport_->setFocus(); return; }
+        if (!escapeMenu_) {
+            escapeMenu_ = new QDialog(this); escapeMenu_->setWindowTitle(QStringLiteral("Game Menu"));
+            auto* layout = new QVBoxLayout(escapeMenu_);
+            auto* players = new QPushButton(QStringLiteral("Player list"), escapeMenu_);
+            auto* settings = new QPushButton(QStringLiteral("In-game settings"), escapeMenu_);
+            auto* controls = new QPushButton(QStringLiteral("CoreControls · Help"), escapeMenu_);
+            auto* report = new QPushButton(QStringLiteral("Report player"), escapeMenu_);
+            auto* reset = new QPushButton(QStringLiteral("Reset character"), escapeMenu_);
+            auto* respawn = new QPushButton(QStringLiteral("Respawn"), escapeMenu_);
+            auto* exit = new QPushButton(QStringLiteral("Exit game"), escapeMenu_);
+            for (auto* b : {players, settings, controls, report, reset, respawn, exit}) layout->addWidget(b);
+            connect(players, &QPushButton::clicked, this, [this] { togglePlayerList(); });
+            connect(settings, &QPushButton::clicked, this, [this] { showGameSettings(); });
+            connect(controls, &QPushButton::clicked, this, [this] { QMessageBox::information(this, QStringLiteral("CoreControls"), QStringLiteral("WASD: move\nSpace: jump\nShift: sprint\nRight mouse: orbit camera\nMouse wheel: zoom\nTab: player list\nEsc: game menu")); });
+            connect(report, &QPushButton::clicked, this, [this] { reportPlayer(); });
+            connect(reset, &QPushButton::clicked, this, [this] { requestCharacterReset(); });
+            connect(respawn, &QPushButton::clicked, this, [this] { requestCharacterReset(); });
+            connect(exit, &QPushButton::clicked, this, [this] { close(); });
+        }
+        escapeMenu_->show(); escapeMenu_->raise();
+    }
+    void showGameSettings() {
+        QDialog dialog(this); dialog.setWindowTitle(QStringLiteral("In-game settings")); auto* layout = new QVBoxLayout(&dialog);
+        QCheckBox* showChat = new QCheckBox(QStringLiteral("Show in-game chat panel"), &dialog); showChat->setChecked(chatDock_ && chatDock_->isVisible());
+        QCheckBox* showPlayers = new QCheckBox(QStringLiteral("Show player list"), &dialog); showPlayers->setChecked(playerListDock_ && playerListDock_->isVisible());
+        layout->addWidget(showChat); layout->addWidget(showPlayers);
+        auto* apply = new QPushButton(QStringLiteral("Apply"), &dialog); layout->addWidget(apply);
+        connect(apply, &QPushButton::clicked, &dialog, &QDialog::accept);
+        if (dialog.exec() == QDialog::Accepted) {
+            if (playerListDock_) playerListDock_->setVisible(showPlayers->isChecked());
+            if (chatDock_) chatDock_->setVisible(showChat->isChecked());
+        }
+    }
+    void reportPlayer() {
+        if (!networkClient_ || !serverAuthenticated_ || !playerList_) return;
+        QStringList candidates;
+        for (int i=0;i<playerList_->count();++i) if (!playerList_->item(i)->text().contains(QStringLiteral("You ·"))) candidates << playerList_->item(i)->text();
+        if (candidates.isEmpty()) { QMessageBox::information(this, QStringLiteral("Report player"), QStringLiteral("There are no other players in this server.")); return; }
+        bool ok=false; const QString target = QInputDialog::getItem(this, QStringLiteral("Report player"), QStringLiteral("Player"), candidates, 0, false, &ok); if (!ok) return;
+        QString reason = QInputDialog::getText(this, QStringLiteral("Report player"), QStringLiteral("Reason (max 512 UTF-8 bytes):"), QLineEdit::Normal, {}, &ok).trimmed(); if (!ok || reason.isEmpty()) return;
+        while (reason.toUtf8().size() > 512) reason.chop(1);
+        bool idOk=false; const qint64 id = target.section(' ', -1).toLongLong(&idOk); if (!idOk) return;
+        QJsonObject command; command.insert(QStringLiteral("type"), QStringLiteral("report_player")); command.insert(QStringLiteral("target_player_id"), double(id)); command.insert(QStringLiteral("reason"), reason);
+        networkClient_->send_on_channel(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString(), altoria::NetworkChannel::Control, true);
     }
 
     void sendInGameChat() {
@@ -665,6 +772,13 @@ private:
     qint64 gameId_ = 0;
     QString apiBase_;
     QString token_;
+    QString loggedInName_;
+    QLabel* userLabel_ = nullptr;
+    QProgressBar* healthBar_ = nullptr;
+    QDockWidget* playerListDock_ = nullptr;
+    QDockWidget* chatDock_ = nullptr;
+    QListWidget* playerList_ = nullptr;
+    QDialog* escapeMenu_ = nullptr;
     QString presenceSessionId_;
     std::string serverJoinTicket_;
     bool presenceStarting_ = false;
@@ -1126,8 +1240,9 @@ private:
                         return;
                     }
 
+                    const QString loggedInName = userNameCache_.value(currentUserId_);
                     auto* session = new GameSessionWindow(std::move(document), gameId, gameName,
-                        apiBase_, token_, this);
+                        apiBase_, token_, loggedInName, this);
                     session->setWindowFlag(Qt::Window, true);
                     session->attachPlatformClient(platform_.get());
                     session->setAttribute(Qt::WA_DeleteOnClose);

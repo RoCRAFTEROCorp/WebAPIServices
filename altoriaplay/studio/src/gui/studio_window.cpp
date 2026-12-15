@@ -32,6 +32,11 @@
 #include <QHBoxLayout>
 #include <QByteArray>
 #include <QDockWidget>
+#include <QProgressBar>
+#include <QCheckBox>
+#include <QListWidget>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -1148,13 +1153,46 @@ void StudioWindow::buildUi() {
     };
     viewport_->onPlayKeyChanged = [this](int key, bool pressed) {
         if (!playing_) return;
+        if (key == Qt::Key_Tab && pressed) {
+            if (corePlayersDock_) corePlayersDock_->setVisible(!corePlayersDock_->isVisible());
+            return;
+        }
+        if (key == Qt::Key_Escape && pressed) {
+            if (!coreEscapeDialog_) {
+                coreEscapeDialog_ = new QDialog(this); coreEscapeDialog_->setWindowTitle("Playtest menu");
+                auto* menuLayout = new QVBoxLayout(coreEscapeDialog_);
+                auto* playerList = new QPushButton("Player list", coreEscapeDialog_);
+                auto* controls = new QPushButton("CoreControls — Help", coreEscapeDialog_);
+                auto* settings = new QPushButton("In-game settings", coreEscapeDialog_);
+                auto* reset = new QPushButton("Reset character", coreEscapeDialog_);
+                auto* report = new QPushButton("Report player", coreEscapeDialog_);
+                auto* exit = new QPushButton("Stop playtest", coreEscapeDialog_);
+                for (auto* button : {playerList, controls, settings, reset, report, exit}) menuLayout->addWidget(button);
+                connect(playerList, &QPushButton::clicked, this, [this] { if (corePlayersDock_) corePlayersDock_->show(); });
+                connect(controls, &QPushButton::clicked, this, [this] { QMessageBox::information(this, "CoreControls", "WASD: move\nSpace: jump\nShift: sprint\nH: debug damage\nR: respawn\nTab: player list\nEsc: menu"); });
+                connect(settings, &QPushButton::clicked, this, [this] {
+                    QDialog dialog(this); dialog.setWindowTitle("Playtest settings"); auto* layout = new QVBoxLayout(&dialog);
+                    auto* hud = new QCheckBox("Show CoreGUI health and backpack", &dialog); hud->setChecked(coreGuiDock_ && coreGuiDock_->isVisible());
+                    auto* players = new QCheckBox("Show player list", &dialog); players->setChecked(corePlayersDock_ && corePlayersDock_->isVisible());
+                    layout->addWidget(hud); layout->addWidget(players); auto* apply = new QPushButton("Apply", &dialog); layout->addWidget(apply);
+                    connect(apply, &QPushButton::clicked, &dialog, &QDialog::accept);
+                    if (dialog.exec() == QDialog::Accepted) { if (coreGuiDock_) coreGuiDock_->setVisible(hud->isChecked()); if (corePlayersDock_) corePlayersDock_->setVisible(players->isChecked()); }
+                });
+                connect(reset, &QPushButton::clicked, this, [this] { for (auto& pair : playCharacters_) pair.second.respawn(0.0f, 3.2f, 0.0f); appendOutput("Playtest character reset from CoreGUI."); });
+                connect(report, &QPushButton::clicked, this, [this] { QMessageBox::information(this, "Report player", "The Studio Playtest is a local single-player simulation and has no remote player to report. Use this feature in a multiplayer Player session."); });
+                connect(exit, &QPushButton::clicked, this, [this] { coreEscapeDialog_->hide(); stopPlay(); });
+            }
+            coreEscapeDialog_->show(); coreEscapeDialog_->raise(); return;
+        }
         if (key == Qt::Key_H && pressed) {
             for (auto& pair : playCharacters_) pair.second.take_damage(25.0f);
+            if (coreHealthBar_ && !playCharacters_.empty()) coreHealthBar_->setValue(qBound(0, qRound(playCharacters_.begin()->second.health()), 100));
             appendOutput("Debug damage applied to the playtest character (H: 25 damage).");
             return;
         }
         if (key == Qt::Key_R && pressed) {
             for (auto& pair : playCharacters_) pair.second.respawn(0.0f, 3.2f, 0.0f);
+            if (coreHealthBar_) coreHealthBar_->setValue(100);
             appendOutput("Playtest character respawned at the default spawn point.");
             return;
         }
@@ -2733,6 +2771,23 @@ void StudioWindow::startPlay() {
         if (id != kInvalidBody) playBodies_.emplace_back(instance.id, id);
     }
     playing_ = true;
+    if (!coreGuiDock_) {
+        coreGuiDock_ = new QDockWidget("CoreGUI · Playtest", this);
+        coreGuiDock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
+        auto* panel = new QWidget(coreGuiDock_); auto* layout = new QVBoxLayout(panel);
+        layout->addWidget(new QLabel("LocalPlayer", panel));
+        coreHealthBar_ = new QProgressBar(panel); coreHealthBar_->setRange(0,100); coreHealthBar_->setValue(100);
+        layout->addWidget(coreHealthBar_);
+        auto* backpack = new QPushButton("Backpack", panel); layout->addWidget(backpack);
+        connect(backpack, &QPushButton::clicked, this, [this] {
+            QStringList items; for (const auto& instance : document_.instances) if (instance.class_name == "Tool" || instance.class_name == "HopperBin") items << qstr(instance.name);
+            QMessageBox::information(this, "Backpack", items.isEmpty() ? "Your backpack is empty." : items.join("\n"));
+        });
+        coreGuiDock_->setWidget(panel); addDockWidget(Qt::TopDockWidgetArea, coreGuiDock_); coreGuiDock_->show();
+        corePlayersDock_ = new QDockWidget("Players (Tab)", this); corePlayersList_ = new QListWidget(corePlayersDock_);
+        corePlayersDock_->setWidget(corePlayersList_); addDockWidget(Qt::RightDockWidgetArea, corePlayersDock_); corePlayersDock_->hide();
+    } else { coreGuiDock_->show(); }
+    if (corePlayersList_) { corePlayersList_->clear(); corePlayersList_->addItem("You · LocalPlayer"); }
     pressedPlayKeys_.clear();
     playVerticalVelocity_.clear();
 
@@ -2803,6 +2858,10 @@ void StudioWindow::startPlay() {
 
 void StudioWindow::stepPlay() {
     if (!playing_ || !physicsWorld_) return;
+    if (coreHealthBar_ && !playCharacters_.empty()) {
+        const auto& character = playCharacters_.begin()->second;
+        coreHealthBar_->setValue(qBound(0, qRound(character.health()), 100));
+    }
     constexpr float dt = 1.0f / 60.0f;
     physicsWorld_->step(dt);
     for (const auto& entry : playBodies_) {
@@ -2928,6 +2987,9 @@ void StudioWindow::stepPlay() {
 
 void StudioWindow::stopPlay() {
     if (!playing_) return;
+    if (coreGuiDock_) coreGuiDock_->hide();
+    if (corePlayersDock_) corePlayersDock_->hide();
+    if (coreEscapeDialog_) coreEscapeDialog_->hide();
     playTimer_->stop();
     if (physicsWorld_) physicsWorld_->shutdown();
     physicsWorld_.reset();

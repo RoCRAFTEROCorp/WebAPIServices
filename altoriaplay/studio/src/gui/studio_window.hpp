@@ -28,6 +28,9 @@ class QWidget;
 class QTimer;
 class QProcess;
 class QSoundEffect;
+class QProgressBar;
+class QListWidget;
+class QDialog;
 
 namespace altoria::qt { class PlatformClient; }
 namespace altoria { class LuauPlaySession; }
@@ -175,6 +178,11 @@ private:
     QDockWidget* propertiesDock_ = nullptr;
     QDockWidget* scriptDock_ = nullptr;
     QDockWidget* outputDock_ = nullptr;
+    QDockWidget* coreGuiDock_ = nullptr;
+    QDockWidget* corePlayersDock_ = nullptr;
+    QListWidget* corePlayersList_ = nullptr;
+    QProgressBar* coreHealthBar_ = nullptr;
+    QDialog* coreEscapeDialog_ = nullptr;
 };
 
 } // namespace altoria::gui
