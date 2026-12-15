@@ -77,6 +77,10 @@ func run() error {
 		return fmt.Errorf("create group asset storage: %w", err)
 	}
 	mux := http.NewServeMux()
+	// Bound concurrent asset transfers. Declare these before registering routes
+	// that use them (notably the worn-avatar asset endpoint below).
+	uploadSlots := make(chan struct{}, 1)
+	downloadSlots := make(chan struct{}, 1)
 
 	// RoCRAFTERO AI Assistant (separate service namespace).
 	mux.Handle("POST /ai-assistant-service/chat", gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(st, ai)))
@@ -137,8 +141,6 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/decline", gate(f.Friends, "friends", handlers.DeclineFriendRequest(st, authMgr)))
 
 	// Catalog, codes, and economy.
-	uploadSlots := make(chan struct{}, 1)
-	downloadSlots := make(chan struct{}, 1)
 	mux.Handle("GET /altoriaplay-service/catalog", gate(f.Catalog, "catalog", handlers.ListCatalog(st)))
 	mux.Handle("GET /altoriaplay-service/catalog/mine", gate(f.Catalog, "catalog", handlers.ListOwnedCatalogItems(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/catalog/{id}", gate(f.Catalog, "catalog", handlers.GetCatalogItem(st, authMgr)))
