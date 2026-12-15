@@ -753,7 +753,46 @@ public:
         messageLayout->addLayout(composeRow);
         chatLayout->addLayout(chatListLayout, 1);
         chatLayout->addLayout(messageLayout, 2);
+
         tabs->addTab(chatPage, QStringLiteral("Chat"));
+
+        auto* groupsPage = new QWidget(tabs);
+        auto* groupsLayout = new QVBoxLayout(groupsPage);
+        groupsList_ = new QListWidget(groupsPage);
+        auto* groupActions = new QHBoxLayout;
+        auto* refreshGroups = new QPushButton(QStringLiteral("Refresh"), groupsPage);
+        auto* createGroup = new QPushButton(QStringLiteral("Create group"), groupsPage);
+        auto* groupDetails = new QPushButton(QStringLiteral("Open / manage"), groupsPage);
+        auto* joinGroup = new QPushButton(QStringLiteral("Join selected"), groupsPage);
+        auto* leaveGroup = new QPushButton(QStringLiteral("Leave selected"), groupsPage);
+        auto* groupInvites = new QPushButton(QStringLiteral("My invitations"), groupsPage);
+        for (auto* b : {refreshGroups, createGroup, groupDetails, joinGroup, leaveGroup, groupInvites}) groupActions->addWidget(b);
+        groupsLayout->addWidget(new QLabel(QStringLiteral("Community groups (separate from group chats)"), groupsPage));
+        groupsLayout->addWidget(groupsList_, 1);
+        groupsLayout->addLayout(groupActions);
+        tabs->addTab(groupsPage, QStringLiteral("Groups"));
+
+        auto* forumsPage = new QWidget(tabs);
+        auto* forumsLayout = new QHBoxLayout(forumsPage);
+        auto* forumSide = new QVBoxLayout;
+        forumsList_ = new QListWidget(forumsPage);
+        auto* refreshForums = new QPushButton(QStringLiteral("Refresh forums"), forumsPage);
+        auto* createForum = new QPushButton(QStringLiteral("Create forum (admin)"), forumsPage);
+        forumSide->addWidget(forumsList_, 1);
+        forumSide->addWidget(refreshForums);
+        forumSide->addWidget(createForum);
+        auto* forumContent = new QVBoxLayout;
+        forumPostsList_ = new QListWidget(forumsPage);
+        auto* createForumPost = new QPushButton(QStringLiteral("New post"), forumsPage);
+        auto* replyForumPost = new QPushButton(QStringLiteral("Reply to selected post"), forumsPage);
+        auto* forumSettings = new QPushButton(QStringLiteral("Forum settings (admin)"), forumsPage);
+        forumContent->addWidget(forumPostsList_, 1);
+        forumContent->addWidget(createForumPost);
+        forumContent->addWidget(replyForumPost);
+        forumContent->addWidget(forumSettings);
+        forumsLayout->addLayout(forumSide, 1);
+        forumsLayout->addLayout(forumContent, 2);
+        tabs->addTab(forumsPage, QStringLiteral("Forums"));
 
         connect(refreshGames, &QPushButton::clicked, this, [this] { loadGames(); });
         connect(downloadGame, &QPushButton::clicked, this, [this] { downloadSelectedGame(); });
@@ -770,10 +809,23 @@ public:
         connect(inviteToChat, &QPushButton::clicked, this, [this] { inviteFriendToSelectedChat(); });
         connect(chatList_, &QListWidget::currentRowChanged, this, [this](int) { loadSelectedChatMessages(); });
         connect(sendMessage, &QPushButton::clicked, this, [this] { sendCurrentMessage(); });
+
         connect(messageInput_, &QLineEdit::returnPressed, this, [this] { sendCurrentMessage(); });
+        connect(refreshGroups, &QPushButton::clicked, this, [this] { loadGroups(); });
+        connect(createGroup, &QPushButton::clicked, this, [this] { createSocialGroup(); });
+        connect(groupDetails, &QPushButton::clicked, this, [this] { manageSelectedGroup(); });
+        connect(joinGroup, &QPushButton::clicked, this, [this] { joinSelectedGroup(); });
+        connect(leaveGroup, &QPushButton::clicked, this, [this] { leaveSelectedGroup(); });
+        connect(groupInvites, &QPushButton::clicked, this, [this] { loadGroupInvites(); });
+        connect(refreshForums, &QPushButton::clicked, this, [this] { loadForums(); });
+        connect(createForum, &QPushButton::clicked, this, [this] { createForumDialog(); });
+        connect(forumsList_, &QListWidget::currentRowChanged, this, [this](int) { loadSelectedForumPosts(); });
+        connect(createForumPost, &QPushButton::clicked, this, [this] { createForumPostDialog(); });
+        connect(replyForumPost, &QPushButton::clicked, this, [this] { replyForumPostDialog(); });
+        connect(forumSettings, &QPushButton::clicked, this, [this] { updateSelectedForumSettings(); });
 
         statusBar()->showMessage(QStringLiteral("Signed in to AltoriaPlay."));
-        loadGames(); loadFriends(); loadChats();
+        loadGames(); loadFriends(); loadChats(); loadGroups(); loadForums();
         QNetworkReply* me = platform_->getCurrentUser();
         if (me) connect(me, &QNetworkReply::finished, this, [this, me] {
             const auto json = parseJson(me->readAll());
@@ -978,6 +1030,156 @@ private:
                     statusBar()->showMessage(QStringLiteral("Joining %1 via AltoriaPlay matchmaking…").arg(gameName), 6000);
                 });
         });
+    }
+
+
+    qint64 selectedGroupId() const {
+        auto* item = groupsList_ ? groupsList_->currentItem() : nullptr;
+        return item ? item->data(Qt::UserRole).toLongLong() : 0;
+    }
+    qint64 selectedForumId() const {
+        auto* item = forumsList_ ? forumsList_->currentItem() : nullptr;
+        return item ? item->data(Qt::UserRole).toLongLong() : 0;
+    }
+    void showApiFailure(const QString& title, QNetworkReply* reply) {
+        QMessageBox::warning(this, title, apiErrorMessage(reply));
+    }
+    void loadGroups() {
+        auto* reply = platform_->apiRequest("GET", "/altoriaplay-service/groups");
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto doc = parseJson(reply->readAll());
+            groupsList_->clear(); groups_ = {};
+            if (reply->error() == QNetworkReply::NoError) {
+                groups_ = jsonArrayFrom(doc);
+                for (const auto& v : groups_) {
+                    const auto o = v.toObject(); const auto id = o.value("id").toVariant().toLongLong();
+                    auto* item = new QListWidgetItem(QString("%1  (ID %2)\n%3")
+                        .arg(o.value("name").toString()).arg(id).arg(o.value("description").toString()), groupsList_);
+                    item->setData(Qt::UserRole, id);
+                }
+            } else showApiFailure("Groups", reply);
+            reply->deleteLater();
+        });
+    }
+    void createSocialGroup() {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, "Create group", "Group name:", QLineEdit::Normal, {}, &ok).trimmed();
+        if (!ok || name.isEmpty()) return;
+        const QString desc = QInputDialog::getMultiLineText(this, "Create group", "Description:").trimmed();
+        const QString icon = QInputDialog::getText(this, "Create group", "Icon URL (optional):").trimmed();
+        const QString cover = QInputDialog::getText(this, "Create group", "Cover URL (optional):").trimmed();
+        auto* reply = platform_->apiRequest("POST", "/altoriaplay-service/groups",
+            QJsonObject{{"name", name}, {"description", desc}, {"icon_url", icon}, {"cover_url", cover}});
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError) showApiFailure("Create group", reply);
+            else { statusBar()->showMessage("Group created.", 4000); loadGroups(); }
+            reply->deleteLater();
+        });
+    }
+    void joinSelectedGroup() {
+        const auto id = selectedGroupId(); if (id <= 0) return;
+        auto* reply = platform_->apiRequest("POST", QString("/altoriaplay-service/groups/%1/join").arg(id));
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError) showApiFailure("Join group", reply);
+            else QMessageBox::information(this, "Groups", "You joined the group.");
+            reply->deleteLater(); loadGroups();
+        });
+    }
+    void leaveSelectedGroup() {
+        const auto id = selectedGroupId(); if (id <= 0) return;
+        if (QMessageBox::question(this, "Leave group", "Are you sure you want to leave this group?") != QMessageBox::Yes) return;
+        auto* reply = platform_->apiRequest("POST", QString("/altoriaplay-service/groups/%1/leave").arg(id));
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            if (reply->error() != QNetworkReply::NoError) showApiFailure("Leave group", reply);
+            else statusBar()->showMessage("You left the group.", 4000);
+            reply->deleteLater(); loadGroups();
+        });
+    }
+    void loadGroupInvites() {
+        auto* reply = platform_->apiRequest("GET", "/altoriaplay-service/groups/me/invites");
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const auto doc = parseJson(reply->readAll());
+            if (reply->error() != QNetworkReply::NoError) showApiFailure("Group invitations", reply);
+            else {
+                const auto arr = jsonArrayFrom(doc); QStringList choices; QVector<qint64> ids;
+                for (const auto& v : arr) { auto o=v.toObject(); choices << QString("%1 — invited by %2").arg(o.value("group_name").toString(),o.value("inviter_username").toString()); ids << o.value("group_id").toVariant().toLongLong(); }
+                if (choices.isEmpty()) QMessageBox::information(this,"Group invitations","You have no pending invitations.");
+                else { bool ok=false; auto choice=QInputDialog::getItem(this,"Group invitations","Accept invitation:",choices,0,false,&ok); int i=choices.indexOf(choice); if(ok && i>=0) {
+                    auto* accept=platform_->apiRequest("POST",QString("/altoriaplay-service/groups/%1/invites/accept").arg(ids[i]));
+                    if(accept) connect(accept,&QNetworkReply::finished,this,[this,accept]{if(accept->error()!=QNetworkReply::NoError)showApiFailure("Accept invitation",accept);else statusBar()->showMessage("Group invitation accepted.",4000);accept->deleteLater();loadGroups();});
+                }}
+            }
+            reply->deleteLater();
+        });
+    }
+    void manageSelectedGroup() {
+        const auto id=selectedGroupId(); if(id<=0)return;
+        auto* reply=platform_->apiRequest("GET",QString("/altoriaplay-service/groups/%1").arg(id));
+        if(!reply)return;
+        connect(reply,&QNetworkReply::finished,this,[this,reply,id]{
+            const auto doc=parseJson(reply->readAll()); if(reply->error()!=QNetworkReply::NoError){showApiFailure("Group details",reply);reply->deleteLater();return;}
+            const auto g=apiObjectFrom(doc); const auto members=g.value("members").toArray();
+            QString info=QString("%1\n%2\nOwner ID: %3\nMembers: %4\n\n")
+                .arg(g.value("name").toString(),g.value("description").toString()).arg(g.value("owner_id").toVariant().toLongLong()).arg(members.size());
+            for(const auto& v:members){auto m=v.toObject();info+=QString("%1 (@%2) — %3 [ID %4]\\n").arg(m.value("display_name").toString(),m.value("username").toString(),m.value("role").toString()).arg(m.value("user_id").toVariant().toLongLong());}
+            QStringList actions={"Invite friend","Edit group name/description","Change join policy / member cap","View roles","Create role","Edit role","Delete group role","Change member role","Remove member","Ban member","Unban member","Transfer ownership","Delete group"};
+            bool ok=false; auto action=QInputDialog::getItem(this,"Manage group",info+"\\nChoose an action:",actions,0,false,&ok);
+            if(ok) groupManagementAction(id,g,action);
+            reply->deleteLater();
+        });
+    }
+    void groupManagementAction(qint64 id,const QJsonObject& g,const QString& action) {
+        auto call=[this](const QByteArray& method,const QString& path,const QJsonObject& body=QJsonObject{}) {
+            auto* r=platform_->apiRequest(method,path,body); if(r) connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Group operation",r);else statusBar()->showMessage("Group updated.",4000);r->deleteLater();loadGroups();});
+        };
+        const QString base=QString("/altoriaplay-service/groups/%1").arg(id);
+        bool ok=false;
+        if(action=="Invite friend"){QStringList names;QVector<qint64> ids;for(int i=0;i<friendsList_->count();++i){auto*it=friendsList_->item(i);names<<it->text();ids<<it->data(Qt::UserRole).toLongLong();}if(names.isEmpty())return;auto n=QInputDialog::getItem(this,"Invite group member","Friend:",names,0,false,&ok);int i=names.indexOf(n);if(ok&&i>=0)call("POST",base+"/invites",{{"user_id",ids[i]}});}
+        else if(action=="Edit group name/description"){auto n=QInputDialog::getText(this,"Group settings","Name:",QLineEdit::Normal,g.value("name").toString(),&ok);if(!ok)return;auto d=QInputDialog::getMultiLineText(this,"Group settings","Description:",g.value("description").toString(),&ok);if(!ok)return;auto icon=QInputDialog::getText(this,"Group settings","Icon URL (empty clears it):",QLineEdit::Normal,g.value("icon_url").toString(),&ok);if(!ok)return;auto cover=QInputDialog::getText(this,"Group settings","Cover URL (empty clears it):",QLineEdit::Normal,g.value("cover_url").toString(),&ok);if(ok)call("PATCH",base+"/settings",{{"name",n},{"description",d},{"icon_url",icon},{"cover_url",cover}});}
+        else if(action=="Change join policy / member cap"){auto p=QInputDialog::getItem(this,"Group config","Join policy:",{"open","invite_only","closed"},0,false,&ok);if(!ok)return;int cap=QInputDialog::getInt(this,"Group config","Maximum members:",g.value("config").toObject().value("max_members").toInt(500),1,10000,1,&ok);if(ok)call("PATCH",base+"/config",{{"config_json",QJsonObject{{"join_policy",p},{"max_members",cap}}}});}
+        else if(action=="View roles"){auto*r=platform_->apiRequest("GET",base+"/roles");if(r)connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());if(r->error()!=QNetworkReply::NoError)showApiFailure("Group roles",r);else QMessageBox::information(this,"Group roles",QString::fromUtf8(QJsonDocument(jsonArrayFrom(d)).toJson(QJsonDocument::Indented)));r->deleteLater();});}
+        else if(action=="Create role"){auto n=QInputDialog::getText(this,"Create role","Role name:",QLineEdit::Normal,{},&ok);if(!ok)return;auto raw=QInputDialog::getMultiLineText(this,"Role permissions","Permissions JSON (e.g. {\"invite_members\":true}):","{}",&ok);if(!ok)return;auto parsed=parseJson(raw.toUtf8());if(!parsed.isObject()){QMessageBox::warning(this,"Role permissions","Enter a valid JSON object.");return;}call("POST",base+"/roles",{{"name",n},{"permissions",parsed.object()}});}
+        else if(action=="Edit role"){auto n=QInputDialog::getText(this,"Edit role","Existing role name:",QLineEdit::Normal,{},&ok);if(!ok||n.isEmpty())return;auto newName=QInputDialog::getText(this,"Edit role","New name (leave unchanged if not renaming):",QLineEdit::Normal,n,&ok);if(!ok)return;auto raw=QInputDialog::getMultiLineText(this,"Role permissions","Complete permissions JSON (or {}):","{}",&ok);if(!ok)return;auto parsed=parseJson(raw.toUtf8());if(!parsed.isObject()){QMessageBox::warning(this,"Role permissions","Enter a valid JSON object.");return;}call("PATCH",base+"/roles/"+n,{{"name",newName},{"permissions",parsed.object()}});}
+        else if(action=="Delete group role"){auto n=QInputDialog::getText(this,"Delete role","Role name (custom roles only):",QLineEdit::Normal,{},&ok);if(ok)call("DELETE",base+"/roles/"+n,{{"reassign_to","member"}});}
+        else if(action=="Change member role"){auto uid=QInputDialog::getInt(this,"Member role","Target user ID:",0,1,2147483647,1,&ok);if(!ok)return;auto role=QInputDialog::getText(this,"Member role","Role:",QLineEdit::Normal,"member",&ok);if(ok)call("PUT",base+QString("/members/%1/role").arg(uid),{{"role",role}});}
+        else if(action=="Remove member"||action=="Ban member"||action=="Unban member"){auto uid=QInputDialog::getInt(this,"Member moderation","Target user ID:",0,1,2147483647,1,&ok);if(!ok)return;QString path=base+QString("/members/%1").arg(uid);if(action=="Ban member")call("POST",path+"/ban",{{"reason",""}});
+            else if(action=="Unban member")call("DELETE",path+"/ban");else call("DELETE",path);}
+        else if(action=="Transfer ownership"){auto uid=QInputDialog::getInt(this,"Transfer ownership","New owner user ID (must be a member):",0,1,2147483647,1,&ok);if(ok)call("POST",base+"/transfer-ownership",{{"user_id",uid}});}
+        else if(action=="Delete group"){if(QMessageBox::question(this,"Delete group","Permanently delete this group?") == QMessageBox::Yes)call("DELETE",base);}
+    }
+    void loadForums() {
+        auto* reply=platform_->apiRequest("GET","/altoriaplay-service/forums");if(!reply)return;
+        connect(reply,&QNetworkReply::finished,this,[this,reply]{auto d=parseJson(reply->readAll());forumsList_->clear();forums_={};if(reply->error()!=QNetworkReply::NoError)showApiFailure("Forums",reply);else{forums_=jsonArrayFrom(d);for(const auto&v:forums_){auto o=v.toObject();auto*it=new QListWidgetItem(QString("%1 (ID %2)").arg(o.value("name").toString()).arg(o.value("id").toVariant().toLongLong()),forumsList_);it->setData(Qt::UserRole,o.value("id"));}}reply->deleteLater();});
+    }
+    void loadSelectedForumPosts() {
+        const auto id=selectedForumId();forumPostsList_->clear();forumPosts_={};if(id<=0)return;
+        auto*reply=platform_->apiRequest("GET",QString("/altoriaplay-service/forums/%1/posts").arg(id));if(!reply)return;
+        connect(reply,&QNetworkReply::finished,this,[this,reply]{auto d=parseJson(reply->readAll());if(reply->error()!=QNetworkReply::NoError)showApiFailure("Forum posts",reply);else{forumPosts_=jsonArrayFrom(d);for(const auto&v:forumPosts_){auto o=v.toObject();auto*it=new QListWidgetItem(QString("%1 — %2\\n%3").arg(o.value("title").toString(),o.value("author").toString(),o.value("body").toString()),forumPostsList_);it->setData(Qt::UserRole,o.value("id"));}}reply->deleteLater();});
+    }
+    void createForumDialog() {
+        bool ok=false;auto n=QInputDialog::getText(this,"Create forum","Name:",QLineEdit::Normal,{},&ok);if(!ok||n.trimmed().isEmpty())return;
+        auto d=QInputDialog::getMultiLineText(this,"Create forum","Description:",{},&ok);if(!ok)return;
+        auto*r=platform_->apiRequest("POST","/altoriaplay-service/forums",{{"name",n},{"description",d}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Create forum",r);else loadForums();r->deleteLater();});
+    }
+    void createForumPostDialog() {
+        const auto id=selectedForumId();if(id<=0)return;bool ok=false;auto title=QInputDialog::getText(this,"New forum post","Title:",QLineEdit::Normal,{},&ok);if(!ok||title.trimmed().isEmpty())return;
+        auto body=QInputDialog::getMultiLineText(this,"New forum post","Message:",{},&ok);if(!ok||body.trimmed().isEmpty())return;
+        auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/forums/%1/posts").arg(id),{{"title",title},{"body",body}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Create post",r);else loadSelectedForumPosts();r->deleteLater();});
+    }
+    void replyForumPostDialog() {
+        auto*it=forumPostsList_->currentItem();if(!it)return;const auto id=it->data(Qt::UserRole).toLongLong();bool ok=false;auto body=QInputDialog::getMultiLineText(this,"Reply","Reply:",{},&ok);if(!ok||body.trimmed().isEmpty())return;
+        auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/posts/%1/replies").arg(id),{{"body",body}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Forum reply",r);else QMessageBox::information(this,"Forums","Reply published.");r->deleteLater();});
+    }
+    void updateSelectedForumSettings() {
+        const auto id=selectedForumId();if(id<=0)return;bool ok=false;const bool locked=QMessageBox::question(this,"Forum settings","Lock this forum? Choose No to unlock it.")==QMessageBox::Yes;
+        const bool allow=QMessageBox::question(this,"Forum settings","Allow replies?") == QMessageBox::Yes;
+        auto*r=platform_->apiRequest("PATCH",QString("/altoriaplay-service/forums/%1/settings").arg(id),{{"settings_json",QJsonObject{{"locked",locked},{"allow_replies",allow}}}});
+        if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Forum settings",r);else statusBar()->showMessage("Forum settings updated.",4000);r->deleteLater();});
     }
 
     void loadFriends() {
@@ -1289,6 +1491,12 @@ private:
     QString token_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
     QListWidget* gamesList_ = nullptr;
+    QListWidget* groupsList_ = nullptr;
+    QListWidget* forumsList_ = nullptr;
+    QListWidget* forumPostsList_ = nullptr;
+    QJsonArray groups_;
+    QJsonArray forums_;
+    QJsonArray forumPosts_;
     QListWidget* friendsList_ = nullptr;
     QListWidget* requestsList_ = nullptr;
     QListWidget* chatList_ = nullptr;

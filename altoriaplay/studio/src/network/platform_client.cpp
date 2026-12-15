@@ -30,6 +30,13 @@ QNetworkReply* PlatformClient::request(const QByteArray& method, const QString& 
     return manager_.sendCustomRequest(req, method, body);
 }
 
+
+QNetworkReply* PlatformClient::apiRequest(const QByteArray& method, const QString& path, const QJsonObject& body) {
+    const QByteArray payload = body.isEmpty() ? QByteArray("{}") :
+        QJsonDocument(body).toJson(QJsonDocument::Compact);
+    return request(method, path, payload, "application/json", 15000);
+}
+
 QNetworkReply* PlatformClient::getCurrentUser() {
     return request("GET", "/altoriaplay-service/auth/me", {}, {}, 10000);
 }

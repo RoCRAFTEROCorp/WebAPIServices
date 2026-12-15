@@ -4,6 +4,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QJsonObject>
 #include <QString>
 
 namespace altoria::qt {
@@ -14,6 +15,8 @@ public:
 
     bool isAuthenticated() const { return !token_.isEmpty(); }
     QString apiBase() const { return apiBase_; }
+
+    QNetworkReply* apiRequest(const QByteArray& method, const QString& path, const QJsonObject& body = {});
 
     QNetworkReply* getCurrentUser();
     QNetworkReply* getPublicProfile(qint64 userId);
