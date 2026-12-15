@@ -1127,7 +1127,43 @@ private:
     void wearSelectedInventoryItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("POST",QString("/altoriaplay-service/users/me/avatar/items/%1/wear").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Wear item",r);else{statusBar()->showMessage("Avatar item equipped.",4000);loadInventory();loadAvatar();}r->deleteLater();});}
     void removeSelectedAvatarItem(){auto id=selectedInventoryCatalogId();if(id<=0)return;auto*r=platform_->apiRequest("DELETE",QString("/altoriaplay-service/users/me/avatar/items/%1").arg(id));if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Remove avatar item",r);else{statusBar()->showMessage("Avatar item removed.",4000);loadInventory();loadAvatar();}r->deleteLater();});}
     void loadAvatar(){auto*r=platform_->getMyAvatar();if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar",r);else{avatarData_=o;const auto colors=o.value("body_colors").toObject();QStringList parts;for(auto it=colors.begin();it!=colors.end();++it)parts<<QString("%1: %2").arg(it.key(),it.value().toString());avatarSummary_->setText(QString("Body colors\n%1\n\nWorn items: %2").arg(parts.join("\n")).arg(o.value("items").toArray().size()));}r->deleteLater();});}
-    void editAvatarColors(){auto colors=avatarData_.value("body_colors").toObject();QJsonObject patch;for(const QString&part:{"head","torso","left_arm","right_arm","left_leg","right_leg"}){bool ok=false;auto value=QInputDialog::getText(this,"Avatar body colors",QString::fromLatin1(part)+" color (#RRGGBB):",QLineEdit::Normal,colors.value(part).toString("#B8B8B8"),&ok);if(!ok)return;if(!value.trimmed().isEmpty())patch.insert(part,value.trimmed());}auto*r=platform_->apiRequest("PUT","/altoriaplay-service/users/me/avatar/body-colors",{{"colors",patch}});if(r)connect(r,&QNetworkReply::finished,this,[this,r]{if(r->error()!=QNetworkReply::NoError)showApiFailure("Avatar colors",r);else{statusBar()->showMessage("Avatar colors updated.",4000);loadAvatar();}r->deleteLater();});}
+    void editAvatarColors(){
+        const auto colors = avatarData_.value("body_colors").toObject();
+        QJsonObject patch;
+        const QStringList bodyParts{
+            QStringLiteral("head"), QStringLiteral("torso"),
+            QStringLiteral("left_arm"), QStringLiteral("right_arm"),
+            QStringLiteral("left_leg"), QStringLiteral("right_leg")
+        };
+        for (const QString &part : bodyParts) {
+            bool ok = false;
+            const QString prompt = part + QStringLiteral(" color (#RRGGBB):");
+            const QString currentColor = colors.value(part).toString(QStringLiteral("#B8B8B8"));
+            const QString value = QInputDialog::getText(
+                this,
+                QStringLiteral("Avatar body colors"),
+                prompt,
+                QLineEdit::Normal,
+                currentColor,
+                &ok
+            );
+            if (!ok) return;
+            if (!value.trimmed().isEmpty()) patch.insert(part, value.trimmed());
+        }
+        auto *r = platform_->apiRequest(
+            "PUT",
+            "/altoriaplay-service/users/me/avatar/body-colors",
+            {{"colors", patch}}
+        );
+        if (r) connect(r, &QNetworkReply::finished, this, [this, r] {
+            if (r->error() != QNetworkReply::NoError) showApiFailure("Avatar colors", r);
+            else {
+                statusBar()->showMessage("Avatar colors updated.", 4000);
+                loadAvatar();
+            }
+            r->deleteLater();
+        });
+    }
 
     qint64 selectedGroupId() const {
         auto* item = groupsList_ ? groupsList_->currentItem() : nullptr;
