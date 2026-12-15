@@ -1,5 +1,6 @@
 #include "formats/atpf.hpp"
 #include "network/auth.hpp"
+#include "network/auth_dialog.hpp"
 #include "network/network.hpp"
 #include "network/platform_client.hpp"
 #include "engine/character.hpp"
@@ -2468,17 +2469,48 @@ public:
         auto* editAccount = new QPushButton(QStringLiteral("Change username / email"), accountPage);
         auto* editProfile = new QPushButton(QStringLiteral("Edit profile and profile images"), accountPage);
         auto* changePassword = new QPushButton(QStringLiteral("Change password"), accountPage);
+        auto* switchAccount = new QPushButton(QStringLiteral("Sign in / Create another account…"), accountPage);
         accountLayout->addWidget(accountInfo);
         accountLayout->addWidget(editUserSettings);
         accountLayout->addWidget(editAccount);
         accountLayout->addWidget(editProfile);
         accountLayout->addWidget(changePassword);
+        accountLayout->addWidget(switchAccount);
         accountLayout->addStretch(1);
         tabs->addTab(accountPage, QStringLiteral("Account settings"));
         connect(editUserSettings, &QPushButton::clicked, this, [this] { editAuthenticatedUserSettings(); });
         connect(editAccount, &QPushButton::clicked, this, [this] { editAuthenticatedAccount(); });
         connect(editProfile, &QPushButton::clicked, this, [this] { editAuthenticatedProfile(); });
         connect(changePassword, &QPushButton::clicked, this, [this] { changeAuthenticatedPassword(); });
+        connect(switchAccount, &QPushButton::clicked, this, [this] {
+            if (QMessageBox::question(this, QStringLiteral("Switch AltoriaPlay account"),
+                    QStringLiteral("You will sign in or create another account, replace the saved Player session, and close Player. The new account will be active the next time Player starts. Continue?"),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+
+            const auto account = altoria::gui::showAuthDialog(this, apiBase_, QStringLiteral("Player"));
+            if (!account.authenticated || account.token.empty()) {
+                if (!account.error.isEmpty())
+                    QMessageBox::warning(this, QStringLiteral("AltoriaPlay authentication"), account.error);
+                return;
+            }
+
+            std::string saveError;
+            if (!altoria::save_player_token(account.token, saveError)) {
+                QMessageBox::critical(this, QStringLiteral("Secure storage"), QString::fromStdString(saveError));
+                return;
+            }
+
+            const auto oldSession = altoria::studio_logout(apiBase_.toStdString(), token_.toStdString());
+            if (!oldSession.ok && oldSession.http_status != 401) {
+                QMessageBox::warning(this, QStringLiteral("Previous session"),
+                    QStringLiteral("The new account was saved, but the previous session could not be revoked (HTTP %1). It may remain valid until its server-side expiry.").arg(oldSession.http_status));
+            }
+            QMessageBox::information(this, QStringLiteral("AltoriaPlay account"),
+                account.accountCreated
+                    ? QStringLiteral("Your new account was created and saved. Player will close now; restart it to use the new account.")
+                    : QStringLiteral("The new account session was saved. Player will close now; restart it to use the new account."));
+            close();
+        });
 
         connect(refreshCatalog, &QPushButton::clicked, this, [this] { loadCatalog(); });
         connect(catalogList_, &QListWidget::currentRowChanged, this, [this](int) { updateCatalogDetails(); });
@@ -3356,32 +3388,43 @@ bool authenticate(QString& apiBase, QString& token) {
         QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay API"), QString::fromStdString(validationError));
         return false;
     }
+
     std::string saved = altoria::load_player_token();
     if (!saved.empty()) {
         const auto me = altoria::studio_me(apiBase.toStdString(), saved);
-        if (me.ok) { token = QString::fromStdString(saved); return true; }
-        std::string ignored;
-        altoria::clear_player_token(ignored);
+        if (me.ok) {
+            token = QString::fromStdString(saved);
+            return true;
+        }
+        if (me.http_status == 401) {
+            std::string clearError;
+            if (!altoria::clear_player_token(clearError)) {
+                QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay session"),
+                    QStringLiteral("The saved session expired, but its local credential could not be cleared: %1")
+                        .arg(QString::fromStdString(clearError)));
+            }
+        } else {
+            QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay connection unavailable"),
+                QStringLiteral("The saved session could not be checked.\nHTTP %1\n%2")
+                    .arg(me.http_status).arg(QString::fromStdString(me.body)));
+            return false;
+        }
     }
 
-    bool ok = false;
-    const QString identity = QInputDialog::getText(nullptr, QStringLiteral("Sign in to AltoriaPlay"),
-        QStringLiteral("Username or email:"), QLineEdit::Normal, {}, &ok).trimmed();
-    if (!ok || identity.isEmpty()) return false;
-    const QString password = QInputDialog::getText(nullptr, QStringLiteral("Sign in to AltoriaPlay"),
-        QStringLiteral("Password:"), QLineEdit::Password, {}, &ok);
-    if (!ok || password.isEmpty()) return false;
-    const auto login = altoria::studio_login(apiBase.toStdString(), identity.toStdString(), password.toStdString());
-    if (!login.ok || login.token.empty()) {
-        QMessageBox::warning(nullptr, QStringLiteral("Sign in failed"),
-            QString::fromStdString(login.body.empty() ? "Login was not accepted." : login.body));
+    const auto account = altoria::gui::showAuthDialog(nullptr, apiBase, QStringLiteral("Player"));
+    if (!account.authenticated || account.token.empty()) {
+        if (!account.error.isEmpty())
+            QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay authentication"), account.error);
         return false;
     }
+
     std::string saveError;
-    if (!altoria::save_player_token(login.token, saveError)) {
+    if (!altoria::save_player_token(account.token, saveError)) {
         QMessageBox::warning(nullptr, QStringLiteral("Secure storage"), QString::fromStdString(saveError));
+        // Keep the user signed in for this process even when OS keyring storage
+        // is unavailable. The token is not written to a plaintext config file.
     }
-    token = QString::fromStdString(login.token);
+    token = QString::fromStdString(account.token);
     return true;
 }
 
