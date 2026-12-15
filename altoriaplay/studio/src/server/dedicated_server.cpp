@@ -228,11 +228,23 @@ bool DedicatedServer::start(const DedicatedServerConfig& config, std::string& er
         return false;
     }
     const bool platformConfigured = config.platform_game_id > 0 || !config.platform_server_key.empty() ||
-        !config.advertise_host.empty();
-    if (platformConfigured && (config.platform_game_id <= 0 || config.api_base_url.empty() ||
-        config.platform_server_key.size() < 32 || config.advertise_host.empty())) {
-        error = "AltoriaPlay matchmaking requires --game-id, --game-version (current published version), --api-url, --advertise, and ALTORIAPLAY_GAME_SERVER_KEY";
-        return false;
+        !config.advertise_host.empty() || !config.api_base_url.empty() || config.platform_game_version > 0;
+    if (platformConfigured) {
+        std::vector<std::string> missing;
+        if (config.platform_game_id <= 0) missing.emplace_back("--game-id must be a positive game ID");
+        if (config.platform_game_version <= 0) missing.emplace_back("--game-version must be the positive current published version");
+        if (config.api_base_url.empty()) missing.emplace_back("--api-url is empty (or ALTORIA_API_URL is not set)");
+        if (config.advertise_host.empty()) missing.emplace_back("--advertise is empty");
+        if (config.platform_server_key.empty()) missing.emplace_back("ALTORIAPLAY_GAME_SERVER_KEY is not set in this PowerShell process");
+        else if (config.platform_server_key.size() < 32) missing.emplace_back("ALTORIAPLAY_GAME_SERVER_KEY is shorter than 32 characters");
+        if (!missing.empty()) {
+            error = "AltoriaPlay matchmaking configuration is incomplete: ";
+            for (std::size_t i = 0; i < missing.size(); ++i) {
+                if (i) error += "; ";
+                error += missing[i];
+            }
+            return false;
+        }
     }
     if (!platformConfigured && !is_loopback_bind(config.bind_address) && config.authentication_token.size() < 32) {
         error = "non-loopback binds require matchmaking registration or a legacy authentication token of at least 32 characters";
