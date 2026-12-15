@@ -6,6 +6,11 @@
 #include <QJsonObject>
 #include <QNetworkRequest>
 #include <QUrl>
+#include <QFile>
+#include <QFileInfo>
+#include <QHttpMultiPart>
+#include <QHttpPart>
+#include <QMimeDatabase>
 
 namespace altoria::qt {
 
@@ -35,6 +40,49 @@ QNetworkReply* PlatformClient::apiRequest(const QByteArray& method, const QStrin
     const QByteArray payload = body.isEmpty() ? QByteArray("{}") :
         QJsonDocument(body).toJson(QJsonDocument::Compact);
     return request(method, path, payload, "application/json", 15000);
+}
+
+QNetworkReply* PlatformClient::uploadGroupImages(const QByteArray& method, const QString& path,
+                                                        const QJsonObject& fields,
+                                                        const QString& iconFilePath, const QString& coverFilePath) {
+    auto* multipart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        QHttpPart part;
+        part.setHeader(QNetworkRequest::ContentDispositionHeader,
+                       QVariant(QStringLiteral("form-data; name=\"%1\"").arg(it.key())));
+        part.setBody(it.value().toVariant().toString().toUtf8());
+        multipart->append(part);
+    }
+    auto appendFile = [multipart](const QString& filePath, const QString& fieldName) -> bool {
+        if (filePath.isEmpty()) return true;
+        auto* file = new QFile(filePath);
+        if (!file->open(QIODevice::ReadOnly)) { delete file; return false; }
+        QHttpPart part;
+        const QString filename = QFileInfo(filePath).fileName();
+        part.setHeader(QNetworkRequest::ContentDispositionHeader,
+            QVariant(QStringLiteral("form-data; name=\"%1\"; filename=\"%2\"").arg(fieldName, filename)));
+        QMimeDatabase mime;
+        part.setHeader(QNetworkRequest::ContentTypeHeader, mime.mimeTypeForFile(filePath).name());
+        part.setBodyDevice(file);
+        file->setParent(multipart);
+        multipart->append(part);
+        return true;
+    };
+    if (!appendFile(iconFilePath, QStringLiteral("icon_file")) ||
+        !appendFile(coverFilePath, QStringLiteral("cover_file"))) {
+        delete multipart;
+        return nullptr;
+    }
+    QNetworkRequest req(QUrl(apiBase_ + path));
+    req.setRawHeader("Accept", "application/json");
+    req.setRawHeader("User-Agent", "AltoriaPlay-Player/2.0");
+    if (!token_.isEmpty()) req.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
+    QNetworkReply* reply = nullptr;
+    if (method == "POST") reply = manager_.post(req, multipart);
+    else if (method == "PUT") reply = manager_.put(req, multipart);
+    else reply = manager_.sendCustomRequest(req, method, multipart);
+    multipart->setParent(reply);
+    return reply;
 }
 
 QNetworkReply* PlatformClient::getCurrentUser() {

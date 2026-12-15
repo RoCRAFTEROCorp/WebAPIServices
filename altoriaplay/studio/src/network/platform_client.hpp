@@ -17,6 +17,9 @@ public:
     QString apiBase() const { return apiBase_; }
 
     QNetworkReply* apiRequest(const QByteArray& method, const QString& path, const QJsonObject& body = {});
+    QNetworkReply* uploadGroupImages(const QByteArray& method, const QString& path,
+                                     const QJsonObject& fields,
+                                     const QString& iconFilePath, const QString& coverFilePath);
 
     QNetworkReply* getCurrentUser();
     QNetworkReply* getPublicProfile(qint64 userId);

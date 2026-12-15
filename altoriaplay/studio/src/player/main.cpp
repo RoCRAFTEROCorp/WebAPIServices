@@ -15,6 +15,7 @@
 #include <QDir>
 #include <QDockWidget>
 #include <QFile>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -1067,10 +1068,12 @@ private:
         const QString name = QInputDialog::getText(this, "Create group", "Group name:", QLineEdit::Normal, {}, &ok).trimmed();
         if (!ok || name.isEmpty()) return;
         const QString desc = QInputDialog::getMultiLineText(this, "Create group", "Description:").trimmed();
-        const QString icon = QInputDialog::getText(this, "Create group", "Icon URL (optional):").trimmed();
-        const QString cover = QInputDialog::getText(this, "Create group", "Cover URL (optional):").trimmed();
-        auto* reply = platform_->apiRequest("POST", "/altoriaplay-service/groups",
-            QJsonObject{{"name", name}, {"description", desc}, {"icon_url", icon}, {"cover_url", cover}});
+        const QString icon = QFileDialog::getOpenFileName(this, "Choose group icon (optional)", {},
+            "Images (*.png *.jpg *.jpeg *.gif *.webp);;All files (*.*)");
+        const QString cover = QFileDialog::getOpenFileName(this, "Choose group cover (optional)", {},
+            "Images (*.png *.jpg *.jpeg *.gif *.webp);;All files (*.*)");
+        const auto fields = QJsonObject{{"name", name}, {"description", desc}};
+        auto* reply = platform_->uploadGroupImages("POST", "/altoriaplay-service/groups", fields, icon, cover);
         if (!reply) return;
         connect(reply, &QNetworkReply::finished, this, [this, reply] {
             if (reply->error() != QNetworkReply::NoError) showApiFailure("Create group", reply);
@@ -1140,7 +1143,15 @@ private:
         const QString base=QString("/altoriaplay-service/groups/%1").arg(id);
         bool ok=false;
         if(action=="Invite friend"){QStringList names;QVector<qint64> ids;for(int i=0;i<friendsList_->count();++i){auto*it=friendsList_->item(i);names<<it->text();ids<<it->data(Qt::UserRole).toLongLong();}if(names.isEmpty())return;auto n=QInputDialog::getItem(this,"Invite group member","Friend:",names,0,false,&ok);int i=names.indexOf(n);if(ok&&i>=0)call("POST",base+"/invites",{{"user_id",ids[i]}});}
-        else if(action=="Edit group name/description"){auto n=QInputDialog::getText(this,"Group settings","Name:",QLineEdit::Normal,g.value("name").toString(),&ok);if(!ok)return;auto d=QInputDialog::getMultiLineText(this,"Group settings","Description:",g.value("description").toString(),&ok);if(!ok)return;auto icon=QInputDialog::getText(this,"Group settings","Icon URL (empty clears it):",QLineEdit::Normal,g.value("icon_url").toString(),&ok);if(!ok)return;auto cover=QInputDialog::getText(this,"Group settings","Cover URL (empty clears it):",QLineEdit::Normal,g.value("cover_url").toString(),&ok);if(ok)call("PATCH",base+"/settings",{{"name",n},{"description",d},{"icon_url",icon},{"cover_url",cover}});}
+        else if(action=="Edit group name/description") {
+            const auto n=QInputDialog::getText(this,"Group settings","Name:",QLineEdit::Normal,g.value("name").toString(),&ok); if(!ok)return;
+            const auto d=QInputDialog::getMultiLineText(this,"Group settings","Description:",g.value("description").toString(),&ok); if(!ok)return;
+            const auto icon=QFileDialog::getOpenFileName(this,"Choose replacement group icon (Cancel keeps current)",{},"Images (*.png *.jpg *.jpeg *.gif *.webp);;All files (*.*)");
+            const auto cover=QFileDialog::getOpenFileName(this,"Choose replacement group cover (Cancel keeps current)",{},"Images (*.png *.jpg *.jpeg *.gif *.webp);;All files (*.*)");
+            auto* upload=platform_->uploadGroupImages("PATCH",base+"/settings",{{"name",n},{"description",d}},icon,cover);
+            if(upload) connect(upload,&QNetworkReply::finished,this,[this,upload]{if(upload->error()!=QNetworkReply::NoError)showApiFailure("Group settings",upload);else statusBar()->showMessage("Group settings and images updated.",4000);upload->deleteLater();loadGroups();});
+            else QMessageBox::warning(this,"Group settings","Could not open one of the selected image files.");
+        }
         else if(action=="Change join policy / member cap"){auto p=QInputDialog::getItem(this,"Group config","Join policy:",{"open","invite_only","closed"},0,false,&ok);if(!ok)return;int cap=QInputDialog::getInt(this,"Group config","Maximum members:",g.value("config").toObject().value("max_members").toInt(500),1,10000,1,&ok);if(ok)call("PATCH",base+"/config",{{"config_json",QJsonObject{{"join_policy",p},{"max_members",cap}}}});}
         else if(action=="View roles"){auto*r=platform_->apiRequest("GET",base+"/roles");if(r)connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());if(r->error()!=QNetworkReply::NoError)showApiFailure("Group roles",r);else QMessageBox::information(this,"Group roles",QString::fromUtf8(QJsonDocument(jsonArrayFrom(d)).toJson(QJsonDocument::Indented)));r->deleteLater();});}
         else if(action=="Create role"){auto n=QInputDialog::getText(this,"Create role","Role name:",QLineEdit::Normal,{},&ok);if(!ok)return;auto raw=QInputDialog::getMultiLineText(this,"Role permissions","Permissions JSON (e.g. {\"invite_members\":true}):","{}",&ok);if(!ok)return;auto parsed=parseJson(raw.toUtf8());if(!parsed.isObject()){QMessageBox::warning(this,"Role permissions","Enter a valid JSON object.");return;}call("POST",base+"/roles",{{"name",n},{"permissions",parsed.object()}});}
