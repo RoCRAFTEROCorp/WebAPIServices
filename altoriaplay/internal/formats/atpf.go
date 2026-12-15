@@ -40,6 +40,24 @@ type Instance struct {
 	Properties map[string]any `json:"properties,omitempty"`
 }
 
+// UnmarshalJSON accepts the legacy class_name spelling while keeping class as
+// the canonical field emitted by the platform. This keeps Go and the C++
+// Studio/Player readers interoperable with older place/model documents.
+func (i *Instance) UnmarshalJSON(data []byte) error {
+	type plain Instance
+	decoded := &struct {
+		ClassName string `json:"class_name"`
+		*plain
+	}{plain: (*plain)(i)}
+	if err := json.Unmarshal(data, decoded); err != nil {
+		return err
+	}
+	if strings.TrimSpace(i.Class) == "" {
+		i.Class = decoded.ClassName
+	}
+	return nil
+}
+
 type Asset struct {
 	Kind    string `json:"kind"`
 	ID      string `json:"id"`
@@ -115,18 +133,48 @@ func ValidateATPF(raw []byte) error {
 
 // ValidateATML applies the model-specific size bound and the same DataModel
 // structural checks used by places.
+func ValidateATPM(raw []byte) error {
+	doc, err := DecodeATPM(raw)
+	if err != nil {
+		return err
+	}
+	return validateModelDocument(doc, "ATPM")
+}
+
+// ValidateATML applies the model-specific size bound and the same DataModel
+// structural checks used by places.
 func ValidateATML(raw []byte) error {
 	doc, err := DecodeATML(raw)
 	if err != nil {
 		return err
 	}
+	return validateModelDocument(doc, "ATML")
+}
+
+// ValidateATXM validates the XML envelope and the logical document carried by
+// its Base64 payload before an asset is accepted by the platform.
+func ValidateATXM(raw []byte) error {
+	doc, err := DecodeATXM(raw)
+	if err != nil {
+		return err
+	}
+	return validateModelDocument(doc, "ATXM")
+}
+
+func validateModelDocument(doc *ATDocument, formatName string) error {
 	if strings.TrimSpace(doc.Name) == "" || len(doc.Name) > 128 {
-		return errors.New("ATML model name must contain 1-128 characters")
+		return fmt.Errorf("%s model name must contain 1-128 characters", formatName)
+	}
+	if len(doc.EngineVersion) > 128 {
+		return fmt.Errorf("%s engine_version exceeds 128 characters", formatName)
 	}
 	if len(doc.Instances) > 100_000 {
-		return errors.New("ATML contains too many instances (maximum 100000)")
+		return fmt.Errorf("%s contains too many instances (maximum 100000)", formatName)
 	}
-	return validateInstances(doc.Instances, "ATML")
+	if len(doc.Assets) > 10_000 {
+		return fmt.Errorf("%s contains too many assets (maximum 10000)", formatName)
+	}
+	return validateInstances(doc.Instances, formatName)
 }
 
 func validateInstances(instances []Instance, formatName string) error {
@@ -364,7 +412,7 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 			return nil, err
 		}
 	case "model", "mesh", "atpm":
-		if _, err := DecodeATPM(raw); err != nil {
+		if err := ValidateATPM(raw); err != nil {
 			return nil, err
 		}
 	case "atml":
@@ -372,7 +420,7 @@ func ValidateAsset(kind, b64 string) ([]byte, error) {
 			return nil, err
 		}
 	case "xml", "atxm":
-		if _, err := DecodeATXM(raw); err != nil {
+		if err := ValidateATXM(raw); err != nil {
 			return nil, err
 		}
 	case "game", "atpf":

@@ -31,12 +31,16 @@ struct ATDocument {
 
 bool write_atpf(const std::string& path, const ATDocument& doc, std::string& err);
 bool read_atpf (const std::string& path, ATDocument& doc, std::string& err);
+bool read_atpf_bytes(const std::string& bytes, ATDocument& doc, std::string& err);
 bool write_atpm(const std::string& path, const ATDocument& doc, std::string& err);
 bool read_atpm (const std::string& path, ATDocument& doc, std::string& err);
+bool read_atpm_bytes(const std::string& bytes, ATDocument& doc, std::string& err);
 bool write_atml(const std::string& path, const ATDocument& doc, std::string& err);
 bool read_atml (const std::string& path, ATDocument& doc, std::string& err);
+bool read_atml_bytes(const std::string& bytes, ATDocument& doc, std::string& err);
 std::string generate_instance_id();
 bool write_atxm(const std::string& path, const ATDocument& doc, std::string& err);
 bool read_atxm (const std::string& path, ATDocument& doc, std::string& err);
+bool read_atxm_bytes(const std::string& bytes, ATDocument& doc, std::string& err);
 
 } // namespace altoria

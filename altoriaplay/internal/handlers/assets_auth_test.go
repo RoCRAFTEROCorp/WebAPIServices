@@ -242,3 +242,56 @@ func TestNonOwnerCannotInferPrivateAssetDependencyState(t *testing.T) {
 		t.Fatalf("non-owner request changed the other user's asset (viewer=%d)", viewerID)
 	}
 }
+
+func TestWornAvatarAssetIsPublicOnlyWhilePublishedAndWorn(t *testing.T) {
+	st, _, ownerID, _ := newAssetUploadTestContext(t)
+	_, _, _, catalogID := seedAssetAuthFixture(t, st, ownerID)
+	blob := []byte("public-worn-avatar-mesh")
+	if _, err := st.DB.Exec(`UPDATE catalog_items SET asset_blob=?,published=1 WHERE id=?`, blob, catalogID); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.SetPathValue("user_id", fmt.Sprint(ownerID))
+		req.SetPathValue("item_id", fmt.Sprint(catalogID))
+		response := httptest.NewRecorder()
+		DownloadWornAvatarItemAsset(st).ServeHTTP(response, req)
+		return response
+	}
+
+	// It is not enough for an item to be published: it must currently appear
+	// in the requested user's public avatar.
+	if response := call(); response.Code != http.StatusNotFound {
+		t.Fatalf("unworn item returned %d, want 404", response.Code)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at,equipped) VALUES(?,?,?,1)`, ownerID, catalogID, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO user_avatar_items(user_id,catalog_item_id,equipped_at) VALUES(?,?,?)`, ownerID, catalogID, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	response := call()
+	if response.Code != http.StatusOK || response.Body.String() != string(blob) {
+		t.Fatalf("worn public item returned %d with body %q", response.Code, response.Body.String())
+	}
+	if response.Header().Get("X-Content-Type-Options") != "nosniff" || response.Header().Get("ETag") == "" {
+		t.Fatal("public avatar asset response is missing content-safety or cache validators")
+	}
+	if _, err := st.DB.Exec(`DELETE FROM user_inventory WHERE user_id=? AND catalog_item_id=?`, ownerID, catalogID); err != nil {
+		t.Fatal(err)
+	}
+	if response := call(); response.Code != http.StatusNotFound {
+		t.Fatalf("stale worn record without inventory ownership returned %d, want 404", response.Code)
+	}
+
+	if _, err := st.DB.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at,equipped) VALUES(?,?,?,1)`, ownerID, catalogID, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(`UPDATE catalog_items SET published=0 WHERE id=?`, catalogID); err != nil {
+		t.Fatal(err)
+	}
+	if response := call(); response.Code != http.StatusNotFound {
+		t.Fatalf("unpublished worn item returned %d, want 404", response.Code)
+	}
+}

@@ -279,6 +279,16 @@ QNetworkReply* PlatformClient::getMyAvatar() {
     return request("GET", "/altoriaplay-service/users/me/avatar", {}, {});
 }
 
+QNetworkReply* PlatformClient::getUserAvatar(qint64 userId) {
+    if (userId <= 0) return nullptr;
+    return request("GET", QString("/altoriaplay-service/users/%1/avatar").arg(userId), {}, {}, 15000);
+}
+
+QNetworkReply* PlatformClient::downloadUserAvatarItemAsset(qint64 userId, qint64 itemId) {
+    if (userId <= 0 || itemId <= 0) return nullptr;
+    return request("GET", QString("/altoriaplay-service/users/%1/avatar/items/%2/asset").arg(userId).arg(itemId), {}, {}, 240000);
+}
+
 QNetworkReply* PlatformClient::listCatalog() {
     return request("GET", "/altoriaplay-service/catalog", {}, {});
 }

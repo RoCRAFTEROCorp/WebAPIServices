@@ -3,6 +3,7 @@ package formats
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -179,5 +180,44 @@ func TestValidateATPFRejectsParentCycle(t *testing.T) {
 	}
 	if err := ValidateATPF(raw); err == nil || !strings.Contains(err.Error(), "parent cycle") {
 		t.Fatalf("expected parent cycle validation error, got %v", err)
+	}
+}
+
+func TestInstanceUnmarshalAcceptsLegacyClassName(t *testing.T) {
+	var instance Instance
+	if err := json.Unmarshal([]byte(`{"class_name":"MeshPart","name":"LegacyMesh"}`), &instance); err != nil {
+		t.Fatal(err)
+	}
+	if instance.Class != "MeshPart" || instance.Name != "LegacyMesh" {
+		t.Fatalf("legacy class_name was not mapped: %#v", instance)
+	}
+	if err := json.Unmarshal([]byte(`{"class":"Part","class_name":"MeshPart","name":"Canonical"}`), &instance); err != nil {
+		t.Fatal(err)
+	}
+	if instance.Class != "Part" {
+		t.Fatalf("canonical class field did not take precedence: %#v", instance)
+	}
+}
+
+func TestATPMAndATXMValidationRejectMalformedInstanceData(t *testing.T) {
+	doc := &ATDocument{Name: "malformed model", Instances: []Instance{{
+		Class: "MeshPart", Name: "Broken", Transform: []float64{1, 0, 0},
+	}}}
+	atpm, err := EncodeATPM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPM(atpm); err == nil {
+		t.Fatal("ATPM validator accepted an invalid transform")
+	}
+	if _, err := ValidateAsset("atpm", base64.StdEncoding.EncodeToString(atpm)); err == nil {
+		t.Fatal("catalog asset validator accepted malformed ATPM instance data")
+	}
+	atxm, err := EncodeATXM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATXM(atxm); err == nil {
+		t.Fatal("ATXM validator accepted an invalid transform")
 	}
 }

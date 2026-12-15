@@ -120,6 +120,127 @@ int main() {
         }
     }
 
+    // In-memory readers are used by the platform downloader and must behave
+    // exactly like the file-based parsers.
+    {
+        std::ifstream input(dir / "roundtrip.atpm", std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        ATDocument decoded;
+        std::string memoryError;
+        if (!read_atpm_bytes(bytes, decoded, memoryError) || decoded.name != document.name) {
+            std::cerr << "ATPM in-memory reader failed: " << memoryError << '\n';
+            ok = false;
+        }
+    }
+
+    // All four in-memory entry points must accept the same bytes as their
+    // corresponding file readers; Player downloads should not need temp files.
+    {
+        struct MemoryReaderCase {
+            const char* fileName;
+            bool (*reader)(const std::string&, ATDocument&, std::string&);
+        };
+        const MemoryReaderCase cases[] = {
+            {"roundtrip.atpf", read_atpf_bytes},
+            {"roundtrip.atpm", read_atpm_bytes},
+            {"roundtrip.atml", read_atml_bytes},
+            {"roundtrip.atxm", read_atxm_bytes},
+        };
+        for (const auto& testCase : cases) {
+            std::ifstream input(dir / testCase.fileName, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            ATDocument decoded;
+            std::string memoryError;
+            if (!input || !testCase.reader(bytes, decoded, memoryError) || decoded.name != document.name) {
+                std::cerr << "in-memory reader failed for " << testCase.fileName << ": " << memoryError << '\n';
+                ok = false;
+            }
+        }
+    }
+
+    // Updating a string property must not flatten or discard typed data that
+    // the editor has not touched (booleans, numbers, arrays and nested objects).
+    {
+        ATDocument typed = document;
+        typed.instances.back().properties_json =
+            "{\"enabled\":true,\"mass\":12.5,\"tags\":[\"a\",\"b\"],\"nested\":{\"x\":1},\"name\":\"before\"}";
+        typed.instances.back().properties["name"] = "after";
+        const auto typedPath = dir / "typed-properties.atpf";
+        std::string typedError;
+        ATDocument decoded;
+        if (!write_atpf(typedPath.string(), typed, typedError) ||
+            !read_atpf(typedPath.string(), decoded, typedError) || decoded.instances.empty()) {
+            std::cerr << "typed property round-trip failed: " << typedError << '\n';
+            ok = false;
+        } else {
+            const std::string& properties = decoded.instances.back().properties_json;
+            if (properties.find("\"enabled\":true") == std::string::npos ||
+                properties.find("\"mass\":12.5") == std::string::npos ||
+                properties.find("\"tags\":[\"a\",\"b\"]") == std::string::npos ||
+                properties.find("\"nested\":{\"x\":1}") == std::string::npos ||
+                decoded.instances.back().properties["name"] != "after") {
+                std::cerr << "typed JSON properties were not preserved/overlaid correctly\n";
+                ok = false;
+            }
+        }
+    }
+
+    // Transform floats are serialized with round-trip precision, not the
+    // default six significant digits of an iostream.
+    {
+        ATDocument precision = document;
+        precision.instances.back().transform[12] = 0.123456791f;
+        const auto precisionPath = dir / "transform-precision.atpf";
+        std::string precisionError;
+        ATDocument decoded;
+        if (!write_atpf(precisionPath.string(), precision, precisionError) ||
+            !read_atpf(precisionPath.string(), decoded, precisionError) || decoded.instances.empty() ||
+            decoded.instances.back().transform[12] != precision.instances.back().transform[12]) {
+            std::cerr << "transform float precision was not preserved: " << precisionError << '\n';
+            ok = false;
+        }
+    }
+
+    // XML attribute order/quote style and base64 whitespace are legal in XML.
+    {
+        std::ifstream input(dir / "roundtrip.atxm", std::ios::binary);
+        std::string xml((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        const auto start = xml.find("<altoria");
+        const auto end = xml.find('>', start);
+        if (start == std::string::npos || end == std::string::npos) {
+            std::cerr << "generated ATXM root could not be located\n";
+            ok = false;
+        } else {
+            xml.replace(start, end - start + 1, "<altoria version='1' format='atxm'>");
+            const auto payloadStart = xml.find("<payload>");
+            const auto payloadEnd = xml.find("</payload>", payloadStart);
+            if (payloadStart != std::string::npos && payloadEnd != std::string::npos) {
+                const std::string payload = xml.substr(payloadStart + 9, payloadEnd - payloadStart - 9);
+                std::string wrapped;
+                for (std::size_t i = 0; i < payload.size(); ++i) {
+                    wrapped.push_back(payload[i]);
+                    if (i % 64 == 63) wrapped.push_back('\n');
+                }
+                xml.replace(payloadStart + 9, payloadEnd - payloadStart - 9, wrapped);
+                ATDocument decoded;
+                std::string xmlError;
+                if (!read_atxm_bytes(xml, decoded, xmlError) || decoded.name != document.name) {
+                    std::cerr << "ATXM in-memory reader rejected legal XML formatting: " << xmlError << '\n';
+                    ok = false;
+                }
+            }
+        }
+    }
+    {
+        const std::string invalidXml = "<altoria format='atxm' version='1'><payload>SGVsbG8$=</payload></altoria>";
+        ATDocument decoded;
+        std::string xmlError;
+        if (read_atxm_bytes(invalidXml, decoded, xmlError)) {
+            std::cerr << "ATXM parser accepted invalid base64 characters\n";
+            ok = false;
+        }
+    }
+
     // Hierarchy validation must reject broken references and cycles before writing.
     ATDocument invalid = document;
     invalid.instances.back().parent_id = "missing-parent";

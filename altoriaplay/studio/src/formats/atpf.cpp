@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
+#include <locale>
+#include <string_view>
 #include <atomic>
 #include <chrono>
 #include <unordered_map>
@@ -25,16 +27,6 @@ void put_u32le(std::ostream& f,uint32_t v){char b[4]={(char)(v&255),(char)((v>>8
 bool get_u32le(std::istream& f,uint32_t&v){unsigned char b[4];f.read((char*)b,4);if(!f)return false;v=(uint32_t)b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24);return true;}
 
 std::string escape_json(const std::string&s){std::ostringstream o;for(unsigned char c:s){switch(c){case '"':o<<"\\\"";break;case '\\':o<<"\\\\";break;case '\b':o<<"\\b";break;case '\f':o<<"\\f";break;case '\n':o<<"\\n";break;case '\r':o<<"\\r";break;case '\t':o<<"\\t";break;default:if(c<0x20)o<<"\\u"<<std::hex<<(int)c<<std::dec;else o<<char(c);}}return o.str();}
-std::string doc_to_json(const ATDocument&d){
- std::ostringstream o;o<<"{\"name\":\""<<escape_json(d.name)<<"\",\"description\":\""<<escape_json(d.description)<<"\",\"platform_game_id\":"<<d.platform_game_id<<",\"engine_version\":\""<<escape_json(d.engine_version)<<"\"";
- if(!d.world_json.empty())o<<",\"world\":"<<d.world_json;
- o<<",\"instances\":[";
- for(size_t i=0;i<d.instances.size();++i){if(i)o<<",";const auto&it=d.instances[i];o<<"{\"id\":\""<<escape_json(it.id)<<"\",\"parent_id\":\""<<escape_json(it.parent_id)<<"\",\"class\":\""<<escape_json(it.class_name)<<"\",\"name\":\""<<escape_json(it.name)<<"\",\"transform\":[";
- for(int k=0;k<16;++k){if(k)o<<",";if(!std::isfinite(it.transform[k]))return {};o<<it.transform[k];}o<<"],\"properties\":";if(!it.properties_json.empty())o<<it.properties_json;else{o<<"{";bool first=true;for(const auto&p:it.properties){if(!first)o<<",";first=false;o<<"\""<<escape_json(p.first)<<"\":\""<<escape_json(p.second)<<"\"";}o<<"}";}o<<"}";
- }o<<"],\"assets\":[";
- for(size_t i=0;i<d.assets.size();++i){if(i)o<<",";const auto&a=d.assets[i];o<<"{\"kind\":\""<<escape_json(a.kind)<<"\",\"id\":\""<<escape_json(a.id)<<"\",\"data_b64\":\""<<escape_json(a.data_b64)<<"\"}";}
- o<<"]}";return o.str();
-}
 struct J {using Arr=std::vector<J>;using Obj=std::map<std::string,J>;std::variant<std::nullptr_t,bool,double,std::string,Arr,Obj> v=nullptr;};
 class Parser {
     const std::string& source_;
@@ -249,13 +241,81 @@ std::string dump_json(const J&j){
  if(auto*a=std::get_if<J::Arr>(&j.v)){std::string o="[";for(size_t i=0;i<a->size();++i){if(i)o+=",";o+=dump_json((*a)[i]);}return o+"]";}
  auto*o=std::get_if<J::Obj>(&j.v);std::string out="{";bool first=true;for(const auto&kv:*o){if(!first)out+=",";first=false;out+="\""+escape_json(kv.first)+"\":"+dump_json(kv.second);}return out+"}";
 }
+bool merged_properties_json(const Instance& instance, std::string& output) {
+    J::Obj merged;
+    if (!instance.properties_json.empty()) {
+        J parsed;
+        Parser parser(instance.properties_json);
+        if (!parser.parse(parsed)) return false;
+        const auto* object = std::get_if<J::Obj>(&parsed.v);
+        if (!object) return false;
+        merged = *object;
+    }
+    // The string map is the editor/runtime's mutable view. Overlay it on the
+    // original typed JSON object so edits are not lost while numbers, booleans,
+    // arrays and nested objects that the editor does not understand survive.
+    for (const auto& property : instance.properties) {
+        J value;
+        value.v = property.second;
+        merged[property.first] = std::move(value);
+    }
+    J root;
+    root.v = std::move(merged);
+    output = dump_json(root);
+    return true;
+}
+
+std::string doc_to_json(const ATDocument& d) {
+    std::ostringstream o;
+    o.imbue(std::locale::classic());
+    o << std::setprecision(std::numeric_limits<float>::max_digits10);
+    o << "{\"name\":\"" << escape_json(d.name)
+      << "\",\"description\":\"" << escape_json(d.description)
+      << "\",\"platform_game_id\":" << d.platform_game_id
+      << ",\"engine_version\":\"" << escape_json(d.engine_version) << "\"";
+    if (!d.world_json.empty()) {
+        J world;
+        Parser worldParser(d.world_json);
+        if (!worldParser.parse(world)) return {};
+        o << ",\"world\":" << dump_json(world);
+    }
+    o << ",\"instances\":[";
+    for (size_t i = 0; i < d.instances.size(); ++i) {
+        if (i) o << ',';
+        const auto& instance = d.instances[i];
+        o << "{\"id\":\"" << escape_json(instance.id)
+          << "\",\"parent_id\":\"" << escape_json(instance.parent_id)
+          << "\",\"class\":\"" << escape_json(instance.class_name)
+          << "\",\"name\":\"" << escape_json(instance.name)
+          << "\",\"transform\":[";
+        for (int k = 0; k < 16; ++k) {
+            if (k) o << ',';
+            if (!std::isfinite(instance.transform[k])) return {};
+            o << instance.transform[k];
+        }
+        std::string properties;
+        if (!merged_properties_json(instance, properties)) return {};
+        o << "],\"properties\":" << properties << '}';
+    }
+    o << "],\"assets\":[";
+    for (size_t i = 0; i < d.assets.size(); ++i) {
+        if (i) o << ',';
+        const auto& asset = d.assets[i];
+        o << "{\"kind\":\"" << escape_json(asset.kind)
+          << "\",\"id\":\"" << escape_json(asset.id)
+          << "\",\"data_b64\":\"" << escape_json(asset.data_b64) << "\"}";
+    }
+    o << "]}";
+    return o.str();
+}
+
 const J* member(const J&j,const char*k){auto*o=std::get_if<J::Obj>(&j.v);if(!o)return nullptr;auto i=o->find(k);return i==o->end()?nullptr:&i->second;}
 bool getstr(const J&j,const char*k,std::string&o){auto*x=member(j,k);if(!x)return false;auto*s=std::get_if<std::string>(&x->v);if(!s)return false;o=*s;return true;}
 bool validate_instance_hierarchy(const ATDocument& doc, std::string& err);
 bool parse_doc(const std::string&json,ATDocument&doc,std::string&err){J root;Parser p(json);if(!p.parse(root)){err="invalid JSON document";return false;}std::string name,engine;if(!getstr(root,"name",name)||!getstr(root,"engine_version",engine)){err="document name or engine_version missing";return false;}doc=ATDocument{};doc.name=name;getstr(root,"description",doc.description);if(const J* game_id=member(root,"platform_game_id")){if(auto* number=std::get_if<double>(&game_id->v);number && *number>=0 && *number<=9007199254740991.0)doc.platform_game_id=static_cast<uint64_t>(*number);}doc.engine_version=engine;
  if(const J* world=member(root,"world"))doc.world_json=dump_json(*world);
  auto*inst=member(root,"instances");if(!inst){err="instances array missing";return false;}auto*a=std::get_if<J::Arr>(&inst->v);if(!a||a->size()>100000){err="instances must be an array of at most 100000 entries";return false;}
- size_t instance_index=0;for(const auto&v:*a){Instance it;getstr(v,"id",it.id);getstr(v,"parent_id",it.parent_id);if(it.id.empty())it.id="legacy-"+std::to_string(++instance_index);if(!getstr(v,"class",it.class_name)||!getstr(v,"name",it.name)){err="instance class/name missing";return false;}auto*t=member(v,"transform");auto*ta=t?std::get_if<J::Arr>(&t->v):nullptr;if(!ta||ta->size()!=16){err="instance transform must contain 16 numbers";return false;}for(int k=0;k<16;k++){auto*n=std::get_if<double>(&(*ta)[k].v);if(!n||!std::isfinite(*n)||std::fabs(*n)>std::numeric_limits<float>::max()){err="invalid transform number";return false;}it.transform[k]=static_cast<float>(*n);}auto*props=member(v,"properties");if(props){auto*po=std::get_if<J::Obj>(&props->v);if(!po){err="instance properties must be an object";return false;}it.properties_json=dump_json(*props);for(const auto&kv:*po){auto*x=std::get_if<std::string>(&kv.second.v);if(x)it.properties[kv.first]=*x;}}doc.instances.push_back(std::move(it));}
+ size_t instance_index=0;for(const auto&v:*a){Instance it;getstr(v,"id",it.id);getstr(v,"parent_id",it.parent_id);if(it.id.empty())it.id="legacy-"+std::to_string(++instance_index);if(!getstr(v,"class",it.class_name) && !getstr(v,"class_name",it.class_name)){err="instance class/class_name missing";return false;}if(!getstr(v,"name",it.name)||it.class_name.empty()||it.name.empty()||it.class_name.size()>128||it.name.size()>128){err="instance class/name must contain 1-128 characters";return false;}auto*t=member(v,"transform");auto*ta=t?std::get_if<J::Arr>(&t->v):nullptr;if(!ta||ta->size()!=16){err="instance transform must contain 16 numbers";return false;}for(int k=0;k<16;k++){auto*n=std::get_if<double>(&(*ta)[k].v);if(!n||!std::isfinite(*n)||std::fabs(*n)>std::numeric_limits<float>::max()){err="invalid transform number";return false;}it.transform[k]=static_cast<float>(*n);}auto*props=member(v,"properties");if(props){auto*po=std::get_if<J::Obj>(&props->v);if(!po){err="instance properties must be an object";return false;}it.properties_json=dump_json(*props);for(const auto&kv:*po){auto*x=std::get_if<std::string>(&kv.second.v);if(x)it.properties[kv.first]=*x;}}doc.instances.push_back(std::move(it));}
  auto*assets=member(root,"assets");if(assets){auto*aa=std::get_if<J::Arr>(&assets->v);if(!aa||aa->size()>10000){err="assets must be an array of at most 10000 entries";return false;}for(const auto&v:*aa){Asset a;getstr(v,"kind",a.kind);getstr(v,"id",a.id);getstr(v,"data_b64",a.data_b64);doc.assets.push_back(std::move(a));}}
  if (!validate_instance_hierarchy(doc, err)) return false;
  return true;
@@ -302,33 +362,54 @@ bool validate_instance_hierarchy(const ATDocument& doc, std::string& err) {
  return true;
 }
 
-bool read_container(const std::string& path, const char magic[4], ATDocument& doc, std::string& err, bool tail) {
- std::ifstream f(path, std::ios::binary);
- if (!f) { err = "cannot open " + path; return false; }
- char m[4]; uint32_t version = 0, payload_size = 0;
- f.read(m, 4);
- if (!f || !get_u32le(f, version) || !get_u32le(f, payload_size) || std::memcmp(m, magic, 4)) {
-  err = "invalid file magic/header"; return false;
- }
- if (version != kVersion) { err = "unsupported format version"; return false; }
- const uint64_t max_file_size = tail ? kMaxPlaceBytes : kMaxAssetBytes;
- f.seekg(0, std::ios::end);
- const std::streamoff file_size = f.tellg();
- if (file_size < 12 || static_cast<uint64_t>(file_size) > max_file_size ||
-     static_cast<uint64_t>(payload_size) > static_cast<uint64_t>(file_size - 12) ||
-     (!tail && static_cast<uint64_t>(payload_size) != static_cast<uint64_t>(file_size - 12))) {
-  err = "format payload length is invalid or exceeds its size limit"; return false;
- }
- f.seekg(12, std::ios::beg);
- std::string json(payload_size, '\0');
- f.read(json.data(), static_cast<std::streamsize>(payload_size));
- if (!f) { err = "truncated format payload"; return false; }
- if (!parse_doc(json, doc, err)) return false;
- if (tail) {
-  std::vector<uint8_t> binary_tail((std::istreambuf_iterator<char>(f)), {});
-  doc.binary_tail = std::move(binary_tail);
- }
- return true;
+bool read_container_bytes(const std::string& raw, const char magic[4], ATDocument& doc,
+                          std::string& err, bool tail) {
+    if (raw.size() < 12 || raw.size() > (tail ? kMaxPlaceBytes : kMaxAssetBytes) ||
+        std::memcmp(raw.data(), magic, 4) != 0) {
+        err = "invalid file magic/header or file exceeds its size limit";
+        return false;
+    }
+    const auto* header = reinterpret_cast<const unsigned char*>(raw.data() + 4);
+    const uint32_t version = static_cast<uint32_t>(header[0]) |
+        (static_cast<uint32_t>(header[1]) << 8) |
+        (static_cast<uint32_t>(header[2]) << 16) |
+        (static_cast<uint32_t>(header[3]) << 24);
+    const uint32_t payload_size = static_cast<uint32_t>(header[4]) |
+        (static_cast<uint32_t>(header[5]) << 8) |
+        (static_cast<uint32_t>(header[6]) << 16) |
+        (static_cast<uint32_t>(header[7]) << 24);
+    if (version != kVersion) { err = "unsupported format version"; return false; }
+    const uint64_t remaining = static_cast<uint64_t>(raw.size() - 12);
+    if (static_cast<uint64_t>(payload_size) > remaining || (!tail && payload_size != remaining)) {
+        err = "format payload length is invalid or exceeds its size limit";
+        return false;
+    }
+    const std::string json(raw.data() + 12, payload_size);
+    ATDocument parsed;
+    if (!parse_doc(json, parsed, err)) return false;
+    if (tail) {
+        parsed.binary_tail.assign(raw.begin() + static_cast<std::ptrdiff_t>(12u + payload_size), raw.end());
+    }
+    doc = std::move(parsed);
+    return true;
+}
+
+bool read_container(const std::string& path, const char magic[4], ATDocument& doc,
+                    std::string& err, bool tail) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) { err = "cannot open " + path; return false; }
+    file.seekg(0, std::ios::end);
+    const std::streamoff file_size = file.tellg();
+    const uint64_t maximum = tail ? kMaxPlaceBytes : kMaxAssetBytes;
+    if (file_size < 12 || static_cast<uint64_t>(file_size) > maximum) {
+        err = "file is truncated or exceeds its size limit";
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    std::string raw(static_cast<std::size_t>(file_size), '\0');
+    file.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    if (!file) { err = "could not read complete file"; return false; }
+    return read_container_bytes(raw, magic, doc, err, tail);
 }
 
 bool write_container(const std::string& path, const char magic[4], const ATDocument& doc, std::string& err, bool tail) {
@@ -353,17 +434,159 @@ bool write_container(const std::string& path, const char magic[4], const ATDocum
 }
 
 std::string b64encode(const std::string&in){static const char*t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";std::string o;for(size_t i=0;i<in.size();i+=3){unsigned a=(unsigned char)in[i],b=i+1<in.size()?(unsigned char)in[i+1]:0,c=i+2<in.size()?(unsigned char)in[i+2]:0;o+=t[a>>2];o+=t[((a&3)<<4)|(b>>4)];o+=i+1<in.size()?t[((b&15)<<2)|(c>>6)]:'=';o+=i+2<in.size()?t[c&63]:'=';}return o;}
-bool b64decode(const std::string&s,std::string&o){static const std::string t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";int val=0,bits=-8;for(char c:s){if(c=='=')break;auto p=t.find(c);if(p==std::string::npos)return false;val=(val<<6)+(int)p;bits+=6;if(bits>=0){o+=(char)((val>>bits)&255);bits-=8;}}return true;}
+bool b64decode(const std::string& source, std::string& output) {
+    static constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string clean;
+    clean.reserve(source.size());
+    for (unsigned char ch : source) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        clean.push_back(static_cast<char>(ch));
+    }
+    if (clean.empty() || (clean.size() % 4) != 0) return false;
+    output.clear();
+    output.reserve((clean.size() / 4) * 3);
+    for (std::size_t i = 0; i < clean.size(); i += 4) {
+        const bool last = i + 4 == clean.size();
+        const auto a = alphabet.find(clean[i]);
+        const auto b = alphabet.find(clean[i + 1]);
+        if (a == std::string_view::npos || b == std::string_view::npos) return false;
+        const bool pad2 = clean[i + 2] == '=';
+        const bool pad3 = clean[i + 3] == '=';
+        if ((pad2 || pad3) && !last) return false;
+        if (pad2 && !pad3) return false;
+        const auto c = pad2 ? 0u : alphabet.find(clean[i + 2]);
+        const auto d = pad3 ? 0u : alphabet.find(clean[i + 3]);
+        if (c == std::string_view::npos || d == std::string_view::npos) return false;
+        if (pad2 && (b & 0x0fu) != 0u) return false;
+        if (!pad2 && pad3 && (c & 0x03u) != 0u) return false;
+        const uint32_t value = (static_cast<uint32_t>(a) << 18u) |
+            (static_cast<uint32_t>(b) << 12u) |
+            (static_cast<uint32_t>(c) << 6u) | static_cast<uint32_t>(d);
+        output.push_back(static_cast<char>((value >> 16u) & 0xffu));
+        if (!pad2) output.push_back(static_cast<char>((value >> 8u) & 0xffu));
+        if (!pad3) output.push_back(static_cast<char>(value & 0xffu));
+    }
+    return true;
 }
-bool write_atpf(const std::string&p,const ATDocument&d,std::string&e){return write_container(p,kMagicATPF,d,e,true);}
-bool read_atpf(const std::string&p,ATDocument&d,std::string&e){return read_container(p,kMagicATPF,d,e,true);}
-bool write_atpm(const std::string&p,const ATDocument&d,std::string&e){return write_container(p,kMagicATPM,d,e,false);}
-bool read_atpm(const std::string&p,ATDocument&d,std::string&e){return read_container(p,kMagicATPM,d,e,false);}
+}
+bool write_atpf(const std::string& path, const ATDocument& doc, std::string& err) {
+    return write_container(path, kMagicATPF, doc, err, true);
+}
+bool read_atpf(const std::string& path, ATDocument& doc, std::string& err) {
+    return read_container(path, kMagicATPF, doc, err, true);
+}
+bool read_atpf_bytes(const std::string& bytes, ATDocument& doc, std::string& err) {
+    return read_container_bytes(bytes, kMagicATPF, doc, err, true);
+}
+bool write_atpm(const std::string& path, const ATDocument& doc, std::string& err) {
+    return write_container(path, kMagicATPM, doc, err, false);
+}
+bool read_atpm(const std::string& path, ATDocument& doc, std::string& err) {
+    return read_container(path, kMagicATPM, doc, err, false);
+}
+bool read_atpm_bytes(const std::string& bytes, ATDocument& doc, std::string& err) {
+    return read_container_bytes(bytes, kMagicATPM, doc, err, false);
+}
+bool write_atml(const std::string& path, const ATDocument& doc, std::string& err) {
+    return write_container(path, kMagicATML, doc, err, false);
+}
+bool read_atml(const std::string& path, ATDocument& doc, std::string& err) {
+    return read_container(path, kMagicATML, doc, err, false);
+}
+bool read_atml_bytes(const std::string& bytes, ATDocument& doc, std::string& err) {
+    return read_container_bytes(bytes, kMagicATML, doc, err, false);
+}
 
-bool write_atml(const std::string& p, const ATDocument& d, std::string& e) { return write_container(p, kMagicATML, d, e, false); }
-bool read_atml(const std::string& p, ATDocument& d, std::string& e) { return read_container(p, kMagicATML, d, e, false); }
-bool write_atxm(const std::string&path,const ATDocument&doc,std::string&err){if(!validate_instance_hierarchy(doc,err))return false;std::string j=doc_to_json(doc);if(j.empty()){err="document is empty or invalid";return false;}std::string x="<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<altoria format=\"atxm\" version=\"1\"><payload>"+b64encode(j)+"</payload></altoria>\n";if(x.size()>kMaxAssetBytes){err="ATXM document exceeds 50 MiB";return false;}std::ofstream f(path,std::ios::binary|std::ios::trunc);if(!f){err="cannot open "+path;return false;}f.write(x.data(),x.size());return (bool)f;}
-bool read_atxm(const std::string&path,ATDocument&doc,std::string&err){std::ifstream f(path,std::ios::binary);if(!f){err="cannot open "+path;return false;}std::string x((std::istreambuf_iterator<char>(f)),{});if(x.size()>kMaxAssetBytes){err="ATXM exceeds 50 MiB size limit";return false;}auto a=x.find("<altoria");auto p=x.find("<payload>");auto q=x.find("</payload>");if(a==std::string::npos||p==std::string::npos||q==std::string::npos||q<p+9||x.find("format=\"atxm\"",a)==std::string::npos||x.find("version=\"1\"",a)==std::string::npos){err="invalid ATXM document";return false;}std::string j;if(!b64decode(x.substr(p+9,q-(p+9)),j)){err="invalid ATXM base64 payload";return false;}return parse_doc(j,doc,err);}
+bool write_atxm(const std::string& path, const ATDocument& doc, std::string& err) {
+    if (!validate_instance_hierarchy(doc, err)) return false;
+    const std::string json = doc_to_json(doc);
+    if (json.empty()) { err = "document is empty or invalid"; return false; }
+    const std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<altoria format=\"atxm\" version=\"1\"><payload>" + b64encode(json) +
+        "</payload></altoria>\n";
+    if (xml.size() > kMaxAssetBytes) { err = "ATXM document exceeds 50 MiB"; return false; }
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) { err = "cannot open " + path; return false; }
+    file.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+    if (!file) { err = "failed writing ATXM document"; return false; }
+    return true;
+}
+
+bool read_atxm_bytes(const std::string& xml, ATDocument& doc, std::string& err) {
+    if (xml.empty() || xml.size() > kMaxAssetBytes) {
+        err = "ATXM is empty or exceeds 50 MiB size limit";
+        return false;
+    }
+    // Parse the small, deliberately constrained XML envelope without accepting
+    // DTDs/entities. Attribute order and either quote style are both legal XML.
+    const auto rootStart = xml.find("<altoria");
+    if (rootStart == std::string::npos ||
+        (rootStart + 8 < xml.size() && !std::isspace(static_cast<unsigned char>(xml[rootStart + 8])) && xml[rootStart + 8] != '>')) {
+        err = "ATXM root element is missing";
+        return false;
+    }
+    const auto rootEnd = xml.find('>', rootStart + 8);
+    if (rootEnd == std::string::npos) { err = "ATXM root element is truncated"; return false; }
+    const std::string attributes = xml.substr(rootStart + 8, rootEnd - (rootStart + 8));
+    const auto readAttribute = [&](std::string_view name) -> std::string {
+        std::size_t cursor = 0;
+        while ((cursor = attributes.find(name, cursor)) != std::string::npos) {
+            const bool leftBoundary = cursor == 0 || std::isspace(static_cast<unsigned char>(attributes[cursor - 1]));
+            std::size_t p = cursor + name.size();
+            if (!leftBoundary) { cursor = p; continue; }
+            while (p < attributes.size() && std::isspace(static_cast<unsigned char>(attributes[p]))) ++p;
+            if (p >= attributes.size() || attributes[p++] != '=') { cursor = p; continue; }
+            while (p < attributes.size() && std::isspace(static_cast<unsigned char>(attributes[p]))) ++p;
+            if (p >= attributes.size() || (attributes[p] != '\"' && attributes[p] != '\'')) return {};
+            const char quote = attributes[p++];
+            const auto finish = attributes.find(quote, p);
+            if (finish == std::string::npos) return {};
+            return attributes.substr(p, finish - p);
+        }
+        return {};
+    };
+    if (readAttribute("format") != "atxm" || readAttribute("version") != "1") {
+        err = "unsupported or invalid ATXM root attributes";
+        return false;
+    }
+    const auto payloadStartTag = xml.find("<payload>", rootEnd + 1);
+    const auto payloadEndTag = xml.find("</payload>", payloadStartTag == std::string::npos ? rootEnd + 1 : payloadStartTag + 9);
+    if (payloadStartTag == std::string::npos || payloadEndTag == std::string::npos || payloadEndTag < payloadStartTag + 9) {
+        err = "ATXM payload element is missing or malformed";
+        return false;
+    }
+    const auto rootClose = xml.find("</altoria>", payloadEndTag + 10);
+    if (rootClose == std::string::npos) { err = "ATXM root closing element is missing"; return false; }
+    const std::string trailing = xml.substr(rootClose + 10);
+    if (trailing.find_first_not_of(" \t\r\n") != std::string::npos) {
+        err = "unexpected content after ATXM root element";
+        return false;
+    }
+    const std::string encoded = xml.substr(payloadStartTag + 9, payloadEndTag - (payloadStartTag + 9));
+    std::string json;
+    if (!b64decode(encoded, json) || json.size() > kMaxAssetBytes) {
+        err = "ATXM base64 payload is invalid or exceeds its size limit";
+        return false;
+    }
+    return parse_doc(json, doc, err);
+}
+
+bool read_atxm(const std::string& path, ATDocument& doc, std::string& err) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) { err = "cannot open " + path; return false; }
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || static_cast<uint64_t>(size) > kMaxAssetBytes) {
+        err = "ATXM is empty or exceeds 50 MiB size limit";
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!file) { err = "could not read complete ATXM document"; return false; }
+    return read_atxm_bytes(bytes, doc, err);
+}
+
 std::string generate_instance_id() {
     static std::atomic<uint64_t> counter{0};
     const auto ticks = static_cast<uint64_t>(

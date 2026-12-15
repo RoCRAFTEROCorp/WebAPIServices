@@ -817,8 +817,9 @@ void DedicatedServer::broadcast_state() {
         const auto& motion = entry.second.controller.motion();
         if (!first) out << ',';
         first = false;
-        out << "{\"id\":" << entry.first << ",\"p\":["
-            << motion.x << ',' << motion.y << ',' << motion.z << "],\"health\":" << entry.second.controller.health() << ",\"max_health\":" << entry.second.controller.max_health() << ",\"v\":["
+        out << "{\"id\":" << entry.first << ",\"account_user_id\":" << entry.second.account_user_id
+            << ",\"p\":[" << motion.x << ',' << motion.y << ',' << motion.z
+            << "],\"health\":" << entry.second.controller.health() << ",\"max_health\":" << entry.second.controller.max_health() << ",\"v\":["
             << motion.velocity_x << ',' << motion.velocity_y << ',' << motion.velocity_z
             << "],\"state\":" << static_cast<int>(motion.state) << "}";
     }

@@ -3,6 +3,7 @@
 #include "network/network.hpp"
 #include "network/platform_client.hpp"
 #include "engine/character.hpp"
+#include "engine/mesh.hpp"
 #include "scripting/luau_runtime.hpp"
 #include "core/datamodel/datamodel.hpp"
 
@@ -70,6 +71,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <limits>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -183,7 +185,116 @@ bool writeAtomically(const QString& path, const QByteArray& data, QString& error
     return true;
 }
 
+bool parseEmbeddedAvatarMesh(const std::string& bytes, altoria::engine::MeshData& mesh,
+                             std::string& error) {
+    if (bytes.empty() || bytes.size() > 128u * 1024u * 1024u) {
+        error = "model asset is empty or exceeds 128 MiB";
+        return false;
+    }
+    if (altoria::engine::is_glb(bytes))
+        return altoria::engine::parse_glb(bytes, mesh, error);
+    const auto first = bytes.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos &&
+        (bytes.compare(first, 2, "v ") == 0 || bytes.compare(first, 2, "o ") == 0 ||
+         bytes.compare(first, 1, "#") == 0))
+        return altoria::engine::parse_obj(bytes, mesh, error);
+    return false;
+}
+
+bool decodeAvatarMeshAsset(const QByteArray& payload, altoria::engine::MeshData& mesh,
+                           QString& errorText) {
+    if (payload.isEmpty() || payload.size() > 128 * 1024 * 1024) {
+        errorText = QStringLiteral("Avatar model is empty or exceeds the 128 MiB client limit.");
+        return false;
+    }
+    const std::string bytes(payload.constData(), static_cast<std::size_t>(payload.size()));
+    std::string parseError;
+    if (parseEmbeddedAvatarMesh(bytes, mesh, parseError)) return true;
+
+    ATDocument model;
+    bool decoded = false;
+    if (bytes.size() >= 4 && bytes.compare(0, 4, "ATPM") == 0)
+        decoded = altoria::read_atpm_bytes(bytes, model, parseError);
+    else if (bytes.size() >= 4 && bytes.compare(0, 4, "ATML") == 0)
+        decoded = altoria::read_atml_bytes(bytes, model, parseError);
+    else if (bytes.find("<altoria") != std::string::npos)
+        decoded = altoria::read_atxm_bytes(bytes, model, parseError);
+    else if (bytes.size() >= 4 && bytes.compare(0, 4, "ATPF") == 0)
+        decoded = altoria::read_atpf_bytes(bytes, model, parseError);
+    if (!decoded) {
+        errorText = parseError.empty()
+            ? QStringLiteral("The downloaded item is not a supported GLB, OBJ, ATPM, ATML or ATXM model.")
+            : QString::fromStdString(parseError);
+        return false;
+    }
+
+    // Model files can carry mesh bytes as document assets, or as a base64
+    // MeshPart property. Preserve the document's instance-to-asset reference
+    // instead of treating the complete ATPM/ATML file as one giant mesh.
+    std::unordered_map<std::string, std::string> embeddedAssets;
+    for (const auto& asset : model.assets) {
+        if (asset.id.empty() || asset.data_b64.empty()) continue;
+        embeddedAssets.emplace(asset.id, asset.data_b64);
+        const QByteArray assetBytes = QByteArray::fromBase64(QByteArray::fromStdString(asset.data_b64));
+        std::string embeddedError;
+        if (!assetBytes.isEmpty() && parseEmbeddedAvatarMesh(
+                std::string(assetBytes.constData(), static_cast<std::size_t>(assetBytes.size())), mesh, embeddedError))
+            return true;
+    }
+    for (const auto& instance : model.instances) {
+        if (instance.class_name != "MeshPart" && instance.class_name != "Part") continue;
+        QJsonParseError jsonError{};
+        const QJsonDocument properties = QJsonDocument::fromJson(
+            QByteArray::fromStdString(instance.properties_json), &jsonError);
+        if (!properties.isObject()) continue;
+        const QJsonObject object = properties.object();
+        QString encoded = object.value(QStringLiteral("mesh_data_b64")).toString();
+        if (encoded.isEmpty()) encoded = object.value(QStringLiteral("mesh_b64")).toString();
+        if (encoded.isEmpty()) {
+            const std::string assetId = object.value(QStringLiteral("mesh_asset_id")).toString().toStdString();
+            const auto found = embeddedAssets.find(assetId);
+            if (found != embeddedAssets.end()) encoded = QString::fromStdString(found->second);
+        }
+        if (encoded.isEmpty()) continue;
+        const QByteArray assetBytes = QByteArray::fromBase64(encoded.toUtf8());
+        std::string embeddedError;
+        if (!assetBytes.isEmpty() && parseEmbeddedAvatarMesh(
+                std::string(assetBytes.constData(), static_cast<std::size_t>(assetBytes.size())), mesh, embeddedError))
+            return true;
+    }
+    errorText = QStringLiteral("The %1 document was valid, but it contains no supported embedded GLB/OBJ mesh.").arg(
+        bytes.compare(0, 4, "ATPM") == 0 ? QStringLiteral("ATPM") :
+        bytes.compare(0, 4, "ATML") == 0 ? QStringLiteral("ATML") :
+        bytes.find("<altoria") != std::string::npos ? QStringLiteral("ATXM") : QStringLiteral("ATPF"));
+    return false;
+}
+
 class GameViewport final : public QOpenGLWidget, protected QOpenGLFunctions {
+    struct AvatarAppearance {
+        QColor head{QStringLiteral("#e5b79b")};
+        QColor torso{QStringLiteral("#2f65b5")};
+        QColor leftArm{QStringLiteral("#e5b79b")};
+        QColor rightArm{QStringLiteral("#e5b79b")};
+        QColor leftLeg{QStringLiteral("#343d52")};
+        QColor rightLeg{QStringLiteral("#343d52")};
+    };
+    struct RemoteAvatar {
+        QVector3D position;
+        QVector3D target;
+        qint64 accountUserId = 0;
+        float gaitPhase = 0.0f;
+        bool initialized = false;
+    };
+    struct AvatarMeshResource {
+        qint64 itemId = 0;
+        QString assetType;
+        QString name;
+        altoria::engine::MeshData mesh;
+        QOpenGLBuffer vertexBuffer{QOpenGLBuffer::VertexBuffer};
+        QOpenGLBuffer indexBuffer{QOpenGLBuffer::IndexBuffer};
+        QOpenGLVertexArrayObject vao;
+        bool uploaded = false;
+    };
 public:
     explicit GameViewport(QWidget* parent = nullptr) : QOpenGLWidget(parent) {
         QSurfaceFormat format;
@@ -201,7 +312,13 @@ public:
         groundHeight_ = 0.0f;
         spawnX_ = 0.0f;
         spawnZ_ = 0.0f;
+        documentMeshes_.clear();
         if (!document_) return;
+
+        std::unordered_map<std::string, const altoria::Asset*> assetsById;
+        for (const auto& asset : document_->assets)
+            if (!asset.id.empty()) assetsById.emplace(asset.id, &asset);
+
         for (const auto& instance : document_->instances) {
             if (instance.class_name == "SpawnLocation") {
                 float halfHeight = 0.5f;
@@ -214,8 +331,37 @@ public:
                 spawnX_ = instance.transform[12];
                 spawnZ_ = instance.transform[14];
                 controller_.respawn(spawnX_, groundHeight_, spawnZ_);
-                break;
             }
+            if (instance.class_name != "MeshPart") continue;
+
+            QByteArray encoded;
+            QJsonParseError jsonError{};
+            const QJsonDocument properties = QJsonDocument::fromJson(
+                QByteArray::fromStdString(instance.properties_json), &jsonError);
+            if (properties.isObject()) {
+                const QJsonObject object = properties.object();
+                QString data = object.value(QStringLiteral("mesh_data_b64")).toString();
+                if (data.isEmpty()) data = object.value(QStringLiteral("mesh_b64")).toString();
+                if (!data.isEmpty()) encoded = QByteArray::fromBase64(data.toUtf8());
+                if (encoded.isEmpty()) {
+                    QString assetId = object.value(QStringLiteral("mesh_asset_id")).toString();
+                    if (assetId.isEmpty()) assetId = object.value(QStringLiteral("mesh_id")).toString();
+                    const auto found = assetsById.find(assetId.toStdString());
+                    if (found != assetsById.end())
+                        encoded = QByteArray::fromBase64(QByteArray::fromStdString(found->second->data_b64));
+                }
+            }
+            if (encoded.isEmpty()) {
+                const auto direct = instance.properties.find("mesh_data_b64");
+                if (direct != instance.properties.end())
+                    encoded = QByteArray::fromBase64(QByteArray::fromStdString(direct->second));
+            }
+            if (encoded.isEmpty()) continue;
+            auto resource = std::make_shared<AvatarMeshResource>();
+            QString decodeError;
+            if (!decodeAvatarMeshAsset(encoded, resource->mesh, decodeError)) continue;
+            resource->name = QString::fromStdString(instance.name);
+            documentMeshes_.emplace(instance.id, std::move(resource));
         }
         update();
     }
@@ -254,6 +400,7 @@ public:
             }
             visiblePlayers.insert(playerId);
             auto& avatar = remotePlayers_[playerId];
+            avatar.accountUserId = player.value(QStringLiteral("account_user_id")).toVariant().toLongLong();
             avatar.target = QVector3D(x, y, z);
             if (!avatar.initialized) {
                 avatar.position = avatar.target;
@@ -267,6 +414,50 @@ public:
         update();
     }
 
+    void setLocalAccountUserId(qint64 userId) {
+        localAccountUserId_ = std::max<qint64>(0, userId);
+        update();
+    }
+
+    void setAvatarAppearance(qint64 userId, const QJsonObject& appearance) {
+        if (userId <= 0) return;
+        AvatarAppearance avatar;
+        const QJsonObject colors = appearance.value(QStringLiteral("body_colors")).toObject();
+        auto applyColor = [&colors](const QString& key, QColor& target) {
+            const QString value = colors.value(key).toString().trimmed();
+            const QColor parsed(value);
+            if (parsed.isValid()) target = parsed;
+        };
+        applyColor(QStringLiteral("head"), avatar.head);
+        applyColor(QStringLiteral("torso"), avatar.torso);
+        applyColor(QStringLiteral("left_arm"), avatar.leftArm);
+        applyColor(QStringLiteral("right_arm"), avatar.rightArm);
+        applyColor(QStringLiteral("left_leg"), avatar.leftLeg);
+        applyColor(QStringLiteral("right_leg"), avatar.rightLeg);
+        avatarAppearances_[userId] = std::move(avatar);
+        update();
+    }
+
+    void setAvatarAccessoryMesh(qint64 userId, qint64 itemId, const QString& assetType,
+                                const QString& name, altoria::engine::MeshData mesh) {
+        if (userId <= 0 || itemId <= 0 || mesh.vertices.empty() || mesh.indices.empty()) return;
+        auto resource = std::make_shared<AvatarMeshResource>();
+        resource->itemId = itemId;
+        resource->assetType = assetType;
+        resource->name = name;
+        resource->mesh = std::move(mesh);
+        auto& items = avatarMeshes_[userId];
+        for (auto& existing : items) {
+            if (existing && existing->itemId == itemId) {
+                existing = std::move(resource);
+                update();
+                return;
+            }
+        }
+        items.push_back(std::move(resource));
+        update();
+    }
+
     void step(float dt) {
         altoria::engine::CharacterInput input;
         input.move_x = (keys_.contains(Qt::Key_D) ? 1.0f : 0.0f) - (keys_.contains(Qt::Key_A) ? 1.0f : 0.0f);
@@ -275,9 +466,15 @@ public:
         input.jump = keys_.contains(Qt::Key_Space);
         input.sprint = keys_.contains(Qt::Key_Shift);
         controller_.step(dt, input, groundHeight_);
+        const float localMove = std::abs(input.move_x) + std::abs(input.move_z);
+        if (localMove > 0.05f) gaitPhase_ += dt * (input.sprint ? 12.0f : 8.0f);
+        else gaitPhase_ *= std::max(0.0f, 1.0f - dt * 5.0f);
         const float interpolation = 1.0f - std::exp(-12.0f * std::clamp(dt, 0.0f, 0.1f));
-        for (auto& entry : remotePlayers_)
-            entry.second.position += (entry.second.target - entry.second.position) * interpolation;
+        for (auto& entry : remotePlayers_) {
+            const QVector3D delta = entry.second.target - entry.second.position;
+            if (delta.lengthSquared() > 0.0025f) entry.second.gaitPhase += dt * 8.0f;
+            entry.second.position += delta * interpolation;
+        }
         update();
     }
 
@@ -308,6 +505,20 @@ public:
     ~GameViewport() override {
         if (context()) {
             makeCurrent();
+            for (auto& group : avatarMeshes_) {
+                for (auto& resource : group.second) {
+                    if (!resource) continue;
+                    resource->vao.destroy();
+                    resource->vertexBuffer.destroy();
+                    resource->indexBuffer.destroy();
+                }
+            }
+            for (auto& entry : documentMeshes_) {
+                if (!entry.second) continue;
+                entry.second->vao.destroy();
+                entry.second->vertexBuffer.destroy();
+                entry.second->indexBuffer.destroy();
+            }
             cubeVao_.destroy();
             cubeBuffer_.destroy();
             doneCurrent();
@@ -374,10 +585,11 @@ protected:
         glClearColor(0.055f, 0.075f, 0.11f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (!program_.isLinked() || !cubeBuffer_.isCreated()) return;
+
         const auto& player = controller_.motion();
         QMatrix4x4 view;
         const float distance = cameraDistance_;
-        const QVector3D target(player.x, player.y + 1.0f, player.z);
+        const QVector3D target(player.x, player.y + 1.18f, player.z);
         const QVector3D eye = target + QVector3D(std::sin(cameraYaw_) * distance * std::cos(cameraElevation_),
             std::sin(cameraElevation_) * distance, std::cos(cameraYaw_) * distance * std::cos(cameraElevation_));
         view.lookAt(eye, target, QVector3D(0, 1, 0));
@@ -388,51 +600,233 @@ protected:
         program_.bind();
         cubeVao_.bind();
 
-        if (!document_) return;
-        for (const auto& instance : document_->instances) {
-            if (instance.class_name != "Part" && instance.class_name != "MeshPart" &&
-                instance.class_name != "SpawnLocation" && instance.class_name != "Terrain") continue;
-            QMatrix4x4 model;
-            for (int column = 0; column < 4; ++column)
-                for (int row = 0; row < 4; ++row)
-                    model(row, column) = instance.transform[column * 4 + row];
-            const auto size = instance.properties.find("size");
-            float sx = 4.0f, sy = 1.0f, sz = 2.0f;
-            if (size != instance.properties.end()) {
-                const auto parts = QString::fromStdString(size->second).split(',');
-                if (parts.size() >= 3) {
-                    sx = std::clamp(std::abs(parts[0].toFloat()), 0.1f, 10000.0f);
-                    sy = std::clamp(std::abs(parts[1].toFloat()), 0.1f, 10000.0f);
-                    sz = std::clamp(std::abs(parts[2].toFloat()), 0.1f, 10000.0f);
+        if (document_) {
+            for (const auto& instance : document_->instances) {
+                if (instance.class_name != "Part" && instance.class_name != "MeshPart" &&
+                    instance.class_name != "SpawnLocation" && instance.class_name != "Terrain") continue;
+                if (instance.class_name == "MeshPart" && documentMeshes_.find(instance.id) != documentMeshes_.end())
+                    continue;
+                QMatrix4x4 model;
+                for (int column = 0; column < 4; ++column)
+                    for (int row = 0; row < 4; ++row)
+                        model(row, column) = instance.transform[column * 4 + row];
+                const auto size = instance.properties.find("size");
+                float sx = 4.0f, sy = 1.0f, sz = 2.0f;
+                if (size != instance.properties.end()) {
+                    const auto parts = QString::fromStdString(size->second).split(',');
+                    if (parts.size() >= 3) {
+                        sx = std::clamp(std::abs(parts[0].toFloat()), 0.1f, 10000.0f);
+                        sy = std::clamp(std::abs(parts[1].toFloat()), 0.1f, 10000.0f);
+                        sz = std::clamp(std::abs(parts[2].toFloat()), 0.1f, 10000.0f);
+                    }
                 }
+                model.scale(sx * 0.5f, sy * 0.5f, sz * 0.5f);
+                QColor color = instance.class_name == "SpawnLocation" ? QColor("#4d9870") : QColor("#6686ad");
+                const auto colorProperty = instance.properties.find("color");
+                if (colorProperty != instance.properties.end()) {
+                    QColor parsed(QString::fromStdString(colorProperty->second));
+                    if (parsed.isValid()) color = parsed;
+                }
+                setColor(color);
+                program_.setUniformValue("uMvp", vp * model);
+                glDrawArrays(GL_TRIANGLES, 0, 36);
             }
-            model.scale(sx * 0.5f, sy * 0.5f, sz * 0.5f);
-            QColor color = instance.class_name == "SpawnLocation" ? QColor("#4d9870") : QColor("#6686ad");
-            program_.setUniformValue("uColor", QVector4D(color.redF(), color.greenF(), color.blueF(), 1.0f));
-            program_.setUniformValue("uMvp", vp * model);
-            glDrawArrays(GL_TRIANGLES, 0, 36);
         }
 
-        // The local avatar and remote avatars are rendered separately from the place DataModel.
-        QMatrix4x4 avatar;
-        avatar.translate(player.x, player.y + 0.9f, player.z);
-        avatar.scale(0.45f, 0.9f, 0.35f);
-        program_.setUniformValue("uColor", QVector4D(0.25f, 0.62f, 0.95f, 1.0f));
-        program_.setUniformValue("uMvp", vp * avatar);
-        glDrawArrays(GL_TRIANGLES, 0, 36);
-
+        // The player is a segmented R15-style rig, not the old single blue
+        // placeholder block. Each body region is coloured from the platform
+        // appearance response; remote rigs use the account ID in server state.
+        drawR15Avatar(vp, QVector3D(player.x, player.y, player.z), localAccountUserId_, gaitPhase_);
         for (const auto& entry : remotePlayers_) {
-            const QVector3D& remote = entry.second.position;
-            QMatrix4x4 model;
-            model.translate(remote.x(), remote.y() + 0.9f, remote.z());
-            model.scale(0.45f, 0.9f, 0.35f);
-            program_.setUniformValue("uColor", QVector4D(0.86f, 0.62f, 0.26f, 1.0f));
-            program_.setUniformValue("uMvp", vp * model);
-            glDrawArrays(GL_TRIANGLES, 0, 36);
+            const auto& remote = entry.second;
+            drawR15Avatar(vp, remote.position, remote.accountUserId, remote.gaitPhase);
         }
 
         cubeVao_.release();
+
+        // Draw uploaded, real mesh geometry after cuboids. The same GLB/OBJ
+        // mesh pipeline is shared by place MeshParts and catalog accessories.
+        if (document_) {
+            for (const auto& instance : document_->instances) {
+                const auto found = documentMeshes_.find(instance.id);
+                if (found == documentMeshes_.end() || !found->second) continue;
+                QMatrix4x4 model;
+                for (int column = 0; column < 4; ++column)
+                    for (int row = 0; row < 4; ++row)
+                        model(row, column) = instance.transform[column * 4 + row];
+                QVector3D targetSize(1.0f, 1.0f, 1.0f);
+                const auto size = instance.properties.find("size");
+                if (size != instance.properties.end()) {
+                    const auto parts = QString::fromStdString(size->second).split(',');
+                    if (parts.size() >= 3)
+                        targetSize = QVector3D(std::clamp(std::abs(parts[0].toFloat()), 0.1f, 10000.0f),
+                            std::clamp(std::abs(parts[1].toFloat()), 0.1f, 10000.0f),
+                            std::clamp(std::abs(parts[2].toFloat()), 0.1f, 10000.0f));
+                }
+                fitMeshToBox(*found->second, model, targetSize);
+                drawMeshResource(*found->second, vp, model, QColor("#c5ccd6"));
+            }
+        }
+        drawAvatarMeshes(vp, localAccountUserId_, QVector3D(player.x, player.y, player.z));
+        for (const auto& entry : remotePlayers_)
+            drawAvatarMeshes(vp, entry.second.accountUserId, entry.second.position);
         program_.release();
+    }
+
+    void setColor(const QColor& color) {
+        program_.setUniformValue("uColor", QVector4D(color.redF(), color.greenF(), color.blueF(), color.alphaF()));
+    }
+
+    void drawCuboid(const QMatrix4x4& vp, const QVector3D& center, const QVector3D& size,
+                    const QColor& color, float rotationX = 0.0f) {
+        QMatrix4x4 model;
+        model.translate(center);
+        if (std::abs(rotationX) > 0.001f) model.rotate(rotationX, 1.0f, 0.0f, 0.0f);
+        model.scale(size.x() * 0.5f, size.y() * 0.5f, size.z() * 0.5f);
+        setColor(color);
+        program_.setUniformValue("uMvp", vp * model);
+        glDrawArrays(GL_TRIANGLES, 0, 36);
+    }
+
+    void drawR15Avatar(const QMatrix4x4& vp, const QVector3D& root, qint64 accountUserId, float gaitPhase) {
+        AvatarAppearance fallback;
+        if (accountUserId == 0) {
+            fallback.torso = QColor("#d28b39");
+            fallback.leftLeg = QColor("#3d4658");
+            fallback.rightLeg = QColor("#3d4658");
+        }
+        const auto found = avatarAppearances_.find(accountUserId);
+        const AvatarAppearance& look = found == avatarAppearances_.end() ? fallback : found->second;
+        const float sway = std::sin(gaitPhase) * 0.12f;
+        const float opposite = -sway;
+        const auto at = [&root](float x, float y, float z) {
+            return QVector3D(root.x() + x, root.y() + y, root.z() + z);
+        };
+
+        // Legs and feet. The feet extend slightly forward (-Z), matching the
+        // Player movement convention used by the local controller.
+        drawCuboid(vp, at(-0.19f, 0.76f, 0.0f), QVector3D(0.32f, 0.55f, 0.34f), look.leftLeg, sway * 40.0f);
+        drawCuboid(vp, at(-0.19f, 0.31f, -0.015f), QVector3D(0.29f, 0.45f, 0.30f), look.leftLeg, sway * 24.0f);
+        drawCuboid(vp, at(-0.19f, 0.105f, -0.075f), QVector3D(0.34f, 0.20f, 0.52f), look.leftLeg);
+        drawCuboid(vp, at(0.19f, 0.76f, 0.0f), QVector3D(0.32f, 0.55f, 0.34f), look.rightLeg, opposite * 40.0f);
+        drawCuboid(vp, at(0.19f, 0.31f, -0.015f), QVector3D(0.29f, 0.45f, 0.30f), look.rightLeg, opposite * 24.0f);
+        drawCuboid(vp, at(0.19f, 0.105f, -0.075f), QVector3D(0.34f, 0.20f, 0.52f), look.rightLeg);
+
+        // Torso, waist, neck and head.
+        drawCuboid(vp, at(0.0f, 1.12f, 0.0f), QVector3D(0.68f, 0.32f, 0.32f), look.torso);
+        drawCuboid(vp, at(0.0f, 1.53f, 0.0f), QVector3D(0.76f, 0.58f, 0.35f), look.torso);
+        drawCuboid(vp, at(0.0f, 1.86f, 0.0f), QVector3D(0.18f, 0.16f, 0.18f), look.head);
+        drawCuboid(vp, at(0.0f, 2.14f, 0.0f), QVector3D(0.56f, 0.56f, 0.54f), look.head);
+
+        // Arms are split into upper/lower segments and hands. The small gait
+        // rotation makes movement readable without pretending the server has
+        // supplied skeletal animation clips.
+        drawCuboid(vp, at(-0.52f, 1.55f, 0.0f), QVector3D(0.25f, 0.49f, 0.28f), look.leftArm, opposite * 42.0f);
+        drawCuboid(vp, at(-0.53f, 1.12f, -0.01f), QVector3D(0.23f, 0.40f, 0.25f), look.leftArm, opposite * 32.0f);
+        drawCuboid(vp, at(-0.53f, 0.86f, -0.015f), QVector3D(0.25f, 0.18f, 0.26f), look.leftArm);
+        drawCuboid(vp, at(0.52f, 1.55f, 0.0f), QVector3D(0.25f, 0.49f, 0.28f), look.rightArm, sway * 42.0f);
+        drawCuboid(vp, at(0.53f, 1.12f, -0.01f), QVector3D(0.23f, 0.40f, 0.25f), look.rightArm, sway * 32.0f);
+        drawCuboid(vp, at(0.53f, 0.86f, -0.015f), QVector3D(0.25f, 0.18f, 0.26f), look.rightArm);
+
+        // Minimal front-face detail so the head reads as a character rather
+        // than another unmarked rectangular primitive.
+        const QColor faceDetail("#292d36");
+        drawCuboid(vp, at(-0.12f, 2.17f, -0.273f), QVector3D(0.055f, 0.065f, 0.018f), faceDetail);
+        drawCuboid(vp, at(0.12f, 2.17f, -0.273f), QVector3D(0.055f, 0.065f, 0.018f), faceDetail);
+        drawCuboid(vp, at(0.0f, 2.015f, -0.276f), QVector3D(0.12f, 0.025f, 0.018f), faceDetail);
+    }
+
+    bool ensureMeshUploaded(AvatarMeshResource& resource) {
+        if (resource.uploaded) return true;
+        const auto& mesh = resource.mesh;
+        if (mesh.vertices.empty() || mesh.indices.empty() ||
+            mesh.vertices.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / sizeof(altoria::engine::MeshVertex)) ||
+            mesh.indices.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / sizeof(uint32_t)))
+            return false;
+        if (!resource.vao.create() || !resource.vertexBuffer.create() || !resource.indexBuffer.create()) return false;
+        resource.vao.bind();
+        resource.vertexBuffer.bind();
+        resource.vertexBuffer.setUsagePattern(QOpenGLBuffer::StaticDraw);
+        resource.vertexBuffer.allocate(mesh.vertices.data(), static_cast<int>(mesh.vertices.size() * sizeof(altoria::engine::MeshVertex)));
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, static_cast<int>(sizeof(altoria::engine::MeshVertex)), nullptr);
+        resource.indexBuffer.bind();
+        resource.indexBuffer.setUsagePattern(QOpenGLBuffer::StaticDraw);
+        resource.indexBuffer.allocate(mesh.indices.data(), static_cast<int>(mesh.indices.size() * sizeof(uint32_t)));
+        resource.vertexBuffer.release();
+        resource.vao.release();
+        resource.uploaded = true;
+        return true;
+    }
+
+    void drawMeshResource(AvatarMeshResource& resource, const QMatrix4x4& vp,
+                          const QMatrix4x4& model, const QColor& fallbackColor) {
+        if (!ensureMeshUploaded(resource)) return;
+        resource.vao.bind();
+        const auto& primitives = resource.mesh.primitives;
+        if (primitives.empty()) {
+            setColor(fallbackColor);
+            program_.setUniformValue("uMvp", vp * model);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(resource.mesh.indices.size()),
+                           GL_UNSIGNED_INT, nullptr);
+        } else {
+            for (const auto& primitive : primitives) {
+                if (primitive.index_count == 0 ||
+                    static_cast<std::size_t>(primitive.first_index) + primitive.index_count > resource.mesh.indices.size())
+                    continue;
+                QColor color = fallbackColor;
+                if (primitive.material_index < resource.mesh.materials.size()) {
+                    const auto& material = resource.mesh.materials[primitive.material_index];
+                    color = QColor::fromRgbF(
+                        std::clamp(material.base_color[0], 0.0f, 1.0f),
+                        std::clamp(material.base_color[1], 0.0f, 1.0f),
+                        std::clamp(material.base_color[2], 0.0f, 1.0f),
+                        std::clamp(material.base_color[3], 0.0f, 1.0f));
+                }
+                setColor(color);
+                program_.setUniformValue("uMvp", vp * model);
+                const std::uintptr_t offset = static_cast<std::uintptr_t>(primitive.first_index) * sizeof(uint32_t);
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(primitive.index_count),
+                               GL_UNSIGNED_INT, reinterpret_cast<const void*>(offset));
+            }
+        }
+        resource.vao.release();
+    }
+
+    void fitMeshToBox(const AvatarMeshResource& resource, QMatrix4x4& model, const QVector3D& targetSize) {
+        const auto& mesh = resource.mesh;
+        const QVector3D minimum(mesh.bounds_min[0], mesh.bounds_min[1], mesh.bounds_min[2]);
+        const QVector3D maximum(mesh.bounds_max[0], mesh.bounds_max[1], mesh.bounds_max[2]);
+        const QVector3D extent = maximum - minimum;
+        const QVector3D center = (minimum + maximum) * 0.5f;
+        const QVector3D safeExtent(std::max(0.001f, extent.x()), std::max(0.001f, extent.y()), std::max(0.001f, extent.z()));
+        model.scale(targetSize.x() / safeExtent.x(), targetSize.y() / safeExtent.y(), targetSize.z() / safeExtent.z());
+        model.translate(-center);
+    }
+
+    void drawAvatarMeshes(const QMatrix4x4& vp, qint64 userId, const QVector3D& root) {
+        const auto found = avatarMeshes_.find(userId);
+        if (found == avatarMeshes_.end()) return;
+        int headIndex = 0;
+        for (const auto& resource : found->second) {
+            if (!resource) continue;
+            const QString type = resource->assetType.toLower();
+            QVector3D attachment(root.x(), root.y() + 2.25f + 0.04f * headIndex, root.z());
+            QVector3D targetSize(0.82f, 0.48f, 0.82f);
+            if (type.contains(QStringLiteral("back"))) {
+                attachment = QVector3D(root.x(), root.y() + 1.42f, root.z() + 0.25f);
+                targetSize = QVector3D(0.72f, 0.82f, 0.36f);
+            } else if (type.contains(QStringLiteral("face"))) {
+                attachment = QVector3D(root.x(), root.y() + 2.12f, root.z() - 0.29f);
+                targetSize = QVector3D(0.42f, 0.30f, 0.12f);
+            } else {
+                ++headIndex;
+            }
+            QMatrix4x4 model;
+            model.translate(attachment);
+            fitMeshToBox(*resource, model, targetSize);
+            drawMeshResource(*resource, vp, model, QColor("#d5d9e2"));
+        }
     }
 
     void keyPressEvent(QKeyEvent* event) override {
@@ -484,8 +878,12 @@ private:
     QOpenGLShaderProgram program_;
     QOpenGLVertexArrayObject cubeVao_;
     QOpenGLBuffer cubeBuffer_{QOpenGLBuffer::VertexBuffer};
-    struct RemoteAvatar { QVector3D position; QVector3D target; bool initialized = false; };
     std::unordered_map<qint64, RemoteAvatar> remotePlayers_;
+    std::unordered_map<qint64, AvatarAppearance> avatarAppearances_;
+    std::unordered_map<qint64, std::vector<std::shared_ptr<AvatarMeshResource>>> avatarMeshes_;
+    std::unordered_map<std::string, std::shared_ptr<AvatarMeshResource>> documentMeshes_;
+    qint64 localAccountUserId_ = 0;
+    float gaitPhase_ = 0.0f;
     QString shaderError_;
     float cameraYaw_ = 0.65f;
     float cameraElevation_ = 0.38f;
@@ -523,22 +921,70 @@ public:
         chatLayout->addWidget(gameChatHistory_, 1);
         chatLayout->addLayout(chatCompose);
         chatDock->setWidget(chatPanel);
+        chatDock->setMinimumWidth(285);
         addDockWidget(Qt::RightDockWidgetArea, chatDock);
         chatDock_ = chatDock;
         connect(sendGameChat, &QPushButton::clicked, this, [this] { sendInGameChat(); });
         connect(gameChatInput_, &QLineEdit::returnPressed, this, [this] { sendInGameChat(); });
 
         auto* coreHud = new QDockWidget(QStringLiteral("CoreGUI"), this);
+        coreHud->setObjectName(QStringLiteral("AltoriaCoreGuiDock"));
         coreHud->setFeatures(QDockWidget::NoDockWidgetFeatures);
-        auto* hudPanel = new QWidget(coreHud); auto* hudLayout = new QVBoxLayout(hudPanel);
+        coreHud->setTitleBarWidget(new QWidget(coreHud));
+        auto* hudPanel = new QWidget(coreHud);
+        hudPanel->setObjectName(QStringLiteral("AltoriaCoreGui"));
+        auto* hudLayout = new QHBoxLayout(hudPanel);
+        hudLayout->setContentsMargins(12, 6, 12, 6);
+        hudLayout->setSpacing(10);
         userLabel_ = new QLabel(QStringLiteral("Player: connecting…"), hudPanel);
-        healthBar_ = new QProgressBar(hudPanel); healthBar_->setRange(0, 100); healthBar_->setValue(100);
-        auto* backpackButton = new QPushButton(QStringLiteral("Backpack"), hudPanel);
-        hudLayout->addWidget(userLabel_); hudLayout->addWidget(healthBar_); hudLayout->addWidget(backpackButton);
-        coreHud->setWidget(hudPanel); addDockWidget(Qt::TopDockWidgetArea, coreHud);
+        userLabel_->setObjectName(QStringLiteral("CoreGuiPlayerLabel"));
+        userLabel_->setMinimumWidth(190);
+        healthBar_ = new QProgressBar(hudPanel);
+        healthBar_->setObjectName(QStringLiteral("CoreGuiHealthBar"));
+        healthBar_->setRange(0, 100);
+        healthBar_->setValue(100);
+        healthBar_->setTextVisible(true);
+        healthBar_->setMinimumWidth(170);
+        healthBar_->setMaximumWidth(260);
+        auto* backpackButton = new QPushButton(QStringLiteral("Backpack  [B]"), hudPanel);
+        auto* playersButton = new QPushButton(QStringLiteral("Players  [Tab]"), hudPanel);
+        auto* chatButton = new QPushButton(QStringLiteral("Chat"), hudPanel);
+        for (auto* button : {backpackButton, playersButton, chatButton}) {
+            button->setCursor(Qt::PointingHandCursor);
+            button->setMinimumHeight(30);
+        }
+        hudLayout->addWidget(userLabel_);
+        hudLayout->addWidget(healthBar_, 1);
+        hudLayout->addWidget(backpackButton);
+        hudLayout->addWidget(playersButton);
+        hudLayout->addWidget(chatButton);
+        coreHud->setWidget(hudPanel);
+        coreHud->setMinimumHeight(58);
+        addDockWidget(Qt::TopDockWidgetArea, coreHud);
         connect(backpackButton, &QPushButton::clicked, this, [this] { showBackpack(); });
+        connect(playersButton, &QPushButton::clicked, this, [this] { togglePlayerList(); });
+        connect(chatButton, &QPushButton::clicked, this, [this] {
+            if (chatDock_) {
+                chatDock_->setVisible(!chatDock_->isVisible());
+                if (chatDock_->isVisible()) chatDock_->raise();
+            }
+            if (viewport_) viewport_->setFocus(Qt::ShortcutFocusReason);
+        });
+        setStyleSheet(QStringLiteral(
+            "QDockWidget#AltoriaCoreGuiDock { background:#151b27; border:0; }"
+            "QWidget#AltoriaCoreGui { background:#151b27; color:#e7edf7; }"
+            "QLabel#CoreGuiPlayerLabel { color:#e7edf7; font-weight:600; padding:4px 8px; }"
+            "QProgressBar#CoreGuiHealthBar { background:#283244; border:1px solid #3b4b64; border-radius:6px; color:#f5f7fb; text-align:center; min-height:20px; }"
+            "QProgressBar#CoreGuiHealthBar::chunk { background:#2eaa70; border-radius:5px; }"
+            "QPushButton { background:#28364b; color:#e7edf7; border:1px solid #42536d; border-radius:5px; padding:5px 11px; }"
+            "QPushButton:hover { background:#354762; }"
+            "QDockWidget { color:#e7edf7; }"
+            "QListWidget { background:#101722; color:#e7edf7; border:1px solid #263449; }"
+            "QLineEdit { background:#101722; color:#e7edf7; border:1px solid #354760; border-radius:4px; padding:6px; }"
+        ));
 
         playerListDock_ = new QDockWidget(QStringLiteral("Players (Tab)"), this);
+        playerListDock_->setMinimumWidth(230);
         playerList_ = new QListWidget(playerListDock_); playerListDock_->setWidget(playerList_);
         auto* waitingPlayers = new QListWidgetItem(QStringLiteral("Waiting for players…"), playerList_);
         waitingPlayers->setData(Qt::UserRole, qint64(-1));
@@ -548,6 +994,11 @@ public:
         connect(playerListShortcut, &QShortcut::activated, this, [this] {
             if (QApplication::activeModalWidget() || (escapeMenu_ && escapeMenu_->isVisible())) return;
             togglePlayerList();
+        });
+        auto* backpackShortcut = new QShortcut(QKeySequence(Qt::Key_B), this);
+        backpackShortcut->setContext(Qt::WindowShortcut);
+        connect(backpackShortcut, &QShortcut::activated, this, [this] {
+            if (!QApplication::activeModalWidget() && !(escapeMenu_ && escapeMenu_->isVisible())) showBackpack();
         });
         auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
         escapeShortcut->setContext(Qt::WindowShortcut);
@@ -579,7 +1030,10 @@ public:
         }
     }
 
-    void attachPlatformClient(altoria::qt::PlatformClient* platform) { platform_ = platform; }
+    void attachPlatformClient(altoria::qt::PlatformClient* platform) {
+        platform_ = platform;
+        loadLocalAvatar();
+    }
 
     void connectToGameServer(const QString& host, quint16 port, const QString& joinTicket, const QString& transport) {
         if (host.trimmed().isEmpty() || port == 0 || joinTicket.size() != 64 ||
@@ -635,6 +1089,81 @@ protected:
     }
 
 private:
+    void loadLocalAvatar() {
+        if (!platform_ || localAvatarRequestInFlight_) return;
+        localAvatarRequestInFlight_ = true;
+        QNetworkReply* reply = platform_->getMyAvatar();
+        if (!reply) { localAvatarRequestInFlight_ = false; return; }
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            localAvatarRequestInFlight_ = false;
+            const QJsonDocument json = parseJson(reply->readAll());
+            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
+                localAvatarAppearance_ = apiObjectFrom(json);
+                const qint64 userId = localAvatarAppearance_.value(QStringLiteral("user_id")).toVariant().toLongLong();
+                if (userId > 0) {
+                    localAccountUserId_ = userId;
+                    if (viewport_) {
+                        viewport_->setLocalAccountUserId(userId);
+                        viewport_->setAvatarAppearance(userId, localAvatarAppearance_);
+                    }
+                    loadAvatarItemAssets(userId, localAvatarAppearance_);
+                }
+            } else {
+                statusBar()->showMessage(QStringLiteral("The platform could not load your avatar appearance: %1").arg(reply->errorString()), 6500);
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void loadRemoteAvatar(qint64 userId) {
+        if (!platform_ || userId <= 0 || userId == localAccountUserId_ ||
+            avatarLookupsInFlight_.contains(userId) || avatarUsersLoaded_.contains(userId)) return;
+        avatarLookupsInFlight_.insert(userId);
+        QNetworkReply* reply = platform_->getUserAvatar(userId);
+        if (!reply) { avatarLookupsInFlight_.remove(userId); return; }
+        connect(reply, &QNetworkReply::finished, this, [this, reply, userId] {
+            avatarLookupsInFlight_.remove(userId);
+            avatarUsersLoaded_.insert(userId);
+            const QJsonDocument json = parseJson(reply->readAll());
+            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
+                const QJsonObject appearance = apiObjectFrom(json);
+                if (viewport_) viewport_->setAvatarAppearance(userId, appearance);
+                loadAvatarItemAssets(userId, appearance);
+            }
+            reply->deleteLater();
+        });
+    }
+
+    void loadAvatarItemAssets(qint64 userId, const QJsonObject& appearance) {
+        if (!platform_ || userId <= 0) return;
+        const QJsonArray items = appearance.value(QStringLiteral("items")).toArray();
+        for (const auto& value : items) {
+            const QJsonObject item = value.toObject();
+            const qint64 itemId = item.value(QStringLiteral("catalog_item_id")).toVariant().toLongLong();
+            const QString assetType = item.value(QStringLiteral("asset_type")).toString();
+            const QString name = item.value(QStringLiteral("name")).toString();
+            if (itemId <= 0) continue;
+            const QString key = QStringLiteral("%1:%2").arg(userId).arg(itemId);
+            if (avatarAssetsInFlight_.contains(key) || avatarAssetsLoaded_.contains(key)) continue;
+            avatarAssetsInFlight_.insert(key);
+            QNetworkReply* reply = platform_->downloadUserAvatarItemAsset(userId, itemId);
+            if (!reply) { avatarAssetsInFlight_.remove(key); continue; }
+            connect(reply, &QNetworkReply::finished, this, [this, reply, userId, itemId, assetType, name, key] {
+                avatarAssetsInFlight_.remove(key);
+                const QByteArray bytes = reply->readAll();
+                if (reply->error() == QNetworkReply::NoError && !bytes.isEmpty() && bytes.size() <= 128 * 1024 * 1024) {
+                    altoria::engine::MeshData mesh;
+                    QString decodeError;
+                    if (decodeAvatarMeshAsset(bytes, mesh, decodeError)) {
+                        avatarAssetsLoaded_.insert(key);
+                        if (viewport_) viewport_->setAvatarAccessoryMesh(userId, itemId, assetType, name, std::move(mesh));
+                    }
+                }
+                reply->deleteLater();
+            });
+        }
+    }
+
     void startClientScripts() {
         if (!altoria::LuauRuntime::available()) {
             statusBar()->showMessage(QStringLiteral("Luau client scripting is unavailable in this build."), 6000);
@@ -726,12 +1255,23 @@ private:
                 } else if (type == QStringLiteral("welcome")) {
                     serverAuthenticated_ = true;
                     localPlayerId_ = object.value(QStringLiteral("player_id")).toVariant().toLongLong();
+                    const qint64 serverAccountUserId = object.value(QStringLiteral("account_user_id")).toVariant().toLongLong();
+                    // A guest/standalone game server may not provide a platform account ID.
+                    // Preserve the authenticated platform identity loaded from /users/me/avatar.
+                    if (serverAccountUserId > 0) localAccountUserId_ = serverAccountUserId;
+                    if (viewport_ && localAccountUserId_ > 0) viewport_->setLocalAccountUserId(localAccountUserId_);
+                    if (!localAvatarAppearance_.isEmpty() && localAccountUserId_ > 0 && viewport_)
+                        viewport_->setAvatarAppearance(localAccountUserId_, localAvatarAppearance_);
                     if (userLabel_) userLabel_->setText(QStringLiteral("%1 · Player ID %2").arg(loggedInName_.isEmpty() ? QStringLiteral("Logged-in user") : loggedInName_).arg(localPlayerId_));
                     if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Connected · server-authoritative session"));
                     statusBar()->showMessage(QStringLiteral("Connected · server-authoritative session"));
                     beginGamePresenceSession();
                 } else if (type == QStringLiteral("state")) {
                     const QJsonArray statePlayers = object.value(QStringLiteral("players")).toArray();
+                    for (const auto& entry : statePlayers) {
+                        const qint64 accountId = entry.toObject().value(QStringLiteral("account_user_id")).toVariant().toLongLong();
+                        if (accountId > 0 && accountId != localAccountUserId_) loadRemoteAvatar(accountId);
+                    }
                     viewport_->applyServerSnapshot(statePlayers, localPlayerId_);
                     refreshCorePlayerList(statePlayers);
                     if (healthBar_) {
@@ -836,10 +1376,29 @@ private:
     }
 
     void showBackpack() {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Backpack"));
+        dialog.setMinimumSize(360, 420);
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* hint = new QLabel(QStringLiteral("Tools and equipment available to this character"), &dialog);
+        hint->setWordWrap(true);
+        auto* list = new QListWidget(&dialog);
         const QStringList tools = coreBackpackEntries(document_);
-        QMessageBox::information(this, QStringLiteral("Backpack"),
-            tools.isEmpty() ? QStringLiteral("Your backpack is empty. Tools placed in StarterPack, StarterGear or the local Player's Backpack will appear here.")
-                            : tools.join(QStringLiteral("\n")));
+        if (tools.isEmpty()) {
+            auto* empty = new QListWidgetItem(QStringLiteral("Your backpack is empty"), list);
+            empty->setFlags(Qt::NoItemFlags);
+        } else {
+            for (int i = 0; i < tools.size(); ++i) {
+                auto* item = new QListWidgetItem(QStringLiteral("%1   %2").arg(i + 1, 2, 10, QLatin1Char('0')).arg(tools[i]), list);
+                item->setData(Qt::UserRole, i + 1);
+            }
+        }
+        auto* close = new QPushButton(QStringLiteral("Close"), &dialog);
+        connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+        layout->addWidget(hint);
+        layout->addWidget(list, 1);
+        layout->addWidget(close);
+        dialog.exec();
         if (viewport_) viewport_->setFocus(Qt::OtherFocusReason);
     }
 
@@ -1045,6 +1604,13 @@ private:
     bool networkConnected_ = false;
     bool serverAuthenticated_ = false;
     qint64 localPlayerId_ = 0;
+    qint64 localAccountUserId_ = 0;
+    bool localAvatarRequestInFlight_ = false;
+    QJsonObject localAvatarAppearance_;
+    QSet<qint64> avatarLookupsInFlight_;
+    QSet<qint64> avatarUsersLoaded_;
+    QSet<QString> avatarAssetsInFlight_;
+    QSet<QString> avatarAssetsLoaded_;
     uint32_t inputSequence_ = 0;
     float inputAccumulator_ = 0.0f;
     GameViewport* viewport_ = nullptr;

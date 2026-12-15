@@ -112,6 +112,7 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/avatar/categories", gate(avatarEnabled, "avatar", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
 	mux.Handle("GET /altoriaplay-service/users/me/avatar", gate(avatarEnabled, "avatar", handlers.GetMyAvatar(st, authMgr, cfg.AltoriaPlay.Avatar.DefaultBodyColors)))
 	mux.Handle("GET /altoriaplay-service/users/{id}/avatar", gate(avatarEnabled, "avatar", handlers.GetUserAvatar(st, cfg.AltoriaPlay.Avatar.DefaultBodyColors)))
+	mux.Handle("GET /altoriaplay-service/users/{user_id}/avatar/items/{item_id}/asset", withSemaphore(downloadSlots, gate(avatarEnabled, "avatar", handlers.DownloadWornAvatarItemAsset(st))))
 	mux.Handle("PATCH /altoriaplay-service/users/me/avatar", gate(avatarEnabled, "avatar", handlers.UpdateAvatar(st, authMgr, cfg.AltoriaPlay.Avatar.DefaultBodyColors, cfg.AltoriaPlay.Avatar.MaxWearItems)))
 	mux.Handle("PUT /altoriaplay-service/users/me/avatar/body-colors", gate(avatarEnabled, "avatar", handlers.UpdateAvatarBodyColors(st, authMgr, cfg.AltoriaPlay.Avatar.DefaultBodyColors)))
 	mux.Handle("POST /altoriaplay-service/users/me/avatar/items/{id}/wear", gate(avatarEnabled, "avatar", handlers.WearAvatarItem(st, authMgr, cfg.AltoriaPlay.Avatar.MaxWearItems)))

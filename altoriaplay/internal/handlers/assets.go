@@ -699,6 +699,67 @@ func ListGameAssets(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	}
 }
 
+// DownloadWornAvatarItemAsset serves a public catalog asset only while it is
+// actively part of a user's public avatar. This lets Player clients render a
+// remote user's worn accessories without granting access to the owner's whole
+// inventory or bypassing catalog publication rules.
+func DownloadWornAvatarItemAsset(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		userID, err := pathInt(r, "user_id")
+		if err != nil {
+			errJSON(w, http.StatusBadRequest, "invalid avatar user id")
+			return
+		}
+		itemID, err := pathInt(r, "item_id")
+		if err != nil {
+			errJSON(w, http.StatusBadRequest, "invalid catalog item id")
+			return
+		}
+
+		var kind string
+		var blob []byte
+		err = st.DB.QueryRow(`SELECT c.asset_type,c.asset_blob
+			FROM user_avatar_items AS worn
+			JOIN user_inventory AS owned ON owned.user_id=worn.user_id AND owned.catalog_item_id=worn.catalog_item_id
+			JOIN catalog_items AS c ON c.id=worn.catalog_item_id
+			WHERE worn.user_id=? AND worn.catalog_item_id=? AND c.published=1`,
+			userID, itemID).Scan(&kind, &blob)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			errJSON(w, http.StatusInternalServerError, "worn avatar asset lookup failed")
+			return
+		}
+		if len(blob) == 0 || int64(len(blob)) > formats.MaxAssetBytes {
+			errJSON(w, http.StatusNotFound, "worn avatar asset has no valid content")
+			return
+		}
+
+		ext := strings.ToLower(strings.TrimSpace(kind))
+		switch ext {
+		case "model", "mesh":
+			ext = "atpm"
+		case "xml":
+			ext = "atxm"
+		case "game", "place":
+			ext = "atpf"
+		case "":
+			ext = "bin"
+		}
+		sum := sha256.Sum256(blob)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `inline; filename="avatar-item.`+ext+`"`)
+		w.Header().Set("X-Asset-Type", kind)
+		w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Length", strconv.Itoa(len(blob)))
+		_, _ = w.Write(blob)
+	}
+}
+
 func DownloadCatalogAsset(st *store.Store, am *auth.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid, authenticated := requireAuth(st, am, w, r)
