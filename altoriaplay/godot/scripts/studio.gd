@@ -1,5 +1,7 @@
 extends Control
 
+const FormatCodec = preload("res://autoload/format_codec.gd")
+
 var project_data: Dictionary = {}
 var selected_id: String = ""
 var tree: Tree
@@ -29,7 +31,9 @@ func _build_editor() -> void:
     _toolbar_button(toolbar, "Delete", _delete_selected)
     _toolbar_button(toolbar, "Undo", _undo)
     _toolbar_button(toolbar, "Redo", _redo)
-    _toolbar_button(toolbar, "Save", _save_project)
+    _toolbar_button(toolbar, "Open", _open_project)
+    _toolbar_button(toolbar, "Save ATPF", _save_project)
+    _toolbar_button(toolbar, "Import Asset", _import_asset)
     _toolbar_button(toolbar, "Back to Player", _back)
     var split = HSplitContainer.new()
     split.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -222,13 +226,70 @@ func _redo() -> void:
         undo_redo.redo()
 
 func _save_project() -> void:
-    var file = FileAccess.open("user://untitled.atpf", FileAccess.WRITE)
-    if file == null:
-        status.text = "Could not save project"
+    var encoded: PackedByteArray = FormatCodec.encode_atpf(project_data)
+    if encoded.is_empty():
+        status.text = "ATPF validation failed; project was not saved"
         return
-    file.store_string(JSON.stringify(project_data, "  "))
+    var file := FileAccess.open("user://untitled.atpf", FileAccess.WRITE)
+    if file == null:
+        status.text = "Could not save project: %s" % error_string(FileAccess.get_open_error())
+        return
+    file.store_buffer(encoded)
     file.close()
-    status.text = "Saved user://untitled.atpf"
+    status.text = "Saved ATPF project to user://untitled.atpf"
+
+func _open_project() -> void:
+    var dialog := FileDialog.new()
+    dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+    dialog.access = FileDialog.ACCESS_FILESYSTEM
+    dialog.add_filter("*.atpf ; Altoria Place")
+    dialog.file_selected.connect(_load_project_file)
+    add_child(dialog)
+    dialog.popup_centered_ratio(0.7)
+
+func _load_project_file(path: String) -> void:
+    var file := FileAccess.open(path, FileAccess.READ)
+    if file == null:
+        status.text = "Could not open project file"
+        return
+    var raw := file.get_buffer(file.get_length())
+    file.close()
+    var decoded: Dictionary = FormatCodec.detect_and_decode(raw)
+    if not decoded.get("ok", false):
+        status.text = str(decoded.get("error", "Invalid project file"))
+        return
+    var loaded: Variant = decoded.get("document", {})
+    if not loaded is Dictionary:
+        status.text = "Project document is invalid"
+        return
+    project_data = loaded
+    selected_id = ""
+    _refresh_tree()
+    _rebuild_scene()
+    status.text = "Opened %s" % path
+
+func _import_asset() -> void:
+    var dialog := FileDialog.new()
+    dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+    dialog.access = FileDialog.ACCESS_FILESYSTEM
+    dialog.file_selected.connect(_import_asset_file)
+    add_child(dialog)
+    dialog.popup_centered_ratio(0.7)
+
+func _import_asset_file(path: String) -> void:
+    var file := FileAccess.open(path, FileAccess.READ)
+    if file == null:
+        status.text = "Could not read asset"
+        return
+    var bytes := file.get_buffer(file.get_length())
+    file.close()
+    if bytes.size() > 50 * 1024 * 1024:
+        status.text = "Asset exceeds 50 MiB import limit"
+        return
+    var assets: Array = project_data.get("assets", [])
+    assets.append({"name": path.get_file(), "size": bytes.size(), "data_b64": Marshalls.raw_to_base64(bytes), "sha256": bytes.sha256_text()})
+    project_data["assets"] = assets
+    status.text = "Imported asset: %s" % path.get_file()
 
 func _back() -> void:
     if AltoriaPlatform.is_authenticated():

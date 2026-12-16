@@ -68,7 +68,7 @@ func _physics_process(delta: float) -> void:
 	if _snapshot_clock >= 0.05:
 		_snapshot_clock = 0.0
 		var input := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
-		AltoriaGameNet.submit_player_input.rpc_id(1, {"x": input.x, "y": input.y, "jump": Input.is_action_just_pressed("jump"), "yaw": local_player.rotation.y})
+		AltoriaGameNet.submit_input.rpc_id(1, {"x": input.x, "y": input.y, "jump": Input.is_action_just_pressed("jump"), "yaw": local_player.rotation.y})
 
 func _on_snapshot(snapshot: Dictionary) -> void:
 	var players: Dictionary = snapshot.get("players", {})
