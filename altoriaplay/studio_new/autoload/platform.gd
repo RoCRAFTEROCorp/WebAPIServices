@@ -39,7 +39,7 @@ func save_settings() -> void:
 func is_authenticated() -> bool:
     return not token.is_empty()
 
-func request(method: int, path: String, body: Variant = null, authenticated := true) -> Dictionary:
+func request(method: int, path: String, body: Variant = null, authenticated: bool = true) -> Dictionary:
     var req := HTTPRequest.new()
     req.timeout = 30.0
     add_child(req)
@@ -106,7 +106,7 @@ func logout() -> void:
     presence_changed.emit(0)
     auth_changed.emit(false)
 
-func start_presence(kind: String, game_id := 0) -> Dictionary:
+func start_presence(kind: String, game_id: int = 0) -> Dictionary:
     if not is_authenticated():
         return {"ok": false, "error": "Not authenticated"}
     var path := API_ROOT + "/presence/sessions/studio/start"
@@ -133,7 +133,7 @@ func _heartbeat_presence() -> void:
             notification_received.emit("Presence heartbeat failed (%s): %s" % [kind, result.error])
     _http_busy = false
 
-func end_presence(kind := "") -> void:
+func end_presence(kind: String = "") -> void:
     if kind.is_empty():
         for key in presence_sessions.keys():
             var session_id := str(presence_sessions[key])

@@ -230,10 +230,23 @@ func _apply_instance_name(instance_id: String, value: String) -> void:
 		instance.name = value
 		_refresh_tree()
 
+func _transform_axis_index(axis: String) -> int:
+	match axis:
+		"x":
+			return 12
+		"y":
+			return 13
+		"z":
+			return 14
+		_:
+			return -1
+
 func _set_instance_axis(instance_id: String, axis: String, value: float) -> void:
 	var instance := _find_instance(instance_id)
 	if instance.is_empty(): return
-	var index: int = {"x": 12, "y": 13, "z": 14}[axis]
+	var index: int = _transform_axis_index(axis)
+	if index < 0:
+		return
 	var transform: Array = instance.get("transform", []).duplicate()
 	if transform.size() != 16: return
 	var old_value := float(transform[index])
@@ -248,7 +261,9 @@ func _apply_instance_axis(instance_id: String, axis: String, value: float) -> vo
 	if instance.is_empty(): return
 	var transform: Array = instance.get("transform", []).duplicate()
 	if transform.size() != 16: return
-	var index: int = {"x": 12, "y": 13, "z": 14}[axis]
+	var index: int = _transform_axis_index(axis)
+	if index < 0:
+		return
 	transform[index] = value
 	instance.transform = transform
 	_rebuild_world()
@@ -403,7 +418,9 @@ func _set_axis_live(instance_id: String, axis: String, value: float) -> void:
 	var transform: Array = instance.get("transform", []).duplicate()
 	if transform.size() != 16:
 		return
-	var index: int = {"x": 12, "y": 13, "z": 14}[axis]
+	var index: int = _transform_axis_index(axis)
+	if index < 0:
+		return
 	transform[index] = value
 	instance.transform = transform
 	var node: Node3D = runtime_nodes.get(instance_id)
@@ -501,7 +518,7 @@ func _upload_selected_asset() -> void:
 		_set_status("Select an imported local asset first")
 		return
 	var metadata: Variant = asset_list.get_item_metadata(selected[0])
-	if not metadata is Dictionary or str(metadata.get("kind", "")) != "local":
+	if not (metadata is Dictionary) or str(metadata.get("kind", "")) != "local":
 		_set_status("Select a locally imported asset; remote entries are already stored on the backend")
 		return
 	var local_index := int(metadata.get("asset_index", -1))

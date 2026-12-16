@@ -104,7 +104,7 @@ func broadcast_snapshot(snapshot: Dictionary) -> void:
 	if is_host:
 		receive_world_snapshot.rpc(snapshot)
 
-func accept_peer(peer_id: int, accepted: bool, message := "") -> void:
+func accept_peer(peer_id: int, accepted: bool, message: String = "") -> void:
 	ticket_response.rpc_id(peer_id, accepted, message, peer_id)
 
 func disconnect_game() -> void:

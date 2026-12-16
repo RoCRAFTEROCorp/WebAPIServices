@@ -59,7 +59,7 @@ func ticket_response(accepted: bool, message: String) -> void:
     else:
         game_message.emit({"type": "authenticated", "message": message})
 
-func accept_peer(peer_id: int, accepted: bool, message := "") -> void:
+func accept_peer(peer_id: int, accepted: bool, message: String = "") -> void:
     ticket_response.rpc_id(peer_id, accepted, message)
 
 func _on_failed() -> void:

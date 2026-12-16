@@ -293,7 +293,7 @@ func _show_avatar() -> void:
 	content.add_child(details)
 	_button(content, "Save Avatar Changes", func():
 		var parsed: Variant = JSON.parse_string(details.text)
-		if not parsed is Dictionary:
+		if not (parsed is Dictionary):
 			return
 		var updated: Dictionary = await AltoriaPlatform.update_my_avatar(parsed)
 		_set_status("Avatar updated" if updated.ok else str(updated.error))
