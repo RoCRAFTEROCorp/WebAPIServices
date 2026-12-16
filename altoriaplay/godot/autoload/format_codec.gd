@@ -5,7 +5,7 @@ const VERSION := 1
 const MAX_PLACE_BYTES := 200 * 1024 * 1024
 const MAX_ASSET_BYTES := 50 * 1024 * 1024
 
-static func _pack_container(magic: String, document: Dictionary, binary_tail: PackedByteArray = PackedByteArray(), limit: int = MAX_ASSET_BYTES) -> PackedByteArray:
+static func _pack_container(magic: String, document: Dictionary, binary_tail := PackedByteArray(), limit := MAX_ASSET_BYTES) -> PackedByteArray:
 	var json_bytes := JSON.stringify(document).to_utf8_buffer()
 	if json_bytes.size() + binary_tail.size() + 12 > limit:
 		push_error("Altoria format payload exceeds size limit")
@@ -19,14 +19,14 @@ static func _pack_container(magic: String, document: Dictionary, binary_tail: Pa
 	stream.put_data(binary_tail)
 	return stream.data_array
 
-static func _encode_checked(magic: String, document: Dictionary, tail: PackedByteArray = PackedByteArray(), limit: int = MAX_ASSET_BYTES) -> PackedByteArray:
+static func _encode_checked(magic: String, document: Dictionary, tail := PackedByteArray(), limit := MAX_ASSET_BYTES) -> PackedByteArray:
 	var validation := validate_document(document, magic)
-	if not bool(validation.get("ok", false)):
-		push_error(str(validation.get("error", "Document validation failed")))
+	if not validation.ok:
+		push_error(str(validation.error))
 		return PackedByteArray()
 	return _pack_container(magic, document, tail, limit)
 
-static func encode_atpf(document: Dictionary, binary_tail: PackedByteArray = PackedByteArray()) -> PackedByteArray:
+static func encode_atpf(document: Dictionary, binary_tail := PackedByteArray()) -> PackedByteArray:
 	return _encode_checked("ATPF", document, binary_tail, MAX_PLACE_BYTES)
 
 static func encode_atpm(document: Dictionary) -> PackedByteArray:
@@ -52,11 +52,11 @@ static func _unpack_container(raw: PackedByteArray, expected_magic: String, limi
 		return {"ok": false, "error": "Invalid %s payload length" % expected_magic}
 	var payload := raw.slice(12, 12 + payload_size)
 	var parsed: Variant = JSON.parse_string(payload.get_string_from_utf8())
-	if not (parsed is Dictionary):
+	if not parsed is Dictionary:
 		return {"ok": false, "error": "Document JSON must be an object"}
 	var tail := raw.slice(12 + payload_size)
 	var validation := validate_document(parsed, expected_magic)
-	if not bool(validation.get("ok", false)):
+	if not validation.ok:
 		return validation
 	return {"ok": true, "document": parsed, "binary_tail": tail, "version": version}
 
@@ -71,8 +71,8 @@ static func decode_atml(raw: PackedByteArray) -> Dictionary:
 
 static func encode_atxm(document: Dictionary) -> PackedByteArray:
 	var validation := validate_document(document, "ATXM")
-	if not bool(validation.get("ok", false)):
-		push_error(str(validation.get("error", "Document validation failed")))
+	if not validation.ok:
+		push_error(str(validation.error))
 		return PackedByteArray()
 	var payload := Marshalls.raw_to_base64(JSON.stringify(document).to_utf8_buffer())
 	var xml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<altoria format=\"atxm\" version=\"1\"><payload>%s</payload></altoria>" % payload
@@ -102,37 +102,37 @@ static func decode_atxm(raw: PackedByteArray) -> Dictionary:
 		return {"ok": false, "error": "Invalid ATXM envelope"}
 	var decoded := Marshalls.base64_to_raw(payload)
 	var parsed: Variant = JSON.parse_string(decoded.get_string_from_utf8())
-	if not (parsed is Dictionary):
+	if not parsed is Dictionary:
 		return {"ok": false, "error": "Invalid ATXM JSON payload"}
 	var validation := validate_document(parsed, "ATXM")
-	if not bool(validation.get("ok", false)):
+	if not validation.ok:
 		return validation
 	return {"ok": true, "document": parsed, "binary_tail": PackedByteArray(), "version": version}
 
-static func validate_document(document: Dictionary, format_name: String = "Altoria") -> Dictionary:
+static func validate_document(document: Dictionary, format_name := "Altoria") -> Dictionary:
 	var name := str(document.get("name", "")).strip_edges()
 	if name.is_empty() or name.length() > 128:
 		return {"ok": false, "error": "%s document name must contain 1-128 characters" % format_name}
 	if str(document.get("engine_version", "")).length() > 128:
 		return {"ok": false, "error": "engine_version exceeds 128 characters"}
 	var instances: Variant = document.get("instances", [])
-	if not (instances is Array) or instances.size() > 100000:
+	if not instances is Array or instances.size() > 100000:
 		return {"ok": false, "error": "Invalid or excessive instance list"}
 	var asset_list: Variant = document.get("assets", [])
-	if not (asset_list is Array) or asset_list.size() > 10000:
+	if not asset_list is Array or asset_list.size() > 10000:
 		return {"ok": false, "error": "Invalid or excessive asset list"}
 	var ids := {}
 	var parents := {}
 	for index in instances.size():
 		var instance: Variant = instances[index]
-		if not (instance is Dictionary):
+		if not instance is Dictionary:
 			return {"ok": false, "error": "Instance %d must be an object" % index}
 		var class_type := str(instance.get("class", instance.get("class_name", ""))).strip_edges()
 		var instance_name := str(instance.get("name", "")).strip_edges()
 		if class_type.is_empty() or instance_name.is_empty() or class_type.length() > 128 or instance_name.length() > 128:
 			return {"ok": false, "error": "Instance %d needs a class and name" % index}
 		var transform: Variant = instance.get("transform", [])
-		if not (transform is Array) or transform.size() != 16:
+		if not transform is Array or transform.size() != 16:
 			return {"ok": false, "error": "Instance %d transform must contain 16 numbers" % index}
 		for value in transform:
 			if not (value is int or value is float) or is_nan(float(value)) or is_inf(float(value)):
