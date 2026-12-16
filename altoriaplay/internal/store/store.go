@@ -143,8 +143,6 @@ func (s *Store) init() error {
 		`CREATE TABLE IF NOT EXISTS group_roles(group_id INTEGER NOT NULL,name TEXT NOT NULL,permissions_json TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY(group_id,name))`,
 		`CREATE TABLE IF NOT EXISTS group_invites(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id INTEGER NOT NULL,invited_user_id INTEGER NOT NULL,invited_by INTEGER NOT NULL,created_at INTEGER NOT NULL,UNIQUE(group_id,invited_user_id))`,
 		`CREATE TABLE IF NOT EXISTS group_bans(group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,banned_by INTEGER NOT NULL,reason TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,PRIMARY KEY(group_id,user_id))`,
-		`CREATE TABLE IF NOT EXISTS group_wall_posts(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id BIGINT NOT NULL,author_id BIGINT NOT NULL,body TEXT NOT NULL,created_at BIGINT NOT NULL,FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE)`,
-		`CREATE TABLE IF NOT EXISTS group_announcements(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id BIGINT NOT NULL,author_id BIGINT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL DEFAULT 0,FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE)`,
 	}
 	for _, q := range schema {
 		if _, err := s.DB.Exec(q); err != nil {
@@ -212,8 +210,6 @@ func (s *Store) init() error {
 		`CREATE INDEX IF NOT EXISTS idx_forum_posts_forum ON forum_posts(forum_id,created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_forum_replies_post ON forum_replies(post_id,created_at,id)`,
 		`CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id,group_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_group_wall_posts_group ON group_wall_posts(group_id,created_at DESC,id DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_group_announcements_group ON group_announcements(group_id,created_at DESC,id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups(owner_id,created_at DESC)`,
 	}
 	indexes = append(indexes,

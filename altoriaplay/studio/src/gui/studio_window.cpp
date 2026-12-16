@@ -3604,19 +3604,12 @@ void StudioWindow::startStudioPresenceTracking() {
 
     presenceStartPending_ = true;
     QNetworkReply* reply = platform_->startStudioPresenceSession();
-    if (!reply) {
-        presenceStartPending_ = false;
-        if (presenceTrackingEnabled_ && presenceHeartbeatTimer_) presenceHeartbeatTimer_->start(15000);
-        return;
-    }
-    presenceStartReply_ = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray body = reply->readAll();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QString error = replyError(reply, body);
         reply->deleteLater();
         presenceStartPending_ = false;
-        if (presenceStartReply_ == reply) presenceStartReply_ = nullptr;
 
         const QJsonObject data = apiResponseData(body).toObject();
         const QString sessionId = data.value("session_id").toString();
@@ -3626,16 +3619,7 @@ void StudioWindow::startStudioPresenceTracking() {
                 // was in flight. Do not leave a newly-created lease behind.
                 QNetworkReply* endReply = platform_
                     ? platform_->endStudioPresenceSession(sessionId) : nullptr;
-                if (endReply) {
-                    QEventLoop cleanupLoop;
-                    QTimer cleanupTimeout;
-                    cleanupTimeout.setSingleShot(true);
-                    connect(endReply, &QNetworkReply::finished, &cleanupLoop, &QEventLoop::quit);
-                    connect(&cleanupTimeout, &QTimer::timeout, &cleanupLoop, &QEventLoop::quit);
-                    cleanupTimeout.start(1200);
-                    cleanupLoop.exec(QEventLoop::ExcludeUserInputEvents);
-                    endReply->deleteLater();
-                }
+                if (endReply) endReply->deleteLater();
                 return;
             }
             presenceSessionId_ = sessionId;
@@ -3710,15 +3694,6 @@ void StudioWindow::heartbeatStudioPresence() {
 void StudioWindow::stopStudioPresenceTracking(bool waitForServer) {
     presenceTrackingEnabled_ = false;
     if (presenceHeartbeatTimer_) presenceHeartbeatTimer_->stop();
-    if (waitForServer && presenceStartPending_ && presenceStartReply_) {
-        QEventLoop startLoop;
-        QTimer startTimeout;
-        startTimeout.setSingleShot(true);
-        connect(presenceStartReply_, &QNetworkReply::finished, &startLoop, &QEventLoop::quit);
-        connect(&startTimeout, &QTimer::timeout, &startLoop, &QEventLoop::quit);
-        startTimeout.start(1500);
-        startLoop.exec(QEventLoop::ExcludeUserInputEvents);
-    }
     const QString sessionId = presenceSessionId_;
     presenceSessionId_.clear();
     if (!waitForServer || sessionId.isEmpty() || !platform_ || !platform_->isAuthenticated()) return;

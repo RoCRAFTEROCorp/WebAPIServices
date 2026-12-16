@@ -104,8 +104,8 @@ func TestPresenceSessionsRestoreStudioAfterGameEnds(t *testing.T) {
 	gameRec := httptest.NewRecorder()
 	startGame.ServeHTTP(gameRec, gameReq)
 	gameID := presenceSessionID(t, gameRec)
-	if got := getStoredPresence(t, st); got != 3 {
-		t.Fatalf("an active game should display in_game while Studio is also open, presence=%d; want 3", got)
+	if got := getStoredPresence(t, st); got != 2 {
+		t.Fatalf("Studio should remain visible while game is running, presence=%d; want 2", got)
 	}
 
 	endGameReq := httptest.NewRequest(http.MethodDelete, "/sessions/"+gameID, nil)
@@ -117,7 +117,7 @@ func TestPresenceSessionsRestoreStudioAfterGameEnds(t *testing.T) {
 		t.Fatalf("end game session failed: %d %s", endGameRec.Code, endGameRec.Body.String())
 	}
 	if got := getStoredPresence(t, st); got != 2 {
-		t.Fatalf("ending game should restore the still-open Studio state, got=%d; want 2", got)
+		t.Fatalf("ending game must preserve Studio presence, got=%d; want 2", got)
 	}
 
 	endStudioReq := httptest.NewRequest(http.MethodDelete, "/sessions/"+studioID, nil)
@@ -128,63 +128,8 @@ func TestPresenceSessionsRestoreStudioAfterGameEnds(t *testing.T) {
 	if endStudioRec.Code != http.StatusOK {
 		t.Fatalf("end Studio session failed: %d %s", endStudioRec.Code, endStudioRec.Body.String())
 	}
-	if got := getStoredPresence(t, st); got != 0 {
-		t.Fatalf("after the last app session closes, user should be offline, got=%d; want 0", got)
-	}
-}
-
-func TestAuthenticatedTokenWithoutAppLeaseIsOffline(t *testing.T) {
-	st, _, _ := newPresenceTestFixture(t)
-	if got, err := refreshPresence(st, 1, testPresenceCodes); err != nil {
-		t.Fatalf("refresh presence: %v", err)
-	} else if got != 0 {
-		t.Fatalf("an auth token without a live app lease must be Offline, got=%d; want 0", got)
-	}
-}
-
-func TestPresencePlayerSessionSetsOnlineAndRestoresAfterGameEnds(t *testing.T) {
-	st, am, token := newPresenceTestFixture(t)
-	startPlayer := StartPlayerPresenceSession(st, am, testPresenceCodes)
-	startGame := StartGamePresenceSession(st, am, testPresenceCodes)
-	endSession := EndPresenceSession(st, am, testPresenceCodes)
-
-	playerID := presenceSessionID(t, presenceRequest(t, startPlayer, http.MethodPost, "/player/start", token))
 	if got := getStoredPresence(t, st); got != 1 {
-		t.Fatalf("Player app should set Online, got=%d; want 1", got)
-	}
-
-	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
-	gameReq.Header.Set("Authorization", "Bearer "+token)
-	gameReq.SetPathValue("game_id", "1")
-	gameRec := httptest.NewRecorder()
-	startGame.ServeHTTP(gameRec, gameReq)
-	gameID := presenceSessionID(t, gameRec)
-	if got := getStoredPresence(t, st); got != 3 {
-		t.Fatalf("game session should override Player Online, got=%d; want 3", got)
-	}
-
-	endGameReq := httptest.NewRequest(http.MethodDelete, "/sessions/"+gameID, nil)
-	endGameReq.Header.Set("Authorization", "Bearer "+token)
-	endGameReq.SetPathValue("session_id", gameID)
-	endGameRec := httptest.NewRecorder()
-	endSession.ServeHTTP(endGameRec, endGameReq)
-	if endGameRec.Code != http.StatusOK {
-		t.Fatalf("end game session failed: %d %s", endGameRec.Code, endGameRec.Body.String())
-	}
-	if got := getStoredPresence(t, st); got != 1 {
-		t.Fatalf("leaving a game should restore Player Online, got=%d; want 1", got)
-	}
-
-	endPlayerReq := httptest.NewRequest(http.MethodDelete, "/sessions/"+playerID, nil)
-	endPlayerReq.Header.Set("Authorization", "Bearer "+token)
-	endPlayerReq.SetPathValue("session_id", playerID)
-	endPlayerRec := httptest.NewRecorder()
-	endSession.ServeHTTP(endPlayerRec, endPlayerReq)
-	if endPlayerRec.Code != http.StatusOK {
-		t.Fatalf("end Player session failed: %d %s", endPlayerRec.Code, endPlayerRec.Body.String())
-	}
-	if got := getStoredPresence(t, st); got != 0 {
-		t.Fatalf("closing Player with no other active app should set Offline, got=%d; want 0", got)
+		t.Fatalf("after Studio closes, authenticated user should be online, got=%d; want 1", got)
 	}
 }
 
@@ -202,7 +147,7 @@ func TestPresenceGameSessionWithoutStudioSetsInGame(t *testing.T) {
 	}
 }
 
-func TestExpiredPresenceSessionWithoutPlayerLeaseBecomesOffline(t *testing.T) {
+func TestExpiredPresenceSessionFallsBackToOnline(t *testing.T) {
 	st, am, token := newPresenceTestFixture(t)
 	startStudio := StartStudioPresenceSession(st, am, testPresenceCodes)
 	_ = presenceSessionID(t, presenceRequest(t, startStudio, http.MethodPost, "/studio/start", token))
@@ -215,25 +160,8 @@ func TestExpiredPresenceSessionWithoutPlayerLeaseBecomesOffline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	RunPresenceSessionJanitor(ctx, st, testPresenceCodes)
-	if got := getStoredPresence(t, st); got != 0 {
-		t.Fatalf("expired Studio session with no Player lease should become offline, got=%d; want 0", got)
-	}
-}
-
-func TestExpiredStudioLeaseFallsBackToLivePlayerLease(t *testing.T) {
-	st, am, token := newPresenceTestFixture(t)
-	startStudio := StartStudioPresenceSession(st, am, testPresenceCodes)
-	startPlayer := StartPlayerPresenceSession(st, am, testPresenceCodes)
-	_ = presenceSessionID(t, presenceRequest(t, startPlayer, http.MethodPost, "/player/start", token))
-	_ = presenceSessionID(t, presenceRequest(t, startStudio, http.MethodPost, "/studio/start", token))
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='studio'`, time.Now().Add(-time.Second).Unix()); err != nil {
-		t.Fatalf("expire Studio presence session: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	RunPresenceSessionJanitor(ctx, st, testPresenceCodes)
 	if got := getStoredPresence(t, st); got != 1 {
-		t.Fatalf("expired Studio lease should fall back to active Player Online, got=%d; want 1", got)
+		t.Fatalf("expired Studio session should fall back to online, got=%d; want 1", got)
 	}
 }
 
@@ -308,8 +236,8 @@ func TestDifferentBearerSessionsRemainIndependentOnLogout(t *testing.T) {
 	gameRec := httptest.NewRecorder()
 	gameStart.ServeHTTP(gameRec, gameReq)
 	_ = presenceSessionID(t, gameRec)
-	if got := getStoredPresence(t, st); got != 3 {
-		t.Fatalf("active game should take priority across devices, got=%d; want 3", got)
+	if got := getStoredPresence(t, st); got != 2 {
+		t.Fatalf("active Studio should take priority across devices, got=%d; want 2", got)
 	}
 
 	logout := Logout(st, am, testPresenceCodes)

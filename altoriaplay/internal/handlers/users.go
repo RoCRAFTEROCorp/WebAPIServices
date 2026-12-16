@@ -20,6 +20,15 @@ func GetUser(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int)
 		// Resolve an optional bearer before refreshing the materialized state so
 		// legacy sessions can be migrated before their activity leases are read.
 		viewerID := optionalRequestUserID(st, am, r)
+		allowed, privacyErr := profileVisibilityAllows(st, am, r, id)
+		if privacyErr != nil {
+			errJSON(w, 500, "Profile privacy settings could not be read")
+			return
+		}
+		if !allowed {
+			errJSON(w, 404, "User not found")
+			return
+		}
 		if len(presenceCodes) > 0 {
 			if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
 				errJSON(w, http.StatusInternalServerError, "user presence lookup failed")
@@ -162,8 +171,8 @@ func GetUserInventory(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func GetPresence(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Resolve the viewer before refreshing the shared presence snapshot so
-		// account/session migration is complete before lease joins are evaluated.
+		// Resolve before refreshAllPresence so a legacy bearer session is
+		// migrated to its digest before Studio/game lease joins are evaluated.
 		viewerID := optionalRequestUserID(st, am, r)
 		if len(presenceCodes) > 0 {
 			if err := refreshAllPresence(st, presenceCodes[0]); err != nil {

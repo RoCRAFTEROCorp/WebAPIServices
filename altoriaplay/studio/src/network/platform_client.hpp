@@ -37,7 +37,6 @@ public:
     QNetworkReply* listChatMessages(qint64 chatId, qint64 beforeMessageId = 0);
     QNetworkReply* sendChatMessage(qint64 chatId, const QString& content);
 
-    QNetworkReply* startPlayerPresenceSession();
     QNetworkReply* startGamePresenceSession(qint64 gameId);
     QNetworkReply* heartbeatActivitySession(const QString& sessionId);
     QNetworkReply* endActivitySession(const QString& sessionId);

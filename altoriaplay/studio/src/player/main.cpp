@@ -69,7 +69,6 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QElapsedTimer>
-#include <QEventLoop>
 
 #include <algorithm>
 #include <cmath>
@@ -107,17 +106,6 @@ QJsonValue apiPayload(const QJsonDocument& document) {
 QJsonObject apiObjectFrom(const QJsonDocument& document) {
     const QJsonValue payload = apiPayload(document);
     return payload.isObject() ? payload.toObject() : QJsonObject{};
-}
-
-void waitForNetworkReply(QNetworkReply* reply, int timeoutMs) {
-    if (!reply || reply->isFinished()) return;
-    QEventLoop loop;
-    QTimer timeout;
-    timeout.setSingleShot(true);
-    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-    timeout.start(timeoutMs);
-    loop.exec(QEventLoop::ExcludeUserInputEvents);
 }
 
 QString apiErrorMessage(QNetworkReply* reply) {
@@ -1686,13 +1674,17 @@ public:
         connect(&frameTimer_, &QTimer::timeout, this, [this] { updateFrame(); });
         frameClock_.start();
         frameTimer_.start();
-        connect(&heartbeatTimer_, &QTimer::timeout, this, [this] { heartbeatGamePresence(); });
     }
 
     void setPresenceSession(QString sessionId) {
         presenceSessionId_ = std::move(sessionId);
         if (!presenceSessionId_.isEmpty()) {
             heartbeatTimer_.setInterval(15000);
+            connect(&heartbeatTimer_, &QTimer::timeout, this, [this] {
+                if (!platform_ || presenceSessionId_.isEmpty()) return;
+                QNetworkReply* reply = platform_->heartbeatActivitySession(presenceSessionId_);
+                if (reply) connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+            });
             heartbeatTimer_.start();
         }
     }
@@ -1744,12 +1736,13 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override {
-        closing_ = true;
         heartbeatTimer_.stop();
         frameTimer_.stop();
         if (clientScripts_) { clientScripts_->stop(); clientScripts_.reset(); }
-        if (presenceStartReply_) waitForNetworkReply(presenceStartReply_, 1200);
-        endGamePresenceSession(true);
+        if (platform_ && !presenceSessionId_.isEmpty()) {
+            QNetworkReply* reply = platform_->endActivitySession(presenceSessionId_);
+            if (reply) connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+        }
         if (networkClient_) networkClient_->shutdown();
         QMainWindow::closeEvent(event);
     }
@@ -1893,7 +1886,6 @@ private:
             if (event.type == altoria::NetworkEventType::Disconnected) {
                 networkConnected_ = false;
                 serverAuthenticated_ = false;
-                endGamePresenceSession(false);
                 if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Disconnected from game server"));
                 if (userLabel_) userLabel_->setText(QStringLiteral("%1 · disconnected").arg(loggedInName_.isEmpty() ? QStringLiteral("Player") : loggedInName_));
                 localPlayerId_ = 0;
@@ -2234,64 +2226,18 @@ private:
         serverJoinTicket_.clear();
     }
 
-    void heartbeatGamePresence() {
-        if (!platform_ || presenceSessionId_.isEmpty()) return;
-        const QString sessionId = presenceSessionId_;
-        QNetworkReply* reply = platform_->heartbeatActivitySession(sessionId);
-        if (!reply) return;
-        connect(reply, &QNetworkReply::finished, this, [this, reply, sessionId] {
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            reply->deleteLater();
-            if (status >= 200 && status < 300) return;
-            if (status == 404 && presenceSessionId_ == sessionId && serverAuthenticated_ && !closing_) {
-                presenceSessionId_.clear();
-                heartbeatTimer_.stop();
-                beginGamePresenceSession();
-            } else if (status == 401 && presenceSessionId_ == sessionId) {
-                presenceSessionId_.clear();
-                heartbeatTimer_.stop();
-                statusBar()->showMessage(QStringLiteral("Game presence authentication expired."), 6000);
-            }
-        });
-    }
-
-    void endGamePresenceSession(bool waitForServer) {
-        heartbeatTimer_.stop();
-        const QString sessionId = presenceSessionId_;
-        presenceSessionId_.clear();
-        if (!platform_ || sessionId.isEmpty()) return;
-        QNetworkReply* reply = platform_->endActivitySession(sessionId);
-        if (!reply) return;
-        if (waitForServer) waitForNetworkReply(reply, 1200);
-        reply->deleteLater();
-    }
-
     void beginGamePresenceSession() {
-        if (!platform_ || !serverAuthenticated_ || closing_ ||
-            !presenceSessionId_.isEmpty() || presenceStarting_) return;
+        if (!platform_ || !presenceSessionId_.isEmpty() || presenceStarting_) return;
         presenceStarting_ = true;
         QNetworkReply* reply = platform_->startGamePresenceSession(gameId_);
-        if (!reply) {
-            presenceStarting_ = false;
-            QTimer::singleShot(15000, this, [this] { beginGamePresenceSession(); });
-            return;
-        }
-        presenceStartReply_ = reply;
+        if (!reply) { presenceStarting_ = false; return; }
         connect(reply, &QNetworkReply::finished, this, [this, reply] {
             const auto json = parseJson(reply->readAll());
             presenceStarting_ = false;
-            if (presenceStartReply_ == reply) presenceStartReply_ = nullptr;
-            const QString sessionId = apiObjectFrom(json).value(QStringLiteral("session_id")).toString();
-            if (reply->error() == QNetworkReply::NoError && json.isObject() && !sessionId.isEmpty()) {
-                if (closing_ || !serverAuthenticated_) {
-                    QNetworkReply* endReply = platform_ ? platform_->endActivitySession(sessionId) : nullptr;
-                    if (endReply) { waitForNetworkReply(endReply, 1200); endReply->deleteLater(); }
-                } else {
-                    setPresenceSession(sessionId);
-                }
-            } else if (!closing_ && serverAuthenticated_) {
-                statusBar()->showMessage(QStringLiteral("Connected, but platform presence could not be started; retrying."), 6000);
-                QTimer::singleShot(15000, this, [this] { beginGamePresenceSession(); });
+            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
+                setPresenceSession(apiObjectFrom(json).value(QStringLiteral("session_id")).toString());
+            } else {
+                statusBar()->showMessage(QStringLiteral("Connected, but platform presence could not be started."), 6000);
             }
             reply->deleteLater();
         });
@@ -2312,10 +2258,8 @@ private:
     QListWidget* playerList_ = nullptr;
     QDialog* escapeMenu_ = nullptr;
     QString presenceSessionId_;
-    QNetworkReply* presenceStartReply_ = nullptr;
     std::string serverJoinTicket_;
     bool presenceStarting_ = false;
-    bool closing_ = false;
     bool networkConnected_ = false;
     bool serverAuthenticated_ = false;
     qint64 localPlayerId_ = 0;
@@ -2616,10 +2560,7 @@ public:
         connect(replyForumPost, &QPushButton::clicked, this, [this] { replyForumPostDialog(); });
         connect(forumSettings, &QPushButton::clicked, this, [this] { updateSelectedForumSettings(); });
 
-        playerPresenceHeartbeatTimer_.setInterval(15000);
-        connect(&playerPresenceHeartbeatTimer_, &QTimer::timeout, this, [this] { heartbeatPlayerPresence(); });
         statusBar()->showMessage(QStringLiteral("Signed in to AltoriaPlay."));
-        startPlayerPresenceTracking();
         loadGames(); loadFriends(); loadChats(); loadGroups(); loadForums();
         loadCatalog(); loadWallet(); loadAvatar(); loadAvatarCategories();
         QNetworkReply* me = platform_->getCurrentUser();
@@ -2649,115 +2590,10 @@ protected:
                 session->close();
             }
         }
-        stopPlayerPresenceTracking(true);
         QMainWindow::closeEvent(event);
     }
 
 private:
-    void startPlayerPresenceTracking() {
-        playerPresenceTrackingEnabled_ = true;
-        if (!platform_ || !platform_->isAuthenticated() ||
-            !playerPresenceSessionId_.isEmpty() || playerPresenceStartPending_) return;
-
-        playerPresenceStartPending_ = true;
-        QNetworkReply* reply = platform_->startPlayerPresenceSession();
-        if (!reply) {
-            playerPresenceStartPending_ = false;
-            playerPresenceHeartbeatTimer_.start(15000);
-            return;
-        }
-        playerPresenceStartReply_ = reply;
-        connect(reply, &QNetworkReply::finished, this, [this, reply] {
-            const QByteArray body = reply->readAll();
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            const QString error = reply->error() == QNetworkReply::NoError
-                ? QString{} : reply->errorString();
-            reply->deleteLater();
-            playerPresenceStartPending_ = false;
-            if (playerPresenceStartReply_ == reply) playerPresenceStartReply_ = nullptr;
-
-            const QJsonObject data = apiObjectFrom(parseJson(body));
-            const QString sessionId = data.value(QStringLiteral("session_id")).toString();
-            if (status >= 200 && status < 300 && !sessionId.isEmpty()) {
-                if (!playerPresenceTrackingEnabled_) {
-                    QNetworkReply* endReply = platform_ ? platform_->endActivitySession(sessionId) : nullptr;
-                    if (endReply) { waitForNetworkReply(endReply, 1200); endReply->deleteLater(); }
-                    return;
-                }
-                playerPresenceSessionId_ = sessionId;
-                const int heartbeatSeconds = std::clamp(
-                    data.value(QStringLiteral("heartbeat_interval_seconds")).toInt(15), 5, 30);
-                playerPresenceHeartbeatTimer_.setInterval(heartbeatSeconds * 1000);
-                playerPresenceHeartbeatTimer_.start();
-                statusBar()->showMessage(QStringLiteral("Signed in · Online"), 4000);
-                return;
-            }
-
-            if (status == 401) {
-                playerPresenceTrackingEnabled_ = false;
-                playerPresenceHeartbeatTimer_.stop();
-                statusBar()->showMessage(QStringLiteral("Player presence authentication expired. Sign in again."), 7000);
-                return;
-            }
-            playerPresenceHeartbeatTimer_.start(15000);
-            statusBar()->showMessage(QStringLiteral("Presence could not start (%1); retrying.")
-                .arg(error.isEmpty() ? QString::number(status) : error), 6000);
-        });
-    }
-
-    void heartbeatPlayerPresence() {
-        if (!playerPresenceTrackingEnabled_ || !platform_ || playerPresenceHeartbeatPending_) return;
-        if (playerPresenceSessionId_.isEmpty()) {
-            startPlayerPresenceTracking();
-            return;
-        }
-        playerPresenceHeartbeatPending_ = true;
-        const QString sessionId = playerPresenceSessionId_;
-        QNetworkReply* reply = platform_->heartbeatActivitySession(sessionId);
-        if (!reply) {
-            playerPresenceHeartbeatPending_ = false;
-            return;
-        }
-        connect(reply, &QNetworkReply::finished, this, [this, reply, sessionId] {
-            const QByteArray body = reply->readAll();
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            const QString error = reply->error() == QNetworkReply::NoError
-                ? QString{} : reply->errorString();
-            reply->deleteLater();
-            playerPresenceHeartbeatPending_ = false;
-            if (status >= 200 && status < 300) return;
-            if (status == 404 && playerPresenceTrackingEnabled_ && playerPresenceSessionId_ == sessionId) {
-                playerPresenceSessionId_.clear();
-                startPlayerPresenceTracking();
-                return;
-            }
-            if (status == 401) {
-                playerPresenceTrackingEnabled_ = false;
-                playerPresenceSessionId_.clear();
-                playerPresenceHeartbeatTimer_.stop();
-                statusBar()->showMessage(QStringLiteral("Player presence was rejected. Sign in again."), 7000);
-                return;
-            }
-            statusBar()->showMessage(QStringLiteral("Presence heartbeat failed (%1); retrying.")
-                .arg(error.isEmpty() ? QString::number(status) : error), 5000);
-        });
-    }
-
-    void stopPlayerPresenceTracking(bool waitForServer) {
-        playerPresenceTrackingEnabled_ = false;
-        playerPresenceHeartbeatTimer_.stop();
-        if (waitForServer && playerPresenceStartPending_ && playerPresenceStartReply_)
-            waitForNetworkReply(playerPresenceStartReply_, 1500);
-        const QString sessionId = playerPresenceSessionId_;
-        playerPresenceSessionId_.clear();
-        if (!waitForServer || sessionId.isEmpty() || !platform_ || !platform_->isAuthenticated()) return;
-
-        QNetworkReply* reply = platform_->endActivitySession(sessionId);
-        if (!reply) return;
-        waitForNetworkReply(reply, 1500);
-        reply->deleteLater();
-    }
-
     QJsonArray selectedGameArray() const { return games_; }
     QJsonObject selectedGame() const {
         const int index = gamesList_->currentRow();
@@ -3567,12 +3403,6 @@ private:
     QString apiBase_;
     QString token_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
-    QString playerPresenceSessionId_;
-    QNetworkReply* playerPresenceStartReply_ = nullptr;
-    QTimer playerPresenceHeartbeatTimer_;
-    bool playerPresenceTrackingEnabled_ = false;
-    bool playerPresenceStartPending_ = false;
-    bool playerPresenceHeartbeatPending_ = false;
     QListWidget* gamesList_ = nullptr;
     QListWidget* catalogList_ = nullptr;
     QListWidget* inventoryList_ = nullptr;

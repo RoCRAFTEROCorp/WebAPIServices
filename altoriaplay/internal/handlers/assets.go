@@ -52,7 +52,7 @@ func normalizeAssetFormat(format, kind string) (string, error) {
 		}
 	}
 	switch f {
-	case "atpf", "atpm", "atxm", "png", "jpg", "jpeg", "webp", "gif", "obj", "glb", "gltf", "wav", "ogg", "mp3", "mp4", "bin":
+	case "atpf", "atpm", "atml", "atxm", "png", "jpg", "jpeg", "webp", "gif", "obj", "glb", "gltf", "wav", "ogg", "mp3", "mp4", "bin":
 		return f, nil
 	default:
 		return "", sql.ErrNoRows
@@ -67,6 +67,9 @@ func validDevelopmentBlob(kind, format string, raw []byte) error {
 		return formats.ValidateATPF(raw)
 	case "atpm":
 		_, err := formats.DecodeATPM(raw)
+		return err
+	case "atml":
+		_, err := formats.DecodeATML(raw)
 		return err
 	case "atxm":
 		_, err := formats.DecodeATXM(raw)

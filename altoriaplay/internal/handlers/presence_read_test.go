@@ -50,8 +50,6 @@ func TestPresenceReadEndpointsReconcileStateAndUseConfiguredCodes(t *testing.T) 
 		t.Fatalf("set public presence privacy: %v", err)
 	}
 
-	startPlayer := StartPlayerPresenceSession(st, am, codes)
-	_ = presenceSessionID(t, presenceRequest(t, startPlayer, http.MethodPost, "/player/start", token))
 	startGame := StartGamePresenceSession(st, am, codes)
 	gameStart := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
 	gameStart.Header.Set("Authorization", "Bearer "+token)
@@ -98,9 +96,9 @@ func TestPresenceReadEndpointsReconcileStateAndUseConfiguredCodes(t *testing.T) 
 	}
 
 	// Reading presence must not wait for the background janitor to notice an
-	// expired game lease. The Player app lease remains active, so all read
-	// endpoints should immediately expose online (code 11).
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='game'`, time.Now().Add(-time.Second).Unix()); err != nil {
+	// expired activity lease. The authenticated account session remains active,
+	// so all read endpoints should immediately expose online (code 11).
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1`, time.Now().Add(-time.Second).Unix()); err != nil {
 		t.Fatalf("expire game activity lease: %v", err)
 	}
 	if got := responseData(t, servePresencePath(getUser, http.MethodGet, "/users/1", "", "id", "1"))["presence"]; got != float64(11) {
@@ -276,8 +274,6 @@ func TestAuthMeReconcilesPresenceWithConfiguredCodes(t *testing.T) {
 	st, am, token := newPresenceTestFixture(t)
 	codes := map[string]int{"online": 110, "in_studio": 220, "in_game": 330}
 
-	startPlayer := StartPlayerPresenceSession(st, am, codes)
-	_ = presenceSessionID(t, presenceRequest(t, startPlayer, http.MethodPost, "/player/start", token))
 	startGame := StartGamePresenceSession(st, am, codes)
 	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
 	gameReq.Header.Set("Authorization", "Bearer "+token)
@@ -311,7 +307,7 @@ func TestAuthMeReconcilesPresenceWithConfiguredCodes(t *testing.T) {
 	if got := readMe(); got != codes["in_game"] {
 		t.Fatalf("GET /auth/me should expose configured in_game code %d, got %d", codes["in_game"], got)
 	}
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='game'`, time.Now().Add(-time.Second).Unix()); err != nil {
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1`, time.Now().Add(-time.Second).Unix()); err != nil {
 		t.Fatalf("expire game activity lease: %v", err)
 	}
 	if got := readMe(); got != codes["online"] {
@@ -344,8 +340,6 @@ func TestFriendsListReconcilesPresenceAndRespectsFriendPrivacy(t *testing.T) {
 		t.Fatalf("issue friend token: %v", err)
 	}
 
-	startPlayer := StartPlayerPresenceSession(st, am, codes)
-	_ = presenceSessionID(t, presenceRequest(t, startPlayer, http.MethodPost, "/player/start", friendToken))
 	startGame := StartGamePresenceSession(st, am, codes)
 	gameReq := httptest.NewRequest(http.MethodPost, "/games/1/start", nil)
 	gameReq.Header.Set("Authorization", "Bearer "+friendToken)
@@ -387,7 +381,7 @@ func TestFriendsListReconcilesPresenceAndRespectsFriendPrivacy(t *testing.T) {
 	if got, exists := readFriendPresence(); !exists || got != codes["in_game"] {
 		t.Fatalf("friend list should expose configured in_game code %d, got %d (present=%v)", codes["in_game"], got, exists)
 	}
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=2 AND session_type='game'`, time.Now().Add(-time.Second).Unix()); err != nil {
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=2`, time.Now().Add(-time.Second).Unix()); err != nil {
 		t.Fatalf("expire friend's game activity lease: %v", err)
 	}
 	if got, exists := readFriendPresence(); !exists || got != codes["online"] {

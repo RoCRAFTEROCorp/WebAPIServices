@@ -28,20 +28,14 @@ func validPresenceStatus(status int, allowed map[int]struct{}) bool {
 	return ok
 }
 
-// refreshPresence derives the public presence field from active authenticated
-// application leases. A game session wins over Studio; Studio wins over the
-// Player app; a token alone is not app presence. The CASE expression performs
-// the derivation
+// refreshPresence derives the public presence field from every active
+// authenticated activity lease. Studio is displayed while any Studio session
+// is active; otherwise a game session produces in_game; otherwise an active
+// account session produces online. The CASE expression performs the derivation
 // and update in one statement so concurrent start/end events cannot overwrite a
 // newer state with a stale read.
 func presenceStateUpdateSQL(whereClause string) string {
 	return `UPDATE users SET presence = CASE
-		WHEN EXISTS (
-			SELECT 1 FROM presence_sessions ps
-			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
-			WHERE ps.user_id=users.id AND ps.session_type='game'
-				AND ps.expires_at>? AND s.expires_at>?
-		) THEN ?
 		WHEN EXISTS (
 			SELECT 1 FROM presence_sessions ps
 			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
@@ -51,15 +45,18 @@ func presenceStateUpdateSQL(whereClause string) string {
 		WHEN EXISTS (
 			SELECT 1 FROM presence_sessions ps
 			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
-			WHERE ps.user_id=users.id AND ps.session_type='player'
+			WHERE ps.user_id=users.id AND ps.session_type='game'
 				AND ps.expires_at>? AND s.expires_at>?
+		) THEN ?
+		WHEN EXISTS (
+			SELECT 1 FROM sessions s WHERE s.user_id=users.id AND s.expires_at>?
 		) THEN ?
 		ELSE 0
 	END ` + whereClause
 }
 
 func presenceUpdateArgs(now int64, codes map[string]int) []any {
-	return []any{now, now, codes["in_game"], now, now, codes["in_studio"], now, now, codes["online"]}
+	return []any{now, now, codes["in_studio"], now, now, codes["in_game"], now, codes["online"]}
 }
 
 func refreshPresence(st *store.Store, userID int64, codes map[string]int) (int, error) {
@@ -263,11 +260,6 @@ func StartStudioPresenceSession(st *store.Store, am *auth.Manager, codes map[str
 	return startPresenceSession(st, am, codes, "studio")
 }
 
-// StartPlayerPresenceSession starts the online lease for the signed-in Player app.
-func StartPlayerPresenceSession(st *store.Store, am *auth.Manager, codes map[string]int) http.HandlerFunc {
-	return startPresenceSession(st, am, codes, "player")
-}
-
 // StartGamePresenceSession starts an independent game session for a real game.
 func StartGamePresenceSession(st *store.Store, am *auth.Manager, codes map[string]int) http.HandlerFunc {
 	return startPresenceSession(st, am, codes, "game")
@@ -316,7 +308,7 @@ func HeartbeatPresenceSession(st *store.Store, am *auth.Manager, codes map[strin
 	}
 }
 
-// EndPresenceSession explicitly ends one activity session. Other app/game
+// EndPresenceSession explicitly ends one activity session. Other game/Studio
 // sessions remain active and continue determining the user's presence.
 func EndPresenceSession(st *store.Store, am *auth.Manager, codes map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
