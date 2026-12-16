@@ -1795,3 +1795,11 @@ The current modernization scope and implementation boundaries are documented in
 `studio/PLAYER_AND_ENGINE_ARCHITECTURE.md`. This document distinguishes the
 existing editor and local dedicated development server from the planned
 standalone Player and production hosting/replication systems.
+
+# WARNING: 
+
+The old Player, Studio written in Qt, and Game Server of this repository will be no longer updated or mantained, this will NOT affect the HTTP Backend, the HTTP Backend written in Go will be still maintaned on this repository. 
+
+For the new Player, Studio, and Game Server made in Godot, see:
+
+https://github.com/RoCRAFTEROCorp/AltoriaPlay-Ultimate-Edition
