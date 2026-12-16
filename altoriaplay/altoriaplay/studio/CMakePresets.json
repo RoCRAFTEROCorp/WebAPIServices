@@ -1,0 +1,46 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24
+  },
+  "configurePresets": [
+    {
+      "name": "windows-msvc-short-path",
+      "displayName": "Windows x64 - Qt 6 + MSVC (short build path)",
+      "description": "Build the Qt 6 desktop AltoriaPlay Studio in TEMP to avoid Windows MAX_PATH issues.",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "$env{TEMP}/AltoriaPlayStudio-msvc-build",
+      "cacheVariables": {
+        "ALTORIA_BUILD_GUI": "ON",
+        "ALTORIA_REQUIRE_QT6": "ON",
+        "ALTORIA_ENABLE_LUAU": "ON",
+        "ALTORIA_USE_VULKAN": "ON",
+        "ALTORIA_REQUIRE_VULKAN": "ON",
+        "ALTORIA_FETCH_ENET": "ON",
+        "ALTORIA_REQUIRE_ENET": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-msvc-short-path-release",
+      "displayName": "Windows x64 - Release",
+      "configurePreset": "windows-msvc-short-path",
+      "configuration": "Release",
+      "targets": [
+        "altoria-studio"
+      ]
+    },
+    {
+      "name": "windows-msvc-short-path-debug",
+      "displayName": "Windows x64 - Debug",
+      "configurePreset": "windows-msvc-short-path",
+      "configuration": "Debug",
+      "targets": [
+        "altoria-studio"
+      ]
+    }
+  ]
+}
