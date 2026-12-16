@@ -122,15 +122,16 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/users/me/avatar/items/{id}/wear", gate(avatarEnabled, "avatar", handlers.WearAvatarItem(st, authMgr, cfg.AltoriaPlay.Avatar.MaxWearItems)))
 	mux.Handle("DELETE /altoriaplay-service/users/me/avatar/items/{id}", gate(avatarEnabled, "avatar", handlers.RemoveAvatarItem(st, authMgr)))
 
-	// Presence is derived from authenticated device activity sessions. Studio and
-	// each game run own independent leases; runtimes heartbeat and end only their
-	// own session, so closing one activity cannot overwrite another.
+	// Presence is derived from authenticated application activity leases. Player,
+	// Studio and each game heartbeat and end only their own session, so closing
+	// one activity cannot overwrite another active app/device.
 	presenceListHandler := gate(f.Presence, "presence", handlers.GetPresence(st, authMgr, cfg.AltoriaPlay.PresenceCodes))
 	mux.Handle("GET /altoriaplay-service/presence", presenceListHandler)
 	// Explicit list alias retained for clients that use /presence/list.
 	mux.Handle("GET /altoriaplay-service/presence/list", presenceListHandler)
 	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/studio/start", gate(f.Presence, "presence", handlers.StartStudioPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("POST /altoriaplay-service/presence/sessions/player/start", gate(f.Presence, "presence", handlers.StartPlayerPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/games/{game_id}/start", gate(f.Presence, "presence", handlers.StartGamePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat", gate(f.Presence, "presence", handlers.HeartbeatPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("DELETE /altoriaplay-service/presence/sessions/{session_id}", gate(f.Presence, "presence", handlers.EndPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))

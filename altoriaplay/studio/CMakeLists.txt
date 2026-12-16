@@ -355,6 +355,8 @@ if(ALTORIA_QT6_FOUND)
         src/gui/main.cpp
         src/gui/studio_window.cpp
         src/gui/studio_window.hpp
+        src/network/auth_dialog.cpp
+        src/network/auth_dialog.hpp
         src/network/platform_client.cpp)
     target_include_directories(altoria-studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(altoria-studio PRIVATE altoria_studio_core Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets)
@@ -367,7 +369,9 @@ if(ALTORIA_QT6_FOUND)
     if(ALTORIA_BUILD_PLAYER)
         qt_add_executable(altoria-player
             src/player/main.cpp
-            src/network/platform_client.cpp)
+            src/network/platform_client.cpp
+            src/network/auth_dialog.cpp
+            src/network/auth_dialog.hpp)
         target_include_directories(altoria-player PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         target_link_libraries(altoria-player PRIVATE altoria_studio_core Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets)
         target_compile_definitions(altoria-player PRIVATE ALTORIA_PLAYER_APP=1)

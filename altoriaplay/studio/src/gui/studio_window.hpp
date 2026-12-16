@@ -26,6 +26,7 @@ class QTableWidget;
 class QTreeWidget;
 class QWidget;
 class QTimer;
+class QNetworkReply;
 class QProcess;
 class QSoundEffect;
 class QProgressBar;
@@ -138,6 +139,7 @@ private:
     QString apiBase_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
     QString presenceSessionId_;
+    QNetworkReply* presenceStartReply_ = nullptr;
     bool platformSessionReady_ = false;
     bool platformSessionValidationPending_ = false;
     bool presenceTrackingEnabled_ = false;

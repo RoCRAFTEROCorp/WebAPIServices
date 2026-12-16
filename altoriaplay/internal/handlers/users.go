@@ -171,8 +171,8 @@ func GetUserInventory(st *store.Store, am *auth.Manager) http.HandlerFunc {
 
 func GetPresence(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Resolve before refreshAllPresence so a legacy bearer session is
-		// migrated to its digest before Studio/game lease joins are evaluated.
+		// Resolve the viewer before refreshing the shared presence snapshot so
+		// account/session migration is complete before lease joins are evaluated.
 		viewerID := optionalRequestUserID(st, am, r)
 		if len(presenceCodes) > 0 {
 			if err := refreshAllPresence(st, presenceCodes[0]); err != nil {

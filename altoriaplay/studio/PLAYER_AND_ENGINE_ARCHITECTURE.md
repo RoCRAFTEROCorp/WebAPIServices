@@ -24,7 +24,9 @@ replication protocol, or complete Vulkan viewport renderer. See
 
 1. Player signs in through `/altoriaplay-service/auth/login` and stores the
    opaque bearer token using the platform's secure local credential storage.
-2. Player loads `/auth/me`, `/games`, and the selected game's metadata.
+2. Player starts and heartbeats its own `/presence/sessions/player/start` lease
+   while the signed-in Player app is open, then loads `/auth/me`, `/games`, and
+   the selected game's metadata.
 3. Player downloads the published ATPF and verifies its header, document
    structure and content digest before loading it.
 4. The current Go API documentation does not define a join-ticket endpoint.

@@ -1743,14 +1743,16 @@ Presence is calculated by the backend from live authenticated sessions. Clients 
 not set numeric presence values directly.
 
 - Successful `POST /altoriaplay-service/auth/register` and
-  `POST /altoriaplay-service/auth/login` create an authenticated session and
-  automatically produce `online` (`presence_codes.online`) when there is no active
-  Studio or game activity.
+  `POST /altoriaplay-service/auth/login` create an authenticated token. The Player
+  app then starts its own online activity lease with
+  `POST /altoriaplay-service/presence/sessions/player/start`; an authenticated
+  token by itself does not keep a user Online after all apps have closed.
 - After Studio has authenticated with its AltoriaPlay bearer token, it starts a
   Studio activity by calling
   `POST /altoriaplay-service/presence/sessions/studio/start`.
-- When a player enters a game, that game's runtime calls
-  `POST /altoriaplay-service/presence/sessions/games/{game_id}/start` using that
+- When a player enters a game and is accepted by the dedicated server, the Player
+  starts that game's activity with
+  `POST /altoriaplay-service/presence/sessions/games/{game_id}/start` using the
   player's bearer token. The backend verifies that the game exists.
 - The start response contains a random `session_id`. The runtime must call
   `POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat` every
@@ -1762,16 +1764,18 @@ not set numeric presence values directly.
 - Logging out revokes the exact bearer session and clears activity sessions created
   by that bearer only. Other signed-in devices and their sessions are preserved.
 
-The effective state is selected across all active sessions in this order:
-`in_studio` (`presence_codes.in_studio`) when at least one Studio session is active;
-otherwise `in_game` (`presence_codes.in_game`) when at least one game session is active;
-otherwise `online` (`presence_codes.online`) when at least one authenticated account
-session remains; otherwise `0` (offline). The global presence list, `/auth/me`, public
-and current-user profiles, and friend lists reconcile the state from active leases before
-responding, so an expired lease or revoked token is not exposed as active while waiting
-for the background janitor. The `/presence/list` path is an alias of `/presence`.
-Consequently, ending a game does not set a user to `online` while Studio is still active,
-and ending one of several game sessions does not hide the remaining game activity. The
+The effective state is selected across all active application leases in this order:
+`in_game` (`presence_codes.in_game`) while at least one game session is active;
+otherwise `in_studio` (`presence_codes.in_studio`) while a Studio session is active;
+otherwise `online` (`presence_codes.online`) while a Player app session is active;
+otherwise `0` (offline). This ensures that entering a game changes presence to `in_game`
+even when Studio is also open; leaving the game restores the still-open Studio/Player state. The global presence list, `/auth/me`, public and current-user
+profiles, and friend lists reconcile the state from active leases before responding, so
+an expired lease or revoked token is not exposed as active while waiting for the background
+janitor. The `/presence/list` path is an alias of `/presence`. Consequently, ending a game restores the highest-priority remaining app state
+(`in_studio` if Studio remains open, otherwise `online` if Player remains open); ending
+the last Player/Studio activity sets Offline, and ending one of several game sessions
+does not hide remaining activity. The
 state codes are read from `altoriaplay.presence_codes` in `config.json` (defaults: 1, 2,
 3 respectively).
 

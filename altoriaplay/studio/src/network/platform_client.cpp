@@ -168,6 +168,10 @@ QNetworkReply* PlatformClient::sendChatMessage(qint64 chatId, const QString& con
                    QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json", 10000);
 }
 
+QNetworkReply* PlatformClient::startPlayerPresenceSession() {
+    return request("POST", "/altoriaplay-service/presence/sessions/player/start", "{}", "application/json", 10000);
+}
+
 QNetworkReply* PlatformClient::startGamePresenceSession(qint64 gameId) {
     if (gameId <= 0) return nullptr;
     return request("POST", QString("/altoriaplay-service/presence/sessions/games/%1/start").arg(gameId),

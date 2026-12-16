@@ -1,5 +1,6 @@
 #include "formats/atpf.hpp"
 #include "network/auth.hpp"
+#include "network/auth_dialog.hpp"
 #include "network/network.hpp"
 #include "network/platform_client.hpp"
 #include "engine/character.hpp"
@@ -68,6 +69,7 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QElapsedTimer>
+#include <QEventLoop>
 
 #include <algorithm>
 #include <cmath>
@@ -105,6 +107,17 @@ QJsonValue apiPayload(const QJsonDocument& document) {
 QJsonObject apiObjectFrom(const QJsonDocument& document) {
     const QJsonValue payload = apiPayload(document);
     return payload.isObject() ? payload.toObject() : QJsonObject{};
+}
+
+void waitForNetworkReply(QNetworkReply* reply, int timeoutMs) {
+    if (!reply || reply->isFinished()) return;
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(timeoutMs);
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
 }
 
 QString apiErrorMessage(QNetworkReply* reply) {
@@ -1673,17 +1686,13 @@ public:
         connect(&frameTimer_, &QTimer::timeout, this, [this] { updateFrame(); });
         frameClock_.start();
         frameTimer_.start();
+        connect(&heartbeatTimer_, &QTimer::timeout, this, [this] { heartbeatGamePresence(); });
     }
 
     void setPresenceSession(QString sessionId) {
         presenceSessionId_ = std::move(sessionId);
         if (!presenceSessionId_.isEmpty()) {
             heartbeatTimer_.setInterval(15000);
-            connect(&heartbeatTimer_, &QTimer::timeout, this, [this] {
-                if (!platform_ || presenceSessionId_.isEmpty()) return;
-                QNetworkReply* reply = platform_->heartbeatActivitySession(presenceSessionId_);
-                if (reply) connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
-            });
             heartbeatTimer_.start();
         }
     }
@@ -1735,13 +1744,12 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override {
+        closing_ = true;
         heartbeatTimer_.stop();
         frameTimer_.stop();
         if (clientScripts_) { clientScripts_->stop(); clientScripts_.reset(); }
-        if (platform_ && !presenceSessionId_.isEmpty()) {
-            QNetworkReply* reply = platform_->endActivitySession(presenceSessionId_);
-            if (reply) connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
-        }
+        if (presenceStartReply_) waitForNetworkReply(presenceStartReply_, 1200);
+        endGamePresenceSession(true);
         if (networkClient_) networkClient_->shutdown();
         QMainWindow::closeEvent(event);
     }
@@ -1885,6 +1893,7 @@ private:
             if (event.type == altoria::NetworkEventType::Disconnected) {
                 networkConnected_ = false;
                 serverAuthenticated_ = false;
+                endGamePresenceSession(false);
                 if (connectionStatus_) connectionStatus_->setText(QStringLiteral("Disconnected from game server"));
                 if (userLabel_) userLabel_->setText(QStringLiteral("%1 · disconnected").arg(loggedInName_.isEmpty() ? QStringLiteral("Player") : loggedInName_));
                 localPlayerId_ = 0;
@@ -2225,18 +2234,64 @@ private:
         serverJoinTicket_.clear();
     }
 
+    void heartbeatGamePresence() {
+        if (!platform_ || presenceSessionId_.isEmpty()) return;
+        const QString sessionId = presenceSessionId_;
+        QNetworkReply* reply = platform_->heartbeatActivitySession(sessionId);
+        if (!reply) return;
+        connect(reply, &QNetworkReply::finished, this, [this, reply, sessionId] {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            reply->deleteLater();
+            if (status >= 200 && status < 300) return;
+            if (status == 404 && presenceSessionId_ == sessionId && serverAuthenticated_ && !closing_) {
+                presenceSessionId_.clear();
+                heartbeatTimer_.stop();
+                beginGamePresenceSession();
+            } else if (status == 401 && presenceSessionId_ == sessionId) {
+                presenceSessionId_.clear();
+                heartbeatTimer_.stop();
+                statusBar()->showMessage(QStringLiteral("Game presence authentication expired."), 6000);
+            }
+        });
+    }
+
+    void endGamePresenceSession(bool waitForServer) {
+        heartbeatTimer_.stop();
+        const QString sessionId = presenceSessionId_;
+        presenceSessionId_.clear();
+        if (!platform_ || sessionId.isEmpty()) return;
+        QNetworkReply* reply = platform_->endActivitySession(sessionId);
+        if (!reply) return;
+        if (waitForServer) waitForNetworkReply(reply, 1200);
+        reply->deleteLater();
+    }
+
     void beginGamePresenceSession() {
-        if (!platform_ || !presenceSessionId_.isEmpty() || presenceStarting_) return;
+        if (!platform_ || !serverAuthenticated_ || closing_ ||
+            !presenceSessionId_.isEmpty() || presenceStarting_) return;
         presenceStarting_ = true;
         QNetworkReply* reply = platform_->startGamePresenceSession(gameId_);
-        if (!reply) { presenceStarting_ = false; return; }
+        if (!reply) {
+            presenceStarting_ = false;
+            QTimer::singleShot(15000, this, [this] { beginGamePresenceSession(); });
+            return;
+        }
+        presenceStartReply_ = reply;
         connect(reply, &QNetworkReply::finished, this, [this, reply] {
             const auto json = parseJson(reply->readAll());
             presenceStarting_ = false;
-            if (reply->error() == QNetworkReply::NoError && json.isObject()) {
-                setPresenceSession(apiObjectFrom(json).value(QStringLiteral("session_id")).toString());
-            } else {
-                statusBar()->showMessage(QStringLiteral("Connected, but platform presence could not be started."), 6000);
+            if (presenceStartReply_ == reply) presenceStartReply_ = nullptr;
+            const QString sessionId = apiObjectFrom(json).value(QStringLiteral("session_id")).toString();
+            if (reply->error() == QNetworkReply::NoError && json.isObject() && !sessionId.isEmpty()) {
+                if (closing_ || !serverAuthenticated_) {
+                    QNetworkReply* endReply = platform_ ? platform_->endActivitySession(sessionId) : nullptr;
+                    if (endReply) { waitForNetworkReply(endReply, 1200); endReply->deleteLater(); }
+                } else {
+                    setPresenceSession(sessionId);
+                }
+            } else if (!closing_ && serverAuthenticated_) {
+                statusBar()->showMessage(QStringLiteral("Connected, but platform presence could not be started; retrying."), 6000);
+                QTimer::singleShot(15000, this, [this] { beginGamePresenceSession(); });
             }
             reply->deleteLater();
         });
@@ -2257,8 +2312,10 @@ private:
     QListWidget* playerList_ = nullptr;
     QDialog* escapeMenu_ = nullptr;
     QString presenceSessionId_;
+    QNetworkReply* presenceStartReply_ = nullptr;
     std::string serverJoinTicket_;
     bool presenceStarting_ = false;
+    bool closing_ = false;
     bool networkConnected_ = false;
     bool serverAuthenticated_ = false;
     qint64 localPlayerId_ = 0;
@@ -2468,17 +2525,48 @@ public:
         auto* editAccount = new QPushButton(QStringLiteral("Change username / email"), accountPage);
         auto* editProfile = new QPushButton(QStringLiteral("Edit profile and profile images"), accountPage);
         auto* changePassword = new QPushButton(QStringLiteral("Change password"), accountPage);
+        auto* switchAccount = new QPushButton(QStringLiteral("Sign in / Create another account…"), accountPage);
         accountLayout->addWidget(accountInfo);
         accountLayout->addWidget(editUserSettings);
         accountLayout->addWidget(editAccount);
         accountLayout->addWidget(editProfile);
         accountLayout->addWidget(changePassword);
+        accountLayout->addWidget(switchAccount);
         accountLayout->addStretch(1);
         tabs->addTab(accountPage, QStringLiteral("Account settings"));
         connect(editUserSettings, &QPushButton::clicked, this, [this] { editAuthenticatedUserSettings(); });
         connect(editAccount, &QPushButton::clicked, this, [this] { editAuthenticatedAccount(); });
         connect(editProfile, &QPushButton::clicked, this, [this] { editAuthenticatedProfile(); });
         connect(changePassword, &QPushButton::clicked, this, [this] { changeAuthenticatedPassword(); });
+        connect(switchAccount, &QPushButton::clicked, this, [this] {
+            if (QMessageBox::question(this, QStringLiteral("Switch AltoriaPlay account"),
+                    QStringLiteral("You will sign in or create another account, replace the saved Player session, and close Player. The new account will be active the next time Player starts. Continue?"),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+
+            const auto account = altoria::gui::showAuthDialog(this, apiBase_, QStringLiteral("Player"));
+            if (!account.authenticated || account.token.empty()) {
+                if (!account.error.isEmpty())
+                    QMessageBox::warning(this, QStringLiteral("AltoriaPlay authentication"), account.error);
+                return;
+            }
+
+            std::string saveError;
+            if (!altoria::save_player_token(account.token, saveError)) {
+                QMessageBox::critical(this, QStringLiteral("Secure storage"), QString::fromStdString(saveError));
+                return;
+            }
+
+            const auto oldSession = altoria::studio_logout(apiBase_.toStdString(), token_.toStdString());
+            if (!oldSession.ok && oldSession.http_status != 401) {
+                QMessageBox::warning(this, QStringLiteral("Previous session"),
+                    QStringLiteral("The new account was saved, but the previous session could not be revoked (HTTP %1). It may remain valid until its server-side expiry.").arg(oldSession.http_status));
+            }
+            QMessageBox::information(this, QStringLiteral("AltoriaPlay account"),
+                account.accountCreated
+                    ? QStringLiteral("Your new account was created and saved. Player will close now; restart it to use the new account.")
+                    : QStringLiteral("The new account session was saved. Player will close now; restart it to use the new account."));
+            close();
+        });
 
         connect(refreshCatalog, &QPushButton::clicked, this, [this] { loadCatalog(); });
         connect(catalogList_, &QListWidget::currentRowChanged, this, [this](int) { updateCatalogDetails(); });
@@ -2528,7 +2616,10 @@ public:
         connect(replyForumPost, &QPushButton::clicked, this, [this] { replyForumPostDialog(); });
         connect(forumSettings, &QPushButton::clicked, this, [this] { updateSelectedForumSettings(); });
 
+        playerPresenceHeartbeatTimer_.setInterval(15000);
+        connect(&playerPresenceHeartbeatTimer_, &QTimer::timeout, this, [this] { heartbeatPlayerPresence(); });
         statusBar()->showMessage(QStringLiteral("Signed in to AltoriaPlay."));
+        startPlayerPresenceTracking();
         loadGames(); loadFriends(); loadChats(); loadGroups(); loadForums();
         loadCatalog(); loadWallet(); loadAvatar(); loadAvatarCategories();
         QNetworkReply* me = platform_->getCurrentUser();
@@ -2558,10 +2649,115 @@ protected:
                 session->close();
             }
         }
+        stopPlayerPresenceTracking(true);
         QMainWindow::closeEvent(event);
     }
 
 private:
+    void startPlayerPresenceTracking() {
+        playerPresenceTrackingEnabled_ = true;
+        if (!platform_ || !platform_->isAuthenticated() ||
+            !playerPresenceSessionId_.isEmpty() || playerPresenceStartPending_) return;
+
+        playerPresenceStartPending_ = true;
+        QNetworkReply* reply = platform_->startPlayerPresenceSession();
+        if (!reply) {
+            playerPresenceStartPending_ = false;
+            playerPresenceHeartbeatTimer_.start(15000);
+            return;
+        }
+        playerPresenceStartReply_ = reply;
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const QByteArray body = reply->readAll();
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QString error = reply->error() == QNetworkReply::NoError
+                ? QString{} : reply->errorString();
+            reply->deleteLater();
+            playerPresenceStartPending_ = false;
+            if (playerPresenceStartReply_ == reply) playerPresenceStartReply_ = nullptr;
+
+            const QJsonObject data = apiObjectFrom(parseJson(body));
+            const QString sessionId = data.value(QStringLiteral("session_id")).toString();
+            if (status >= 200 && status < 300 && !sessionId.isEmpty()) {
+                if (!playerPresenceTrackingEnabled_) {
+                    QNetworkReply* endReply = platform_ ? platform_->endActivitySession(sessionId) : nullptr;
+                    if (endReply) { waitForNetworkReply(endReply, 1200); endReply->deleteLater(); }
+                    return;
+                }
+                playerPresenceSessionId_ = sessionId;
+                const int heartbeatSeconds = std::clamp(
+                    data.value(QStringLiteral("heartbeat_interval_seconds")).toInt(15), 5, 30);
+                playerPresenceHeartbeatTimer_.setInterval(heartbeatSeconds * 1000);
+                playerPresenceHeartbeatTimer_.start();
+                statusBar()->showMessage(QStringLiteral("Signed in · Online"), 4000);
+                return;
+            }
+
+            if (status == 401) {
+                playerPresenceTrackingEnabled_ = false;
+                playerPresenceHeartbeatTimer_.stop();
+                statusBar()->showMessage(QStringLiteral("Player presence authentication expired. Sign in again."), 7000);
+                return;
+            }
+            playerPresenceHeartbeatTimer_.start(15000);
+            statusBar()->showMessage(QStringLiteral("Presence could not start (%1); retrying.")
+                .arg(error.isEmpty() ? QString::number(status) : error), 6000);
+        });
+    }
+
+    void heartbeatPlayerPresence() {
+        if (!playerPresenceTrackingEnabled_ || !platform_ || playerPresenceHeartbeatPending_) return;
+        if (playerPresenceSessionId_.isEmpty()) {
+            startPlayerPresenceTracking();
+            return;
+        }
+        playerPresenceHeartbeatPending_ = true;
+        const QString sessionId = playerPresenceSessionId_;
+        QNetworkReply* reply = platform_->heartbeatActivitySession(sessionId);
+        if (!reply) {
+            playerPresenceHeartbeatPending_ = false;
+            return;
+        }
+        connect(reply, &QNetworkReply::finished, this, [this, reply, sessionId] {
+            const QByteArray body = reply->readAll();
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QString error = reply->error() == QNetworkReply::NoError
+                ? QString{} : reply->errorString();
+            reply->deleteLater();
+            playerPresenceHeartbeatPending_ = false;
+            if (status >= 200 && status < 300) return;
+            if (status == 404 && playerPresenceTrackingEnabled_ && playerPresenceSessionId_ == sessionId) {
+                playerPresenceSessionId_.clear();
+                startPlayerPresenceTracking();
+                return;
+            }
+            if (status == 401) {
+                playerPresenceTrackingEnabled_ = false;
+                playerPresenceSessionId_.clear();
+                playerPresenceHeartbeatTimer_.stop();
+                statusBar()->showMessage(QStringLiteral("Player presence was rejected. Sign in again."), 7000);
+                return;
+            }
+            statusBar()->showMessage(QStringLiteral("Presence heartbeat failed (%1); retrying.")
+                .arg(error.isEmpty() ? QString::number(status) : error), 5000);
+        });
+    }
+
+    void stopPlayerPresenceTracking(bool waitForServer) {
+        playerPresenceTrackingEnabled_ = false;
+        playerPresenceHeartbeatTimer_.stop();
+        if (waitForServer && playerPresenceStartPending_ && playerPresenceStartReply_)
+            waitForNetworkReply(playerPresenceStartReply_, 1500);
+        const QString sessionId = playerPresenceSessionId_;
+        playerPresenceSessionId_.clear();
+        if (!waitForServer || sessionId.isEmpty() || !platform_ || !platform_->isAuthenticated()) return;
+
+        QNetworkReply* reply = platform_->endActivitySession(sessionId);
+        if (!reply) return;
+        waitForNetworkReply(reply, 1500);
+        reply->deleteLater();
+    }
+
     QJsonArray selectedGameArray() const { return games_; }
     QJsonObject selectedGame() const {
         const int index = gamesList_->currentRow();
@@ -2769,20 +2965,75 @@ private:
     }
     void loadWallet(){auto*r=platform_->apiRequest("GET","/altoriaplay-service/economy/wallet");if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r]{auto d=parseJson(r->readAll());auto o=apiObjectFrom(d);if(r->error()!=QNetworkReply::NoError)showApiFailure("Wallet",r);else{qint64 balance=o.value("balance").toVariant().toLongLong();if(balance==0)balance=o.value("bricks").toVariant().toLongLong();walletLabel_->setText(QString("Bricks: %1").arg(balance));}r->deleteLater();});}
     void loadAvatarCategories() {
-        auto* r=platform_->apiRequest("GET","/altoriaplay-service/avatar/categories"); if(!r)return;
-        connect(r,&QNetworkReply::finished,this,[this,r]{
-            auto doc=parseJson(r->readAll());
-            if(r->error()!=QNetworkReply::NoError) showApiFailure("Avatar categories",r);
-            else {
-                avatarCategories_=jsonArrayFrom(doc);
-                const QString old=avatarCategoryFilter_->currentData().toString();
-                avatarCategoryFilter_->clear(); avatarCategoryFilter_->addItem("All categories","");
-                for(const auto& v:avatarCategories_){auto c=v.toObject();auto name=c.value("displayName").toString(c.value("name").toString());auto type=c.value("categoryType").toString(c.value("name").toString());avatarCategoryFilter_->addItem(name,type);
-                    for(const auto& sv:c.value("items").toArray()){auto sub=sv.toObject();auto st=sub.value("categoryType").toString();if(!st.isEmpty())avatarCategoryFilter_->addItem("  • "+sub.value("displayName").toString(sub.value("name").toString()),st);}
+        if (!platform_ || !avatarCategoryFilter_) return;
+        statusBar()->showMessage(QStringLiteral("Loading avatar categories…"));
+        auto* reply = platform_->apiRequest("GET", "/altoriaplay-service/avatar/categories");
+        if (!reply) {
+            statusBar()->showMessage(QStringLiteral("Could not start avatar category request."), 6000);
+            return;
+        }
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const QByteArray responseBytes = reply->readAll();
+            const auto document = parseJson(responseBytes);
+            if (reply->error() != QNetworkReply::NoError) {
+                showApiFailure("Avatar categories", reply);
+                statusBar()->showMessage(QStringLiteral("Avatar categories could not be loaded."), 6000);
+                reply->deleteLater();
+                return;
+            }
+            if (document.isNull() || document.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("Avatar categories"),
+                                     QStringLiteral("The avatar categories API returned invalid or empty JSON."));
+                reply->deleteLater();
+                return;
+            }
+
+            // The Go API wraps responses as {"ok":true,"data":{"categories":[...]}}.
+            // jsonArrayFrom() unwraps "data", but callers must still name the array field.
+            const QJsonArray categories = jsonArrayFrom(document, QStringLiteral("categories"));
+            if (categories.isEmpty()) {
+                const QJsonObject payload = apiObjectFrom(document);
+                const QString detail = payload.value(QStringLiteral("message")).toString(
+                    payload.value(QStringLiteral("error")).toString());
+                const QString message = detail.isEmpty()
+                    ? QStringLiteral("The API response did not contain a non-empty 'data.categories' array. Check that the avatar feature is enabled and categories are configured in config.json.")
+                    : detail;
+                QMessageBox::warning(this, QStringLiteral("Avatar categories"), message);
+                statusBar()->showMessage(QStringLiteral("No avatar categories were returned by the API."), 8000);
+                reply->deleteLater();
+                return;
+            }
+
+            avatarCategories_ = categories;
+            const QString previousSelection = avatarCategoryFilter_->currentData().toString();
+            avatarCategoryFilter_->clear();
+            avatarCategoryFilter_->addItem(QStringLiteral("All categories"), QString());
+            for (const QJsonValue& value : avatarCategories_) {
+                if (!value.isObject()) continue;
+                const QJsonObject category = value.toObject();
+                const QString categoryName = category.value(QStringLiteral("displayName")).toString(
+                    category.value(QStringLiteral("name")).toString());
+                const QString categoryType = category.value(QStringLiteral("categoryType")).toString(
+                    category.value(QStringLiteral("name")).toString());
+                if (!categoryName.isEmpty())
+                    avatarCategoryFilter_->addItem(categoryName, categoryType);
+
+                const QJsonArray subcategories = category.value(QStringLiteral("items")).toArray();
+                for (const QJsonValue& subValue : subcategories) {
+                    if (!subValue.isObject()) continue;
+                    const QJsonObject subcategory = subValue.toObject();
+                    const QString subName = subcategory.value(QStringLiteral("displayName")).toString(
+                        subcategory.value(QStringLiteral("name")).toString());
+                    const QString subType = subcategory.value(QStringLiteral("categoryType")).toString();
+                    if (!subName.isEmpty() && !subType.isEmpty())
+                        avatarCategoryFilter_->addItem(QStringLiteral("  • ") + subName, subType);
                 }
-                int idx=avatarCategoryFilter_->findData(old);if(idx>=0)avatarCategoryFilter_->setCurrentIndex(idx);
-                loadInventory();
-            } r->deleteLater();
+            }
+            const int previousIndex = avatarCategoryFilter_->findData(previousSelection);
+            if (previousIndex >= 0) avatarCategoryFilter_->setCurrentIndex(previousIndex);
+            statusBar()->showMessage(QStringLiteral("Loaded %1 avatar categories.").arg(categories.size()), 5000);
+            loadInventory();
+            reply->deleteLater();
         });
     }
     void loadInventory(){if(currentUserId_<=0)return;QString path=QString("/altoriaplay-service/users/%1/inventory").arg(currentUserId_);const QString cat=avatarCategoryFilter_?avatarCategoryFilter_->currentData().toString():QString();auto*r=platform_->apiRequest("GET",path);if(!r)return;connect(r,&QNetworkReply::finished,this,[this,r,cat]{auto d=parseJson(r->readAll());inventoryItems_=jsonArrayFrom(d);inventoryList_->clear();avatarWearList_->clear();if(r->error()!=QNetworkReply::NoError)showApiFailure("Inventory",r);else {if(!avatarSelectionInitialized_){for(const auto&owned:inventoryItems_){auto item=owned.toObject();if(item.value("equipped").toBool())selectedAvatarWearIds_.insert(item.value("catalog_item_id").toVariant().toLongLong());}avatarSelectionInitialized_=true;}for(const auto&v:inventoryItems_){auto o=v.toObject();auto id=o.value("catalog_item_id").toVariant().toLongLong();const QString itemCategory=o.value("category_type").toString();const QString categoryName=o.value("category").toString();if(cat.isEmpty()||cat.compare(itemCategory,Qt::CaseInsensitive)==0||cat.compare(categoryName,Qt::CaseInsensitive)==0||cat.compare(o.value("category_display_name").toString(),Qt::CaseInsensitive)==0){auto*it=new QListWidgetItem(QString("%1  ·  %2  ·  #%3%4").arg(o.value("name").toString(),o.value("category_display_name").toString(),QString::number(id),o.value("equipped").toBool()?"  [Equipped]":""));it->setData(Qt::UserRole,id);inventoryList_->addItem(it);}
@@ -3316,6 +3567,12 @@ private:
     QString apiBase_;
     QString token_;
     std::unique_ptr<altoria::qt::PlatformClient> platform_;
+    QString playerPresenceSessionId_;
+    QNetworkReply* playerPresenceStartReply_ = nullptr;
+    QTimer playerPresenceHeartbeatTimer_;
+    bool playerPresenceTrackingEnabled_ = false;
+    bool playerPresenceStartPending_ = false;
+    bool playerPresenceHeartbeatPending_ = false;
     QListWidget* gamesList_ = nullptr;
     QListWidget* catalogList_ = nullptr;
     QListWidget* inventoryList_ = nullptr;
@@ -3356,32 +3613,43 @@ bool authenticate(QString& apiBase, QString& token) {
         QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay API"), QString::fromStdString(validationError));
         return false;
     }
+
     std::string saved = altoria::load_player_token();
     if (!saved.empty()) {
         const auto me = altoria::studio_me(apiBase.toStdString(), saved);
-        if (me.ok) { token = QString::fromStdString(saved); return true; }
-        std::string ignored;
-        altoria::clear_player_token(ignored);
+        if (me.ok) {
+            token = QString::fromStdString(saved);
+            return true;
+        }
+        if (me.http_status == 401) {
+            std::string clearError;
+            if (!altoria::clear_player_token(clearError)) {
+                QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay session"),
+                    QStringLiteral("The saved session expired, but its local credential could not be cleared: %1")
+                        .arg(QString::fromStdString(clearError)));
+            }
+        } else {
+            QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay connection unavailable"),
+                QStringLiteral("The saved session could not be checked.\nHTTP %1\n%2")
+                    .arg(me.http_status).arg(QString::fromStdString(me.body)));
+            return false;
+        }
     }
 
-    bool ok = false;
-    const QString identity = QInputDialog::getText(nullptr, QStringLiteral("Sign in to AltoriaPlay"),
-        QStringLiteral("Username or email:"), QLineEdit::Normal, {}, &ok).trimmed();
-    if (!ok || identity.isEmpty()) return false;
-    const QString password = QInputDialog::getText(nullptr, QStringLiteral("Sign in to AltoriaPlay"),
-        QStringLiteral("Password:"), QLineEdit::Password, {}, &ok);
-    if (!ok || password.isEmpty()) return false;
-    const auto login = altoria::studio_login(apiBase.toStdString(), identity.toStdString(), password.toStdString());
-    if (!login.ok || login.token.empty()) {
-        QMessageBox::warning(nullptr, QStringLiteral("Sign in failed"),
-            QString::fromStdString(login.body.empty() ? "Login was not accepted." : login.body));
+    const auto account = altoria::gui::showAuthDialog(nullptr, apiBase, QStringLiteral("Player"));
+    if (!account.authenticated || account.token.empty()) {
+        if (!account.error.isEmpty())
+            QMessageBox::warning(nullptr, QStringLiteral("AltoriaPlay authentication"), account.error);
         return false;
     }
+
     std::string saveError;
-    if (!altoria::save_player_token(login.token, saveError)) {
+    if (!altoria::save_player_token(account.token, saveError)) {
         QMessageBox::warning(nullptr, QStringLiteral("Secure storage"), QString::fromStdString(saveError));
+        // Keep the user signed in for this process even when OS keyring storage
+        // is unavailable. The token is not written to a plaintext config file.
     }
-    token = QString::fromStdString(login.token);
+    token = QString::fromStdString(account.token);
     return true;
 }
 
