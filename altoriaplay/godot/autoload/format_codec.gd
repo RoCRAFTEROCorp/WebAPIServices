@@ -21,8 +21,8 @@ static func _pack_container(magic: String, document: Dictionary, binary_tail: Pa
 
 static func _encode_checked(magic: String, document: Dictionary, tail: PackedByteArray = PackedByteArray(), limit: int = MAX_ASSET_BYTES) -> PackedByteArray:
 	var validation := validate_document(document, magic)
-	if not validation.ok:
-		push_error(str(validation.error))
+	if not bool(validation.get("ok", false)):
+		push_error(str(validation.get("error", "Document validation failed")))
 		return PackedByteArray()
 	return _pack_container(magic, document, tail, limit)
 
@@ -56,7 +56,7 @@ static func _unpack_container(raw: PackedByteArray, expected_magic: String, limi
 		return {"ok": false, "error": "Document JSON must be an object"}
 	var tail := raw.slice(12 + payload_size)
 	var validation := validate_document(parsed, expected_magic)
-	if not validation.ok:
+	if not bool(validation.get("ok", false)):
 		return validation
 	return {"ok": true, "document": parsed, "binary_tail": tail, "version": version}
 
@@ -71,8 +71,8 @@ static func decode_atml(raw: PackedByteArray) -> Dictionary:
 
 static func encode_atxm(document: Dictionary) -> PackedByteArray:
 	var validation := validate_document(document, "ATXM")
-	if not validation.ok:
-		push_error(str(validation.error))
+	if not bool(validation.get("ok", false)):
+		push_error(str(validation.get("error", "Document validation failed")))
 		return PackedByteArray()
 	var payload := Marshalls.raw_to_base64(JSON.stringify(document).to_utf8_buffer())
 	var xml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<altoria format=\"atxm\" version=\"1\"><payload>%s</payload></altoria>" % payload
@@ -105,7 +105,7 @@ static func decode_atxm(raw: PackedByteArray) -> Dictionary:
 	if not (parsed is Dictionary):
 		return {"ok": false, "error": "Invalid ATXM JSON payload"}
 	var validation := validate_document(parsed, "ATXM")
-	if not validation.ok:
+	if not bool(validation.get("ok", false)):
 		return validation
 	return {"ok": true, "document": parsed, "binary_tail": PackedByteArray(), "version": version}
 

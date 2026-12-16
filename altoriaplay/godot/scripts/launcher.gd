@@ -10,10 +10,12 @@ var _busy := false
 
 func _ready() -> void:
 	_build_shell()
-	if AltoriaPlatform.is_authenticated() and await AltoriaPlatform.restore_login():
-		_show_home()
-	else:
-		_show_login()
+	if AltoriaPlatform.is_authenticated():
+		var restored: bool = await AltoriaPlatform.restore_login()
+		if restored:
+			_show_home()
+			return
+	_show_login()
 
 func _build_shell() -> void:
 	var panel := PanelContainer.new()
@@ -128,17 +130,28 @@ func _show_games() -> void:
 	_show_result("Discover experiences", result)
 
 func _show_friends() -> void:
-	_show_result("Friends", await AltoriaPlatform.list_friends())
+	var result: Dictionary = await AltoriaPlatform.list_friends()
+	_show_result("Friends", result)
+
 func _show_inventory() -> void:
-	_show_result("Inventory", await AltoriaPlatform.get_inventory())
+	var result: Dictionary = await AltoriaPlatform.get_inventory()
+	_show_result("Inventory", result)
+
 func _show_catalog() -> void:
-	_show_result("Catalog", await AltoriaPlatform.get_catalog())
+	var result: Dictionary = await AltoriaPlatform.get_catalog()
+	_show_result("Catalog", result)
+
 func _show_groups() -> void:
-	_show_result("Groups", await AltoriaPlatform.get_groups())
+	var result: Dictionary = await AltoriaPlatform.get_groups()
+	_show_result("Groups", result)
+
 func _show_forums() -> void:
-	_show_result("Forums", await AltoriaPlatform.get_forums())
+	var result: Dictionary = await AltoriaPlatform.get_forums()
+	_show_result("Forums", result)
+
 func _show_chats() -> void:
-	_show_result("Chats", await AltoriaPlatform.get_chats())
+	var result: Dictionary = await AltoriaPlatform.get_chats()
+	_show_result("Chats", result)
 
 func _open_studio() -> void:
 	get_tree().change_scene_to_file("res://scenes/studio.tscn")

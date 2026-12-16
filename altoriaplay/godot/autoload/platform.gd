@@ -92,7 +92,7 @@ func _unwrap(result: Dictionary) -> Dictionary:
 
 func login(username: String, password: String) -> Dictionary:
 	var result := await request(HTTPClient.METHOD_POST, API_ROOT + "/auth/login", {"username": username, "password": password}, false)
-	if result.ok:
+	if bool(result.get("ok", false)):
 		var data := _unwrap(result)
 		token = str(data.get("token", data.get("access_token", "")))
 		var returned_user: Variant = data.get("user", {})
@@ -109,7 +109,7 @@ func restore_login() -> bool:
 	if token.is_empty():
 		return false
 	var result := await request(HTTPClient.METHOD_GET, API_ROOT + "/auth/me")
-	if not result.ok:
+	if not bool(result.get("ok", false)):
 		token = ""
 		user.clear()
 		save_settings()
@@ -141,7 +141,7 @@ func start_presence(kind: String, game_id: int = 0) -> Dictionary:
 	if kind == "game":
 		path = API_ROOT + "/presence/sessions/games/%d/start" % game_id
 	var result := await request(HTTPClient.METHOD_POST, path, {})
-	if result.ok:
+	if bool(result.get("ok", false)):
 		var data := _unwrap(result)
 		_sessions[kind] = str(data.get("session_id", ""))
 		presence_status = int(data.get("presence", 2 if kind == "studio" else 3))
@@ -159,7 +159,7 @@ func end_presence(kind: String = "") -> void:
 		var session_id := str(_sessions.get(key, ""))
 		if not session_id.is_empty() and is_authenticated():
 			var result := await request(HTTPClient.METHOD_DELETE, API_ROOT + "/presence/sessions/" + session_id)
-			if result.ok:
+			if bool(result.get("ok", false)):
 				presence_status = int(_unwrap(result).get("presence", presence_status))
 		_sessions.erase(key)
 	if _sessions.is_empty():
@@ -204,4 +204,5 @@ func get_chats() -> Dictionary:
 func join_game(game_id: int) -> Dictionary:
 	return await request(HTTPClient.METHOD_POST, API_ROOT + "/games/%d/join" % game_id, {})
 func leave_game() -> Dictionary:
-	return await end_presence("game")
+	await end_presence("game")
+	return {"ok": true}

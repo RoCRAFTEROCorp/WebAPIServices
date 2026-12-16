@@ -81,7 +81,7 @@ func _unwrap(value: Variant) -> Dictionary:
 func _register_server() -> void:
 	var payload := {"game_id": game_id, "game_version": game_version, "host": advertise_host, "port": port, "transport": "enet", "max_players": max_players, "build_version": "godot-4.8"}
 	var result: Dictionary = await _http(HTTPClient.METHOD_POST, API_ROOT + "/internal/game-servers/register", payload)
-	if not result.ok:
+	if not bool(result.get("ok", false)):
 		push_error("Server registration failed: %s" % result)
 		get_tree().quit(4)
 		return
@@ -119,7 +119,7 @@ func _redeem_ticket(peer_id: int, ticket_value: String) -> void:
 	var path := API_ROOT + "/internal/game-servers/%s/tickets/redeem" % server_id
 	var result: Dictionary = await _http(HTTPClient.METHOD_POST, path, {"ticket": ticket_value})
 	pending_tickets.erase(peer_id)
-	if not result.ok:
+	if not bool(result.get("ok", false)):
 		AltoriaGameNet.ticket_result.rpc_id(peer_id, false, "Ticket rejected")
 		return
 	var data := _unwrap(result)
@@ -133,7 +133,7 @@ func _redeem_ticket(peer_id: int, ticket_value: String) -> void:
 	AltoriaGameNet.ticket_result.rpc_id(peer_id, true, "Accepted")
 
 func _apply_input(peer_id: int, input_value: Variant) -> void:
-	if not players.has(peer_id) or not input_value is Dictionary:
+	if not players.has(peer_id) or not (input_value is Dictionary):
 		return
 	var input: Dictionary = input_value
 	var x := clampf(float(input.get("x", 0.0)), -MAX_INPUT, MAX_INPUT)

@@ -24,7 +24,7 @@ func _ready() -> void:
 
 func connect_to_match(match_data: Dictionary) -> Error:
 	var server_value: Variant = match_data.get("server", {})
-	if not server_value is Dictionary:
+	if not (server_value is Dictionary):
 		return ERR_INVALID_DATA
 	var server: Dictionary = server_value
 	var host := str(server.get("host", ""))
