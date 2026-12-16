@@ -22,7 +22,6 @@ textures/default_filters/use_nearest_mipmap_filter=false
 [autoload]
 AltoriaPlatform="*res://autoload/platform.gd"
 AltoriaGameNet="*res://autoload/game_net.gd"
-AltoriaLuau="*res://scripts/luau_service.gd"
 
 [input]
 move_forward={"deadzone":0.2,"events":[Object(InputEventKey,"physical_keycode":87)]}
