@@ -120,7 +120,7 @@ func isInsert(q string) bool {
 	if !strings.HasPrefix(u, "INSERT INTO ") {
 		return false
 	}
-	for _, table := range []string{"USERS", "CATALOG_ITEMS", "USER_INVENTORY", "GAMES", "FRIEND_REQUESTS", "CHATS", "MESSAGES", "TRANSACTIONS", "FORUMS", "FORUM_POSTS", "FORUM_REPLIES", "GROUPS", "DEVELOPMENT_ASSETS", "DEVELOPMENT_ASSET_VERSIONS"} {
+	for _, table := range []string{"USERS", "CATALOG_ITEMS", "USER_INVENTORY", "GAMES", "FRIEND_REQUESTS", "CHATS", "MESSAGES", "TRANSACTIONS", "FORUMS", "FORUM_POSTS", "FORUM_REPLIES", "GROUPS", "GROUP_WALL_POSTS", "GROUP_ANNOUNCEMENTS", "DEVELOPMENT_ASSETS", "DEVELOPMENT_ASSET_VERSIONS"} {
 		if strings.HasPrefix(u, "INSERT INTO "+table+"(") || strings.HasPrefix(u, "INSERT INTO "+table+" (") ||
 			strings.HasPrefix(u, "INSERT INTO \""+table+"\"(") || strings.HasPrefix(u, "INSERT INTO \""+table+"\" (") {
 			return true
@@ -129,7 +129,7 @@ func isInsert(q string) bool {
 	return false
 }
 
-var groupsIdentifier = regexp.MustCompile(`(?i)\b(FROM|JOIN|UPDATE|INTO|TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ON)\s+groups\b`)
+var groupsIdentifier = regexp.MustCompile(`(?i)\b(FROM|JOIN|UPDATE|INTO|TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ON|REFERENCES)\s+groups\b`)
 var mysqlIndexedText = regexp.MustCompile(`(?i)(\b[a-z_][a-z0-9_]*\s+)TEXT(\s+(?:UNIQUE|PRIMARY KEY))`)
 var mysqlKeyIdentifier = regexp.MustCompile(`(?i)\bkey\b`)
 var mysqlValueIdentifier = regexp.MustCompile(`(?i)\bvalue\b`)

@@ -1434,6 +1434,10 @@ transport, plus rate limiting/abuse controls at the edge.
 | POST | /altoriaplay-service/groups/{id}/invites/accept | Accept an invitation |
 | POST | /altoriaplay-service/groups/{id}/join | Join an open group |
 | POST | /altoriaplay-service/groups/{id}/leave | Leave a group (owners must transfer ownership first) |
+| GET | /altoriaplay-service/groups/{id}/wall | Latest 500 group wall posts (public read) |
+| POST | /altoriaplay-service/groups/{id}/wall | Create a wall post (authenticated group member; body: `{"body":"..."}`) |
+| GET | /altoriaplay-service/groups/{id}/announcements | Latest 500 group announcements (public read) |
+| POST | /altoriaplay-service/groups/{id}/announcements | Create an announcement (`manage_messages`; body: `{"title":"...","body":"..."}`) |
 | GET | /altoriaplay-service/chats | Chats the user is in |
 | POST | /altoriaplay-service/chats/dm | Open a direct message subject to recipient privacy |
 | POST | /altoriaplay-service/chats/group | Create a group chat |
