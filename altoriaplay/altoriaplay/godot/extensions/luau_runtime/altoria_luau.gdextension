@@ -1,0 +1,12 @@
+[configuration]
+entry_symbol = "altoria_luau_library_init"
+compatibility_minimum = "4.2"
+reloadable = true
+
+[libraries]
+windows.editor.x86_64 = "res://bin/windows/altoria_luau.dll"
+windows.release.x86_64 = "res://bin/windows/altoria_luau.dll"
+linux.editor.x86_64 = "res://bin/linux/libaltoria_luau.so"
+linux.release.x86_64 = "res://bin/linux/libaltoria_luau.so"
+macos.editor = "res://bin/macos/libaltoria_luau.dylib"
+macos.release = "res://bin/macos/libaltoria_luau.dylib"
