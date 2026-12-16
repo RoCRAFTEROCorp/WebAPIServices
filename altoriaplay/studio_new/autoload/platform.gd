@@ -312,7 +312,7 @@ func get_catalog() -> Dictionary:
 	return await request(HTTPClient.METHOD_GET, API_ROOT + "/catalog")
 
 
-func get_groups() -> Dictionary:
+func fetch_groups() -> Dictionary:
 	return await request(HTTPClient.METHOD_GET, API_ROOT + "/groups")
 
 

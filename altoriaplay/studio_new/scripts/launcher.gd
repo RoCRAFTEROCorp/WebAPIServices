@@ -493,7 +493,7 @@ func _show_groups() -> void:
 
 
 func _fetch_groups() -> Dictionary:
-	return await AltoriaPlatform.get_groups()
+	return await AltoriaPlatform.fetch_groups()
 
 
 func _show_forums() -> void:
