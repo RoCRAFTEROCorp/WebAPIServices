@@ -20,15 +20,6 @@ func GetUser(st *store.Store, am *auth.Manager, presenceCodes ...map[string]int)
 		// Resolve an optional bearer before refreshing the materialized state so
 		// legacy sessions can be migrated before their activity leases are read.
 		viewerID := optionalRequestUserID(st, am, r)
-		allowed, privacyErr := profileVisibilityAllows(st, am, r, id)
-		if privacyErr != nil {
-			errJSON(w, 500, "Profile privacy settings could not be read")
-			return
-		}
-		if !allowed {
-			errJSON(w, 404, "User not found")
-			return
-		}
 		if len(presenceCodes) > 0 {
 			if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
 				errJSON(w, http.StatusInternalServerError, "user presence lookup failed")

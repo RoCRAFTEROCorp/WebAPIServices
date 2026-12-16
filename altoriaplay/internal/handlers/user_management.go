@@ -307,15 +307,6 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 	// migrates legacy plaintext session rows to their hash, allowing active
 	// Studio/game leases to match their owning auth session during refresh.
 	viewerID := optionalRequestUserID(st, am, r)
-	allowed, err := profileVisibilityAllows(st, am, r, id)
-	if err != nil {
-		errJSON(w, 500, "Profile privacy settings could not be read")
-		return
-	}
-	if !allowed {
-		errJSON(w, 404, "User not found")
-		return
-	}
 	if len(presenceCodes) > 0 {
 		if _, err := refreshPresence(st, id, presenceCodes[0]); err != nil {
 			errJSON(w, http.StatusInternalServerError, "Profile presence lookup failed")
@@ -478,6 +469,43 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 			statistics["published_games"] = gameCount
 		}
 		profile["statistics"] = statistics
+	}
+	// Joined groups are independently controlled by groups_visibility, not by
+	// the broader activity_visibility setting.
+	showGroups, groupsErr := userFeatureVisible(st, am, r, id, "groups_visibility")
+	if groupsErr != nil {
+		errJSON(w, 500, "Profile group privacy check failed")
+		return
+	}
+	if showGroups {
+		groupRows, groupErr := st.DB.Query(`SELECT g.id,g.name,g.description,g.icon_url,g.cover_url,gm.role
+			FROM group_members gm JOIN groups g ON g.id=gm.group_id
+			WHERE gm.user_id=? ORDER BY g.name COLLATE NOCASE LIMIT 500`, id)
+		if groupErr != nil {
+			errJSON(w, 500, "Profile groups lookup failed")
+			return
+		}
+		joinedGroups := make([]map[string]any, 0)
+		for groupRows.Next() {
+			var groupID int64
+			var name, description, iconURL, coverURL, role string
+			if scanErr := groupRows.Scan(&groupID, &name, &description, &iconURL, &coverURL, &role); scanErr != nil {
+				groupRows.Close()
+				errJSON(w, 500, "Profile group data could not be read")
+				return
+			}
+			joinedGroups = append(joinedGroups, map[string]any{"id": groupID, "name": name, "description": description, "icon_url": iconURL, "cover_url": coverURL, "role": role})
+		}
+		if rowsErr := groupRows.Err(); rowsErr != nil {
+			groupRows.Close()
+			errJSON(w, 500, "Profile group data could not be read")
+			return
+		}
+		if closeErr := groupRows.Close(); closeErr != nil {
+			errJSON(w, 500, "Profile group data could not be read")
+			return
+		}
+		profile["groups"] = joinedGroups
 	}
 	ok(w, profile)
 }
