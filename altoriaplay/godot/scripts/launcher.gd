@@ -142,7 +142,7 @@ func _show_catalog() -> void:
 	_show_result("Catalog", result)
 
 func _show_groups() -> void:
-	var result: Dictionary = await AltoriaPlatform.get_groups()
+	var result: Dictionary = await AltoriaPlatform.fetch_groups()
 	_show_result("Groups", result)
 
 func _show_forums() -> void:

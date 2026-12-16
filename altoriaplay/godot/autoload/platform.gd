@@ -195,7 +195,7 @@ func get_inventory() -> Dictionary:
 	return await request(HTTPClient.METHOD_GET, API_ROOT + "/inventory")
 func get_catalog(query: String = "") -> Dictionary:
 	return await request(HTTPClient.METHOD_GET, API_ROOT + "/catalog" + ("?q=" + query.uri_encode() if not query.is_empty() else ""))
-func get_groups() -> Dictionary:
+func fetch_groups() -> Dictionary:
 	return await request(HTTPClient.METHOD_GET, API_ROOT + "/groups")
 func get_forums() -> Dictionary:
 	return await request(HTTPClient.METHOD_GET, API_ROOT + "/forums")
