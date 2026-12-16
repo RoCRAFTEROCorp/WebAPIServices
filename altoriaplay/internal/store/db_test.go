@@ -55,22 +55,3 @@ func TestPostgresGeneratedIDDetection(t *testing.T) {
 		}
 	}
 }
-
-func TestPostgresGroupContentInsertReturnsGeneratedIDs(t *testing.T) {
-	for _, query := range []string{
-		`INSERT INTO group_wall_posts(group_id,author_id,body,created_at) VALUES($1,$2,$3,$4)`,
-		`INSERT INTO group_announcements(group_id,author_id,title,body,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6)`,
-	} {
-		if !isInsert(query) {
-			t.Fatalf("expected generated ID support for %q", query)
-		}
-	}
-}
-
-func TestMySQLGroupContentForeignKeysQuoteGroupsTable(t *testing.T) {
-	db := &DB{dialect: "mysql"}
-	got := db.adapt(`CREATE TABLE IF NOT EXISTS group_wall_posts(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id BIGINT NOT NULL,FOREIGN KEY(group_id) REFERENCES groups(id) ON DELETE CASCADE)`)
-	if !strings.Contains(got, "REFERENCES `groups`(id)") {
-		t.Fatalf("MySQL group foreign key did not quote reserved groups table: %q", got)
-	}
-}

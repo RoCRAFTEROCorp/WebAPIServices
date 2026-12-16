@@ -263,7 +263,6 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/groups/{id}/invites/accept", gate(f.Groups, "groups", handlers.AcceptGroupInvite(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/groups/{id}/leave", gate(f.Groups, "groups", handlers.LeaveGroup(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/groups/{id}/join", gate(f.Groups, "groups", handlers.JoinGroup(st, authMgr)))
-	registerGroupContentRoutes(mux, f.Groups, st, authMgr)
 
 	// Chat.
 	mux.Handle("GET /altoriaplay-service/chats", gate(f.Chat, "chat", handlers.ListChats(st, authMgr)))
@@ -428,16 +427,6 @@ func recoverPanics(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(tracked, r)
 	})
-}
-
-// registerGroupContentRoutes restores the group wall and announcements API.
-// GET is public for existing groups; POST authorization is enforced by handlers:
-// wall posts require group membership, announcements require manage_messages.
-func registerGroupContentRoutes(mux *http.ServeMux, enabled bool, st *store.Store, am *auth.Manager) {
-	mux.Handle("GET /altoriaplay-service/groups/{id}/wall", gate(enabled, "groups", handlers.GroupWall(st, am)))
-	mux.Handle("POST /altoriaplay-service/groups/{id}/wall", gate(enabled, "groups", handlers.GroupWall(st, am)))
-	mux.Handle("GET /altoriaplay-service/groups/{id}/announcements", gate(enabled, "groups", handlers.GroupAnnouncements(st, am)))
-	mux.Handle("POST /altoriaplay-service/groups/{id}/announcements", gate(enabled, "groups", handlers.GroupAnnouncements(st, am)))
 }
 
 func gate(enabled bool, feature string, next http.Handler) http.Handler {

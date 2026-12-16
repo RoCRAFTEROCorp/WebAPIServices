@@ -53,26 +53,3 @@ func TestDevelopmentAssetGETHandlerDispatchesLegacyRoutes(t *testing.T) {
 		})
 	}
 }
-
-func TestGroupContentRoutesAreRegistered(t *testing.T) {
-	mux := http.NewServeMux()
-	registerGroupContentRoutes(mux, false, nil, nil)
-	for _, route := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodGet, "/altoriaplay-service/groups/12/wall"},
-		{http.MethodPost, "/altoriaplay-service/groups/12/wall"},
-		{http.MethodGet, "/altoriaplay-service/groups/12/announcements"},
-		{http.MethodPost, "/altoriaplay-service/groups/12/announcements"},
-	} {
-		t.Run(route.method+" "+route.path, func(t *testing.T) {
-			req := httptest.NewRequest(route.method, route.path, nil)
-			resp := httptest.NewRecorder()
-			mux.ServeHTTP(resp, req)
-			if resp.Code != http.StatusServiceUnavailable {
-				t.Fatalf("route was not matched by group feature gate: status=%d body=%s", resp.Code, resp.Body.String())
-			}
-		})
-	}
-}
