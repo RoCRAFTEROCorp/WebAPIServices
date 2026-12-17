@@ -1,17 +1,17 @@
 {
   "format": 1,
   "restore": {
-    "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj": {}
+    "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Foros_Admin_Integrado\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj": {}
   },
   "projects": {
-    "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj": {
+    "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Foros_Admin_Integrado\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj",
+        "projectUniqueName": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Foros_Admin_Integrado\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj",
         "projectName": "AltoriaPlayCSharp",
-        "projectPath": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj",
+        "projectPath": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Foros_Admin_Integrado\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj",
         "packagesPath": "C:\\Users\\ALAINIKER\\.nuget\\packages\\",
-        "outputPath": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\\altoria-play-c-sharp\\.godot\\mono\\temp\\obj\\",
+        "outputPath": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Foros_Admin_Integrado\\altoria-play-c-sharp\\.godot\\mono\\temp\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
           "C:\\Users\\ALAINIKER\\AppData\\Roaming\\NuGet\\NuGet.Config"
@@ -56,6 +56,11 @@
               "target": "Package",
               "version": "[4.8.0, )",
               "autoReferenced": true
+            },
+            "GodotSharpEditor": {
+              "target": "Package",
+              "version": "[4.8.0, )",
+              "autoReferenced": true
             }
           },
           "imports": [
@@ -69,16 +74,6 @@
           ],
           "assetTargetFallback": true,
           "warn": true,
-          "downloadDependencies": [
-            {
-              "name": "Microsoft.AspNetCore.App.Runtime.linux-arm64",
-              "version": "[10.0.16, 10.0.16]"
-            },
-            {
-              "name": "Microsoft.NETCore.App.Runtime.linux-arm64",
-              "version": "[10.0.16, 10.0.16]"
-            }
-          ],
           "frameworkReferences": {
             "Microsoft.NETCore.App": {
               "privateAssets": "all"
@@ -359,11 +354,6 @@
             "System.Xml.XPath": "(,4.3.32767]",
             "System.Xml.XPath.XDocument": "(,5.0.32767]"
           }
-        }
-      },
-      "runtimes": {
-        "linux-arm64": {
-          "#import": []
         }
       }
     }

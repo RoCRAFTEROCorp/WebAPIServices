@@ -309,8 +309,13 @@ public partial class Main
 		if (string.IsNullOrEmpty(token)) token = Str(data, "access_token");
 		Token = token;
 
-		if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("user", out var user))
-			User = user.Clone();
+		// El backend actual devuelve token/user_id/presence en Login, pero el
+		// perfil completo (incluido is_admin) se obtiene mediante /auth/me.
+		var me = await GetMeAsync();
+		if (me.Ok)
+			CacheAuthenticatedUser(me.Data);
+		else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("user", out var loginUser))
+			User = loginUser.Clone();
 
 		PresenceStatus = Int(data, "presence", 1);
 		SaveSettings();
@@ -332,8 +337,7 @@ public partial class Main
 			return result;
 		}
 		var data = result.Data;
-		if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("user", out var user))
-			User = user.Clone();
+		CacheAuthenticatedUser(data);
 		PresenceStatus = Int(data, "presence", 1);
 		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(true);
@@ -355,6 +359,23 @@ public partial class Main
 	}
 
 	public Task<ApiResult> GetMeAsync() => GetAsync($"{ApiRoot}/auth/me");
+
+	private void CacheAuthenticatedUser(JsonElement data)
+	{
+		if (data.ValueKind != JsonValueKind.Object) return;
+		if (data.TryGetProperty("user", out var nestedUser) && nestedUser.ValueKind == JsonValueKind.Object)
+		{
+			User = nestedUser.Clone();
+			return;
+		}
+		// /auth/me in the Go backend returns the user object directly under data.
+		if (data.TryGetProperty("id", out _) ||
+			data.TryGetProperty("user_id", out _) ||
+			data.TryGetProperty("username", out _) ||
+			data.TryGetProperty("is_admin", out _))
+			User = data.Clone();
+	}
+
 	public Task<ApiResult> GetFeaturesAsync() => GetAsync($"{ApiRoot}/features", auth: false);
 
 	// =================================================================

@@ -1077,10 +1077,30 @@ public partial class Main
 		_pageContainer.AddChild(dmBtn);
 	}
 
-		private async Task BuildForumsPage()
+	private async Task BuildForumsPage()
 	{
 		ClearPage();
 		AddSectionHeader("Foros");
+
+		// Determinar permisos consultando al backend. GET /admin/admins solo
+		// responde correctamente a una sesión administradora; no confiar en
+		// un role enviado o almacenado únicamente en el cliente.
+		var isAdmin = false;
+		if (IsAuthenticated())
+		{
+			var me = await GetMeAsync();
+			if (me.Ok)
+				CacheAuthenticatedUser(me.Data);
+
+			// is_admin viene del perfil autenticado del backend. Si el servidor no
+			// lo incluye, verificamos el permiso mediante el endpoint admin-only.
+			isAdmin = ReadForumSetting(User, "is_admin", false);
+			if (!isAdmin)
+			{
+				var adminProbe = await ListAdminsAsync();
+				isAdmin = adminProbe.Ok;
+			}
+		}
 
 		var result = await GetForumsAsync();
 		if (!result.Ok)
@@ -1097,43 +1117,145 @@ public partial class Main
 					var id = Long(forum, "id", 0);
 					var name = Str(forum, "name", Str(forum, "title", "?"));
 					var desc = Str(forum, "description", "");
-					var postsCount = Int(forum, "posts_count", 0);
-					var subtitle = string.IsNullOrEmpty(desc)
-						? $"{postsCount} posts"
-						: $"{desc} · {postsCount} posts";
-					AddCard(name, subtitle,
-						("Ver posts", async () => await ShowForumPostsAsync(id, name))
-					);
+					var settings = forum.ValueKind == JsonValueKind.Object &&
+						forum.TryGetProperty("settings", out var forumSettings)
+							? forumSettings : default;
+					var locked = ReadForumSetting(settings, "locked", false);
+					var allowReplies = ReadForumSetting(settings, "allow_replies", true);
+					var status = locked ? "Bloqueado" : (allowReplies ? "Abierto" : "Respuestas desactivadas");
+					var subtitle = string.IsNullOrWhiteSpace(desc)
+						? $"Foro #{id} · {status}"
+						: $"{desc} · {status}";
+
+					if (isAdmin)
+					{
+						AddCard(name, subtitle,
+							("Ver posts", async () => await ShowForumPostsAsync(id, name)),
+						("⚙ Configurar", async () => await ShowForumSettingsAsync(id, name, locked, allowReplies))
+						);
+					}
+					else
+					{
+						AddCard(name, subtitle,
+							("Ver posts", async () => await ShowForumPostsAsync(id, name))
+						);
+					}
 				}
 			}
-			else AddEmpty("No hay foros.");
+			else AddEmpty("No hay foros todavía.");
 		}
-
-		var isAdmin = Str(User, "role").Contains("admin", StringComparison.OrdinalIgnoreCase)
-					  || (User.ValueKind == JsonValueKind.Object && User.TryGetProperty("is_admin", out var ia) && ia.ValueKind == JsonValueKind.True);
 
 		if (isAdmin)
 		{
-			AddSectionHeader("Crear foro (administrador)");
+			AddSectionHeader("Administración · Crear foro");
 			if (_pageContainer == null) return;
-			var forumName = new LineEdit { PlaceholderText = "Nombre del foro", SizeFlagsHorizontal = SizeFlags.ExpandFill };
-			var forumDesc = new LineEdit { PlaceholderText = "Descripción", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+
+			var forumName = new LineEdit
+			{
+				PlaceholderText = "Nombre del foro (máximo 80 caracteres)",
+				MaxLength = 80,
+				SizeFlagsHorizontal = SizeFlags.ExpandFill
+			};
+			var forumDesc = new TextEdit
+			{
+				PlaceholderText = "Descripción (máximo 2000 caracteres)",
+				CustomMinimumSize = new Vector2(0, 90),
+				SizeFlagsHorizontal = SizeFlags.ExpandFill
+			};
 			_pageContainer.AddChild(new Label { Text = "Nombre:" });
 			_pageContainer.AddChild(forumName);
 			_pageContainer.AddChild(new Label { Text = "Descripción:" });
 			_pageContainer.AddChild(forumDesc);
+
 			var createForumBtn = new Button { Text = "Crear foro" };
 			createForumBtn.Pressed += async () =>
 			{
-				if (string.IsNullOrWhiteSpace(forumName.Text)) { Toast("Nombre requerido", true); return; }
-				var r = await CreateForumAsync(new { name = forumName.Text, description = forumDesc.Text });
-				if (r.Ok) { Toast("Foro creado"); await BuildForumsPage(); }
-				else Toast("Error: " + r.Error, true);
+				var name = forumName.Text.Trim();
+				var description = forumDesc.Text.Trim();
+				if (name.Length == 0) { Toast("El nombre del foro es obligatorio.", true); return; }
+				if (System.Text.Encoding.UTF8.GetByteCount(name) > 80) { Toast("El nombre admite como máximo 80 bytes UTF-8.", true); return; }
+				if (System.Text.Encoding.UTF8.GetByteCount(description) > 2000) { Toast("La descripción admite como máximo 2000 bytes UTF-8.", true); return; }
+
+				createForumBtn.Disabled = true;
+				var created = await CreateForumAsync(new { name, description });
+				createForumBtn.Disabled = false;
+				if (created.Ok)
+				{
+					Toast("Foro creado correctamente.");
+					await BuildForumsPage();
+				}
+				else
+					Toast("No se pudo crear el foro: " + created.Error, true);
 			};
 			_pageContainer.AddChild(createForumBtn);
+
+			AddSectionHeader("Categorías");
+			var categoryInfo = new Label
+			{
+				Text = "La API Go conectada actualmente no implementa categorías independientes para los foros. Solo define GET/POST /forums y PATCH /forums/{id}/settings; no existe un endpoint ni un modelo persistente para crear/listar categorías. Para que las categorías se sincronicen entre usuarios hay que añadir primero ese recurso al backend.",
+				AutowrapMode = TextServer.AutowrapMode.WordSmart,
+				SizeFlagsHorizontal = SizeFlags.ExpandFill
+			};
+			categoryInfo.AddThemeColorOverride("font_color", new Color(0.78f, 0.78f, 0.82f));
+			_pageContainer.AddChild(categoryInfo);
 		}
 
 		AddBackButton();
+	}
+
+	private static bool ReadForumSetting(JsonElement settings, string key, bool fallback)
+	{
+		if (settings.ValueKind == JsonValueKind.Object &&
+			settings.TryGetProperty(key, out var value) &&
+			(value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.False))
+			return value.GetBoolean();
+		return fallback;
+	}
+
+	private Task ShowForumSettingsAsync(long forumId, string forumName, bool currentLocked, bool currentAllowReplies)
+	{
+		var dialog = new AcceptDialog { Title = "Configurar foro · " + forumName };
+		var layout = new VBoxContainer();
+		layout.AddThemeConstantOverride("separation", 10);
+
+		var lockedToggle = new CheckButton
+		{
+			Text = "Foro bloqueado (solo administradores pueden publicar/responder)",
+			ButtonPressed = currentLocked
+		};
+		var repliesToggle = new CheckButton
+		{
+			Text = "Permitir respuestas",
+			ButtonPressed = currentAllowReplies
+		};
+		layout.AddChild(lockedToggle);
+		layout.AddChild(repliesToggle);
+		dialog.AddChild(layout);
+
+		dialog.Confirmed += async () =>
+		{
+			var payload = new
+			{
+				settings_json = new
+				{
+					locked = lockedToggle.ButtonPressed,
+					allow_replies = repliesToggle.ButtonPressed
+				}
+			};
+			var updated = await UpdateForumSettingsAsync(forumId, payload);
+			if (updated.Ok)
+			{
+				Toast("Ajustes del foro guardados.");
+				await BuildForumsPage();
+			}
+			else
+				Toast("No se pudieron guardar los ajustes: " + updated.Error, true);
+			dialog.QueueFree();
+		};
+		dialog.Canceled += () => dialog.QueueFree();
+		AddChild(dialog);
+		dialog.PopupCentered(new Vector2I(560, 190));
+		return Task.CompletedTask;
 	}
 
 	private async Task ShowForumPostsAsync(long forumId, string forumName)
