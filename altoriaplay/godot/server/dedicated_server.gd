@@ -1,190 +1,164 @@
 extends Node
 
+# Server-authoritative ENet game process. Clients submit input only; positions
+# are simulated here and replicated as snapshots at 20 Hz.
 const SERVER_KEY_ENV := "ALTORIAPLAY_GAME_SERVER_KEY"
 const API_ROOT := "/altoriaplay-service"
-const MOVE_SPEED := 7.0
-const GRAVITY := 18.0
-const MAX_INPUT := 1.0
-
 var api_base := "http://127.0.0.1:8080"
 var server_key := ""
 var game_id := 0
-var game_version := 1
+var game_version := 0
 var port := 7777
 var max_players := 32
 var advertise_host := "127.0.0.1"
 var server_id := ""
-var heartbeat_timer: Timer
-var snapshot_timer: Timer
-var players: Dictionary = {}
-var pending_tickets: Dictionary = {}
+var heartbeat: Timer
+var simulation_timer: Timer
+var active_tickets: Dictionary = {}
+var authenticated_users: Dictionary = {}
+var player_states: Dictionary = {}
+var pending_inputs: Dictionary = {}
 
 func _ready() -> void:
-	_read_args(OS.get_cmdline_user_args())
+	_parse_args()
 	server_key = OS.get_environment(SERVER_KEY_ENV)
 	if server_key.length() < 32 or game_id <= 0:
 		push_error("Set ALTORIAPLAY_GAME_SERVER_KEY (32+ chars) and --game-id")
 		get_tree().quit(2)
 		return
-	var error: Error = AltoriaGameNet.host_server(port, max_players)
-	if error != OK:
-		push_error("Could not bind ENet port: %d" % error)
+	var err := AltoriaGameNet.host_server(port, max_players)
+	if err != OK:
+		push_error("ENet server could not start: %s" % err)
 		get_tree().quit(3)
 		return
-	AltoriaGameNet.message_received.connect(_on_network_message)
-	AltoriaGameNet.peer_left.connect(_on_peer_left)
-	await _register_server()
+	AltoriaGameNet.player_joined.connect(_on_peer_connected)
+	AltoriaGameNet.player_left.connect(_on_peer_disconnected)
+	AltoriaGameNet.game_message.connect(_on_game_message)
+	_register_server()
 
-func _read_args(arguments: PackedStringArray) -> void:
-	for argument in arguments:
-		if argument.begins_with("--game-id="):
-			game_id = int(argument.trim_prefix("--game-id="))
-		elif argument.begins_with("--game-version="):
-			game_version = int(argument.trim_prefix("--game-version="))
-		elif argument.begins_with("--port="):
-			port = int(argument.trim_prefix("--port="))
-		elif argument.begins_with("--max-players="):
-			max_players = int(argument.trim_prefix("--max-players="))
-		elif argument.begins_with("--host="):
-			advertise_host = argument.trim_prefix("--host=")
-		elif argument.begins_with("--api="):
-			api_base = argument.trim_prefix("--api=").trim_suffix("/")
+func _parse_args() -> void:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--game-id="): game_id = int(arg.trim_prefix("--game-id="))
+		elif arg.begins_with("--game-version="): game_version = int(arg.trim_prefix("--game-version="))
+		elif arg.begins_with("--port="): port = int(arg.trim_prefix("--port="))
+		elif arg.begins_with("--max-players="): max_players = int(arg.trim_prefix("--max-players="))
+		elif arg.begins_with("--host="): advertise_host = arg.trim_prefix("--host=")
+		elif arg.begins_with("--api="): api_base = arg.trim_prefix("--api=").trim_suffix("/")
 
-func _http(method: int, path: String, payload: Dictionary) -> Dictionary:
+func _request(method: int, path: String, body: Dictionary) -> Dictionary:
 	var request_node := HTTPRequest.new()
-	request_node.timeout = 15.0
+	request_node.timeout = 20.0
 	add_child(request_node)
 	var headers := PackedStringArray(["Content-Type: application/json", "Accept: application/json", "X-AltoriaPlay-Server-Key: " + server_key])
-	var error: Error = request_node.request(api_base + path, headers, method, JSON.stringify(payload))
-	if error != OK:
+	var err := request_node.request(api_base + path, headers, method, JSON.stringify(body))
+	if err != OK:
 		request_node.queue_free()
-		return {"ok": false, "error": "HTTP start error %d" % error}
+		return {"ok": false, "error": str(err)}
 	var response: Array = await request_node.request_completed
 	request_node.queue_free()
 	var code := int(response[1])
-	var parsed: Variant = {}
-	if not response[3].is_empty():
-		var parser := JSON.new()
-		if parser.parse(response[3].get_string_from_utf8()) == OK:
-			parsed = parser.data
-	return {"ok": code >= 200 and code < 300, "code": code, "data": parsed}
-
-func _unwrap(value: Variant) -> Dictionary:
-	var result: Variant = value
-	for _i in range(2):
-		if result is Dictionary and result.has("data"):
-			result = result["data"]
-		else:
-			break
-	return result if result is Dictionary else {}
+	var parsed: Variant = JSON.parse_string(response[3].get_string_from_utf8()) if response[3].size() > 0 else {}
+	return {"ok": code >= 200 and code < 300, "data": parsed, "code": code}
 
 func _register_server() -> void:
-	var payload := {"game_id": game_id, "game_version": game_version, "host": advertise_host, "port": port, "transport": "enet", "max_players": max_players, "build_version": "godot-4.8"}
-	var result: Dictionary = await _http(HTTPClient.METHOD_POST, API_ROOT + "/internal/game-servers/register", payload)
-	if not bool(result.get("ok", false)):
-		push_error("Server registration failed: %s" % result)
+	var result: Dictionary = await _request(HTTPClient.METHOD_POST, API_ROOT + "/internal/game-servers/register", {
+		"game_id": game_id, "game_version": game_version, "host": advertise_host,
+		"port": port, "transport": "enet", "max_players": max_players, "build_version": "godot-4.8"
+	})
+	if not result.ok:
+		push_error("Game server registration failed: %s" % result)
 		get_tree().quit(4)
 		return
-	server_id = str(_unwrap(result).get("server_id", ""))
-	if server_id.is_empty():
-		push_error("Registration response did not contain server_id")
-		get_tree().quit(5)
-		return
-	heartbeat_timer = Timer.new()
-	heartbeat_timer.wait_time = 10.0
-	heartbeat_timer.timeout.connect(_heartbeat)
-	add_child(heartbeat_timer)
-	heartbeat_timer.start()
-	snapshot_timer = Timer.new()
-	snapshot_timer.wait_time = 0.05
-	snapshot_timer.timeout.connect(_broadcast_snapshot)
-	add_child(snapshot_timer)
-	snapshot_timer.start()
+	var data: Dictionary = result.data.get("data", result.data)
+	server_id = str(data.get("server_id", ""))
+	heartbeat = Timer.new()
+	heartbeat.wait_time = 10.0
+	heartbeat.timeout.connect(_send_heartbeat)
+	add_child(heartbeat)
+	heartbeat.start()
+	simulation_timer = Timer.new()
+	simulation_timer.wait_time = 0.05
+	simulation_timer.timeout.connect(_simulate_tick)
+	add_child(simulation_timer)
+	simulation_timer.start()
 
-func _on_network_message(message: Dictionary) -> void:
+func _send_heartbeat() -> void:
+	await _request(HTTPClient.METHOD_PUT, API_ROOT + "/internal/game-servers/%s/heartbeat" % server_id, {"player_count": authenticated_users.size()})
+
+func _on_peer_connected(id: int) -> void:
+	active_tickets[id] = false
+	get_tree().create_timer(8.0).timeout.connect(func():
+		if active_tickets.has(id) and not active_tickets[id]:
+			AltoriaGameNet.peer.disconnect_peer(id)
+	)
+
+func _on_peer_disconnected(id: int) -> void:
+	active_tickets.erase(id)
+	authenticated_users.erase(id)
+	player_states.erase(id)
+	pending_inputs.erase(id)
+	_broadcast_snapshot()
+
+func _on_game_message(message: Dictionary) -> void:
 	var kind := str(message.get("type", ""))
-	var peer_id := int(message.get("peer_id", 0))
-	if kind == "ticket":
-		_redeem_ticket(peer_id, str(message.get("ticket", "")))
-	elif kind == "input":
-		_apply_input(peer_id, message.get("input", {}))
+	if kind == "player_input":
+		var sender := int(message.get("peer_id", 0))
+		if authenticated_users.has(sender):
+			var input_state: Variant = message.get("input", {})
+			if input_state is Dictionary:
+				pending_inputs[sender] = input_state
+		return
+	if kind != "ticket_received":
+		return
+	var sender := int(message.get("peer_id", 0))
+	var ticket := str(message.get("ticket", ""))
+	if ticket.length() != 64 or not active_tickets.has(sender):
+		AltoriaGameNet.peer.disconnect_peer(sender)
+		return
+	var result: Dictionary = await _request(HTTPClient.METHOD_POST, API_ROOT + "/internal/game-servers/%s/tickets/redeem" % server_id, {"ticket": ticket})
+	var data: Dictionary = result.data.get("data", {}) if result.data is Dictionary else {}
+	var user_id := int(data.get("user_id", 0))
+	var accepted := result.ok and user_id > 0
+	active_tickets[sender] = accepted
+	if accepted:
+		authenticated_users[sender] = user_id
+		player_states[sender] = {"x": float((sender % 5) * 2), "y": 2.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0, "yaw": 0.0}
+	AltoriaGameNet.accept_peer(sender, accepted, "Ticket rejected" if not accepted else "Welcome")
+	if not accepted:
+		AltoriaGameNet.peer.disconnect_peer(sender)
+	else:
+		_broadcast_snapshot()
 
-func _redeem_ticket(peer_id: int, ticket_value: String) -> void:
-	if peer_id <= 0 or ticket_value.is_empty() or players.size() >= max_players:
-		AltoriaGameNet.ticket_result.rpc_id(peer_id, false, "Invalid ticket or server full")
-		return
-	if pending_tickets.has(peer_id):
-		return
-	pending_tickets[peer_id] = true
-	var path := API_ROOT + "/internal/game-servers/%s/tickets/redeem" % server_id
-	var result: Dictionary = await _http(HTTPClient.METHOD_POST, path, {"ticket": ticket_value})
-	pending_tickets.erase(peer_id)
-	if not bool(result.get("ok", false)):
-		AltoriaGameNet.ticket_result.rpc_id(peer_id, false, "Ticket rejected")
-		return
-	var data := _unwrap(result)
-	var user_value: Variant = data.get("user", {})
-	var nested_user: Dictionary = user_value if user_value is Dictionary else {}
-	var user_id := str(data.get("user_id", nested_user.get("id", "")))
-	if user_id.is_empty():
-		AltoriaGameNet.ticket_result.rpc_id(peer_id, false, "Ticket response missing user identity")
-		return
-	players[peer_id] = {"user_id": user_id, "position": Vector3(0, 2, 0), "velocity": Vector3.ZERO, "yaw": 0.0, "input": Vector2.ZERO, "jump": false}
-	AltoriaGameNet.ticket_result.rpc_id(peer_id, true, "Accepted")
-
-func _apply_input(peer_id: int, input_value: Variant) -> void:
-	if not players.has(peer_id) or not (input_value is Dictionary):
-		return
-	var input: Dictionary = input_value
-	var x := clampf(float(input.get("x", 0.0)), -MAX_INPUT, MAX_INPUT)
-	var y := clampf(float(input.get("y", 0.0)), -MAX_INPUT, MAX_INPUT)
-	var state: Dictionary = players[peer_id]
-	state["input"] = Vector2(x, y)
-	state["jump"] = bool(input.get("jump", false))
-	state["yaw"] = clampf(float(input.get("yaw", 0.0)), -100000.0, 100000.0)
-	players[peer_id] = state
-
-func _physics_process(delta: float) -> void:
-	for peer_id in players.keys():
-		var state: Dictionary = players[peer_id]
-		var position: Vector3 = state["position"]
-		var velocity: Vector3 = state["velocity"]
-		var input: Vector2 = state["input"]
-		var yaw := float(state["yaw"])
-		var direction := Vector3(input.x, 0.0, input.y).rotated(Vector3.UP, yaw).normalized()
-		velocity.x = direction.x * MOVE_SPEED
-		velocity.z = direction.z * MOVE_SPEED
-		velocity.y -= GRAVITY * delta
-		if bool(state["jump"]) and position.y <= 2.01:
-			velocity.y = 5.0
-		state["jump"] = false
-		position += velocity * delta
-		if position.y < 2.0:
-			position.y = 2.0
-			velocity.y = 0.0
-		state["position"] = position
-		state["velocity"] = velocity
-		players[peer_id] = state
+func _simulate_tick() -> void:
+	const SPEED := 7.0
+	const GRAVITY := 18.0
+	for peer_id in player_states.keys():
+		var state: Dictionary = player_states[peer_id]
+		var input: Dictionary = pending_inputs.get(peer_id, {})
+		var x_input := clampf(float(input.get("x", 0)), -1.0, 1.0)
+		var y_input := clampf(float(input.get("y", 0)), -1.0, 1.0)
+		var yaw := float(input.get("yaw", state.yaw))
+		if is_nan(yaw) or is_inf(yaw):
+			yaw = float(state.yaw)
+		state.yaw = yaw
+		var forward := Vector3(-sin(yaw), 0, -cos(yaw))
+		var right := Vector3(cos(yaw), 0, -sin(yaw))
+		var direction := (right * x_input + forward * -y_input).normalized()
+		state.vx = direction.x * SPEED
+		state.vz = direction.z * SPEED
+		state.vy = maxf(-30.0, float(state.vy) - GRAVITY * 0.05)
+		if bool(input.get("jump", false)) and float(state.y) <= 2.01:
+			state.vy = 7.0
+		state.x = float(state.x) + float(state.vx) * 0.05
+		state.z = float(state.z) + float(state.vz) * 0.05
+		state.y = maxf(1.0, float(state.y) + float(state.vy) * 0.05)
+		if float(state.y) <= 1.0: state.vy = 0.0
+		player_states[peer_id] = state
+	_broadcast_snapshot()
 
 func _broadcast_snapshot() -> void:
-	var snapshot := {"players": {}}
-	var packed_players: Dictionary = {}
-	for peer_id in players.keys():
-		var state: Dictionary = players[peer_id]
-		var position: Vector3 = state["position"]
-		packed_players[str(peer_id)] = {"x": position.x, "y": position.y, "z": position.z, "yaw": state["yaw"]}
-	snapshot["players"] = packed_players
-	AltoriaGameNet.send_snapshot(snapshot)
-
-func _on_peer_left(peer_id: int) -> void:
-	players.erase(peer_id)
-	pending_tickets.erase(peer_id)
-
-func _heartbeat() -> void:
-	if server_id.is_empty():
-		return
-	await _http(HTTPClient.METHOD_PUT, API_ROOT + "/internal/game-servers/%s/heartbeat" % server_id, {"player_count": players.size()})
-
-func _exit_tree() -> void:
-	if not server_id.is_empty() and not server_key.is_empty():
-		_http(HTTPClient.METHOD_DELETE, API_ROOT + "/internal/game-servers/%s" % server_id, {})
+	var players := {}
+	for peer_id in player_states:
+		var state: Dictionary = player_states[peer_id]
+		players[str(peer_id)] = {"x": state.x, "y": state.y, "z": state.z, "yaw": state.yaw}
+	AltoriaGameNet.broadcast_snapshot({"players": players, "server_time_ms": Time.get_ticks_msec()})
