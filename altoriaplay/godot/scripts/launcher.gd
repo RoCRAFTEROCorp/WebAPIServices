@@ -70,6 +70,7 @@ func _show_home() -> void:
 	content.add_child(desc)
 	var actions := HBoxContainer.new()
 	content.add_child(actions)
+	_button(actions, "Full Platform (C#)", _open_csharp_platform)
 	if not OS.has_feature("altoriaplay_studio"):
 		_button(actions, "Player", _show_player)
 	if not OS.has_feature("altoriaplay_player"):
@@ -420,3 +421,12 @@ func _on_game_message(message: Dictionary) -> void:
 		var world := load("res://scenes/game_world.tscn").instantiate()
 		get_tree().root.add_child(world)
 		hide()
+
+func _open_csharp_platform() -> void:
+	var scene := load("res://scenes/platform_hub.tscn")
+	if scene == null:
+		_set_status("C# platform scene could not be loaded")
+		return
+	var hub := scene.instantiate()
+	get_tree().root.add_child(hub)
+	hide()
