@@ -249,6 +249,7 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.GetGroup(st, authMgr)))
 	mux.Handle("PATCH /altoriaplay-service/groups/{id}/config", gate(f.Groups, "groups", handlers.UpdateGroupConfig(st, authMgr, cfg.AltoriaPlay.Groups.MaxMembersLimit)))
 	mux.Handle("PATCH /altoriaplay-service/groups/{id}/settings", gate(f.Groups, "groups", handlers.UpdateGroupSettingsWithStorage(st, authMgr, groupAssets)))
+	mux.Handle("POST /altoriaplay-service/groups/{id}/settings", gate(f.Groups, "groups", handlers.UpdateGroupSettingsWithStorage(st, authMgr, groupAssets)))
 	mux.Handle("DELETE /altoriaplay-service/groups/{id}", gate(f.Groups, "groups", handlers.DeleteGroup(st, authMgr, groupAssets)))
 	mux.Handle("POST /altoriaplay-service/groups/{id}/transfer-ownership", gate(f.Groups, "groups", handlers.TransferGroupOwnership(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/groups/{id}/roles", gate(f.Groups, "groups", handlers.ListGroupRoles(st)))
@@ -284,9 +285,9 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/grant", gate(f.Admin, "admin", handlers.GrantAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
 	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/revoke", gate(f.Admin, "admin", handlers.RevokeAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
 
-	// Ordinary JSON endpoints are capped at 1 MiB; the assistant has a smaller
-	// input budget. Asset upload routes receive only the space needed for their
-	// configured base64/raw payload. The global limit remains the hard ceiling.
+	// Endpoint-specific request budgets are bounded by server.max_body_bytes,
+	// which is applied as the outer hard cap. Group create/settings requests
+	// allow two configured images plus multipart/JSON envelope overhead.
 	catalogRequestLimit := cfg.AltoriaPlay.Catalog.MaxAssetBytes*4/3 + (64 << 10)
 	atpfRequestLimit := cfg.AltoriaPlay.MaxATPFUploadBytes*4/3 + (64 << 10)
 	groupAssetRequestLimit := 2*groupAssets.MaxImageBytes + (1 << 20)

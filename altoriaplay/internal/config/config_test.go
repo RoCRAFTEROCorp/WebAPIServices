@@ -264,3 +264,15 @@ func TestValidateSupportedDatabaseDrivers(t *testing.T) {
 		t.Fatal("expected unsupported database driver to be rejected")
 	}
 }
+
+func TestValidateAllowsGlobalBodyCapBelowGroupUploadBudget(t *testing.T) {
+	cfg := Defaults()
+	cfg.Server.MaxBodyBytes = 10 << 20
+	cfg.AltoriaPlay.Groups.Assets.MaxImageBytes = 20 << 20
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v; want smaller global cap to be accepted", err)
+	}
+	if cfg.Server.MaxBodyBytes != 10<<20 {
+		t.Fatalf("server.max_body_bytes = %d, want %d", cfg.Server.MaxBodyBytes, 10<<20)
+	}
+}

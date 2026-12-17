@@ -905,20 +905,31 @@ inventory result also includes `subcategory_id` when the configured tree supplie
 
 ### Runtime safety limits and deployment notes
 
-The server applies bounded request sizes before handlers read request bodies:
-ordinary JSON endpoints are limited to 1 MiB, the assistant chat endpoint to
-64 KiB, and catalog/game uploads to the configured asset/file limits (with a
-small JSON-envelope allowance). `server.max_body_bytes` is the global hard cap
-and cannot exceed 300 MiB. The server also limits simultaneous large uploads to
-one and large game downloads to one, registration to 5 requests per minute per
-direct client IP, and login to 10 requests per minute per direct client IP.
+Request bodies are bounded before handlers read them. Endpoint-specific limits are
+used for assistant chat, catalog/game assets, and group image uploads. Group creation
+(`POST /altoriaplay-service/groups`) and group settings updates
+(`POST` or `PATCH /altoriaplay-service/groups/{id}/settings`) use a request budget
+based on `altoriaplay.groups.assets.max_image_bytes`, with additional allowance for
+multipart/JSON envelope overhead. The same group settings handler is available through
+both methods for compatibility with existing clients.
+
+`server.max_body_bytes` is the global hard cap applied to every request, including
+endpoints with larger upload budgets. The effective limit is always the smaller of the endpoint-specific budget and
+`server.max_body_bytes`; configuring a smaller global cap is allowed and takes
+precedence. The global cap cannot exceed 300 MiB. For
+example, with `max_image_bytes` set to 20 MiB, a group request budget is 41 MiB,
+unless `server.max_body_bytes` is configured lower.
+
+The server also limits simultaneous large uploads to one and large game downloads
+to one, registration to 5 requests per minute per direct client IP, and login to
+10 requests per minute per direct client IP.
 
 The rate limiter uses the TCP peer address and intentionally does not trust
 `X-Forwarded-For`. When deploying behind a reverse proxy, configure rate limiting
 at that trusted proxy as well; do not make arbitrary client-supplied forwarding
-headers authoritative. Put the API behind HTTPS in production, restrict write
-access to `config.json` and the configured database, and back up the database before
-upgrades. If using SQLite, keep the database on a local filesystem that supports SQLite locking
+headers authoritative. Put the API behind HTTPS in production, restrict write access
+to `config.json` and the configured database, and back up the database before upgrades.
+If using SQLite, keep the database on a local filesystem that supports SQLite locking
 and WAL semantics; do not place a live WAL database on an arbitrary network share.
 
 The assistant endpoint currently runs in **stub mode**. Setting

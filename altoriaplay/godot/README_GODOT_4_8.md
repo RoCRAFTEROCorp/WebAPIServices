@@ -39,11 +39,3 @@ All paths above are prefixed with `/altoriaplay-service`.
 This is a substantial foundation, not a claim that every existing native feature has already been ported. The source archive has a broad native Studio/Player and Go API, including social, avatar, catalog, economy, groups, forums, asset versioning, chunked uploads, publishing, and ATPF. The Godot client in this first migration layer exposes authentication, games, friends/presence API helpers, Studio hierarchy/inspector, and matchmaking. The remaining feature parity work is listed in `GODOT_MIGRATION_ROADMAP.md`.
 
 The client/server ENet RPC handshake and ticket redemption are wired to the exact backend response (`data.user_id`) but still need integration testing against a live backend and a real public network. The server key is never sent to Player or Studio. The Godot project cannot be compiled in this environment because the Godot 4.8 editor/runtime is not installed.
-
-## C# platform client
-
-The project now includes `AltoriaPlay.csproj`, the `AltoriaPlayApi` C# autoload,
-`PlatformHub.cs`, and `scenes/platform_hub.tscn`. See
-[`README_CSHARP_PLATFORM.md`](README_CSHARP_PLATFORM.md) for the full backend endpoint
-coverage, authentication boundary, and launch instructions. The original GDScript gameplay
-and Studio runtime remain intact for compatibility.

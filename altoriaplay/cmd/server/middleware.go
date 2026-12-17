@@ -146,7 +146,10 @@ func withAPIBodyLimits(globalLimit, defaultLimit, assistantLimit, catalogLimit, 
 			limit = catalogLimit
 		case strings.HasPrefix(path, "/altoriaplay-service/games/") && strings.HasSuffix(path, "/publish") && r.Method == http.MethodPost:
 			limit = atpfLimit
-		case (path == "/altoriaplay-service/groups" && r.Method == http.MethodPost) || (strings.HasPrefix(path, "/altoriaplay-service/groups/") && strings.HasSuffix(path, "/settings") && r.Method == http.MethodPatch):
+		case (path == "/altoriaplay-service/groups" && r.Method == http.MethodPost) ||
+			(strings.HasPrefix(path, "/altoriaplay-service/groups/") &&
+				strings.HasSuffix(path, "/settings") &&
+				(r.Method == http.MethodPatch || r.Method == http.MethodPost)):
 			limit = groupAssetLimit
 		}
 		if globalLimit > 0 && (limit <= 0 || globalLimit < limit) {

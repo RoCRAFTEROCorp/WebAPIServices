@@ -5,7 +5,7 @@ config_version=5
 config/name="AltoriaPlay"
 config/description="AltoriaPlay Player, Studio and dedicated game server"
 run/main_scene="res://scenes/launcher.tscn"
-config/features=PackedStringArray("4.8", "C#", "Forward Plus")
+config/features=PackedStringArray("4.8", "Forward Plus")
 
 [display]
 window/size/viewport_width=1440
@@ -23,7 +23,6 @@ textures/default_filters/use_nearest_mipmap_filter=false
 AltoriaPlatform="*res://autoload/platform.gd"
 AltoriaGameNet="*res://autoload/game_net.gd"
 AltoriaLuau="*res://scripts/luau_service.gd"
-AltoriaPlayApi="*res://Scripts/Api/AltoriaPlayApi.cs"
 
 [input]
 move_forward={"deadzone":0.2,"events":[Object(InputEventKey,"physical_keycode":87)]}

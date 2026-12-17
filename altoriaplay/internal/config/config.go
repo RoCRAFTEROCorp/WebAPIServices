@@ -390,9 +390,6 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("altoriaplay.groups.assets.url_prefix must be a clean absolute URL path")
 	}
 	c.AltoriaPlay.Groups.Assets.URLPrefix = strings.TrimRight(prefix, "/")
-	if c.Server.MaxBodyBytes < 2*c.AltoriaPlay.Groups.Assets.MaxImageBytes+(1<<20) {
-		return fmt.Errorf("server.max_body_bytes must allow two group images plus multipart overhead")
-	}
 	if c.AltoriaPlay.Groups.DefaultConfig == nil {
 		c.AltoriaPlay.Groups.DefaultConfig = map[string]any{"join_policy": "open", "max_members": 500}
 	}
