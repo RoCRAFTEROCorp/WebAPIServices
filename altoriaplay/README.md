@@ -1263,8 +1263,8 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | /altoriaplay-service/users/{id} | Public user summary (profiles are always public) |
-| GET | /altoriaplay-service/users/{id}/profile | Extended public profile with privacy-filtered friends list/count, visible statistics, and presence |
-| GET | /altoriaplay-service/users/me/profile | Current user's extended profile (authentication required) |
+| GET | /altoriaplay-service/users/{id}/profile | Extended public profile with privacy-filtered friends, joined groups, visible statistics, and presence |
+| GET | /altoriaplay-service/users/me/profile | Authenticated user's extended profile, including joined groups and visible statistics |
 | PATCH | /altoriaplay-service/users/me | Update display name, bio, avatar, banner, and website |
 | PATCH | /altoriaplay-service/users/me/profile | Alias for the current user's profile update |
 | GET | /altoriaplay-service/users/me/settings | Read saved account and privacy settings (authentication required) |
@@ -1555,6 +1555,46 @@ editable privacy setting. AltoriaPlay user profile endpoints are always public;
 `profile_search_visibility` controls profile discovery only and does not block direct
 profile lookups. Feature visibility settings control the corresponding profile sections
 or API data. A user's own feature data is always visible to that user.
+
+Both extended profile read endpoints,
+`GET /altoriaplay-service/users/{id}/profile` and
+`GET /altoriaplay-service/users/me/profile`, include a top-level `groups` array when
+the target user's `groups_visibility` setting permits the viewer to see it. Each entry
+contains the group's `id`, `name`, `description`, `owner_id`, `config`, `created_at`,
+`icon_url`, and `cover_url`, plus the target user's membership
+`role` (the role assigned to that user in the group). The array is ordered by group
+name and limited to 500 memberships. When the section is visible but the user has not
+joined any groups, the response contains `"groups": []`. When `groups_visibility` hides
+the section, both `groups` and `statistics.groups` are omitted from other viewers'
+profiles. The account owner can always see their own groups through
+`GET /altoriaplay-service/users/me/profile`, even when the setting is `friends` or
+`nobody`. `activity_visibility` continues to control the profile's `statistics` object;
+it does not hide the independently controlled `groups` array. The compact
+`GET /altoriaplay-service/users/{id}` response and all other routes keep their existing
+response shapes.
+
+Example extended-profile fragment:
+
+```json
+{
+  "groups": [
+    {
+      "id": 42,
+      "name": "Builders",
+      "description": "A group for creators",
+      "owner_id": 7,
+      "config": {"join_policy": "open", "max_members": 500},
+      "created_at": 1760000000,
+      "icon_url": "/altoriaplay-service/media/groups/42/icon.png",
+      "cover_url": "",
+      "role": "member"
+    }
+  ],
+  "statistics": {
+    "groups": 1
+  }
+}
+```
 
 For example:
 

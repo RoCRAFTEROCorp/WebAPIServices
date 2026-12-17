@@ -438,6 +438,22 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		profile["friends_count"] = friendCount
 	}
 
+	showGroups, groupsErr := userFeatureVisible(st, am, r, id, "groups_visibility")
+	if groupsErr != nil {
+		errJSON(w, 500, "Profile group privacy check failed")
+		return
+	}
+	if showGroups {
+		groups, queryErr := loadProfileGroups(st, id)
+		if queryErr != nil {
+			errJSON(w, 500, "Profile groups lookup failed")
+			return
+		}
+		// The groups section is independently controlled by groups_visibility.
+		// Keep it available even when activity_visibility hides statistics.
+		profile["groups"] = groups
+	}
+
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM group_members WHERE user_id=?`, id).Scan(&groupCount); err != nil {
 		errJSON(w, 500, "Profile statistics lookup failed")
 		return
@@ -461,11 +477,6 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		if showFriends {
 			statistics["friends"] = friendCount
 		}
-		showGroups, groupsErr := userFeatureVisible(st, am, r, id, "groups_visibility")
-		if groupsErr != nil {
-			errJSON(w, 500, "Profile group privacy check failed")
-			return
-		}
 		if showGroups {
 			statistics["groups"] = groupCount
 		}
@@ -480,6 +491,47 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		profile["statistics"] = statistics
 	}
 	ok(w, profile)
+}
+
+// loadProfileGroups returns the groups a user belongs to. It is used only by
+// the two extended-profile endpoints; compact user summaries and group APIs
+// keep their existing response shapes.
+func loadProfileGroups(st *store.Store, userID int64) ([]map[string]any, error) {
+	rows, err := st.DB.Query(`
+		SELECT g.id,COALESCE(g.name,''),COALESCE(g.description,''),COALESCE(g.owner_id,0),
+		       COALESCE(g.config_json,'{}'),COALESCE(g.created_at,0),
+		       COALESCE(g.icon_url,''),COALESCE(g.cover_url,''),COALESCE(gm.role,'member')
+		FROM group_members gm
+		JOIN groups g ON g.id=gm.group_id
+		WHERE gm.user_id=?
+		ORDER BY LOWER(COALESCE(g.name,'')),g.id
+		LIMIT 500`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	groups := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, ownerID, createdAt int64
+		var name, description, configJSON, iconURL, coverURL, role string
+		if err := rows.Scan(&id, &name, &description, &ownerID, &configJSON, &createdAt, &iconURL, &coverURL, &role); err != nil {
+			return nil, err
+		}
+		var groupConfig any
+		if json.Unmarshal([]byte(configJSON), &groupConfig) != nil {
+			groupConfig = map[string]any{}
+		}
+		groups = append(groups, map[string]any{
+			"id": id, "name": name, "description": description, "owner_id": ownerID,
+			"config": groupConfig, "created_at": createdAt, "icon_url": iconURL,
+			"cover_url": coverURL, "role": role,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
 func ChangePassword(st *store.Store, am *auth.Manager, bcryptCost int, presenceCodes ...map[string]int) http.HandlerFunc {
