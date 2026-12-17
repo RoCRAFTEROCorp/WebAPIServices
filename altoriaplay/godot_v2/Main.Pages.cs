@@ -1,0 +1,1679 @@
+#nullable enable
+using Godot;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using System.Threading.Tasks;
+using File = System.IO.File;
+
+namespace AltoriaPlay;
+
+public partial class Main
+{
+	// =================================================================
+	// Perfil / Amigos / Catálogo / Cartera / Inventario / Avatar / Juegos
+	// =================================================================
+
+		private async Task BuildProfilePage()
+	{
+		ClearPage();
+		AddSectionHeader("Información de perfil");
+
+		var result = await GetMyProfileAsync();
+		if (!result.Ok)
+		{
+			var meResult = await GetMeAsync();
+			if (!meResult.Ok)
+			{
+				AddError("No se pudo cargar el perfil: " + result.Error);
+				return;
+			}
+			result = meResult;
+		}
+
+		var data = result.Data;
+		AddInfoRow("Usuario", Str(data, "username", "(sin nombre)"));
+		AddInfoRow("Email", Str(data, "email", "(no configurado)"));
+		AddInfoRow("Nombre visible", Str(data, "display_name", "(sin nombre)"));
+		AddInfoRow("Biografía", Str(data, "bio", "(vacía)"));
+		AddInfoRow("Presencia", PresenceStatus switch
+		{
+			0 => "Desconectado", 1 => "En línea", 2 => "Ausente", 3 => "Ocupado", _ => "Desconocido"
+		});
+
+		AddSectionHeader("Acciones");
+
+		if (_pageContainer == null) return;
+		var editBtn = new Button { Text = "✏️  Editar nombre y biografía" };
+		editBtn.Pressed += () =>
+		{
+			var dialog = new AcceptDialog { Title = "Editar perfil" };
+			var vbox = new VBoxContainer();
+			var nameInput = new LineEdit
+			{
+				PlaceholderText = "Nuevo nombre visible",
+				Text = Str(data, "display_name", ""),
+				SizeFlagsHorizontal = SizeFlags.ExpandFill
+			};
+			vbox.AddChild(nameInput);
+			var bioInput = new LineEdit
+			{
+				PlaceholderText = "Nueva biografía",
+				Text = Str(data, "bio", ""),
+				SizeFlagsHorizontal = SizeFlags.ExpandFill
+			};
+			vbox.AddChild(bioInput);
+			dialog.AddChild(vbox);
+			dialog.Confirmed += async () =>
+			{
+				var r = await UpdateMyProfileAsync(new { display_name = nameInput.Text, bio = bioInput.Text });
+				if (r.Ok) { Toast("Perfil actualizado"); await BuildProfilePage(); }
+				else Toast("Error: " + r.Error, true);
+				dialog.QueueFree();
+			};
+			dialog.Canceled += () => dialog.QueueFree();
+			AddChild(dialog);
+			dialog.PopupCentered(new Vector2I(420, 180));
+		};
+		_pageContainer.AddChild(editBtn);
+
+		var settingsBtn = new Button { Text = "⚙️  Editar ajustes de usuario" };
+		settingsBtn.Pressed += async () =>
+		{
+			var r = await GetUserSettingsAsync();
+			if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
+
+			ClearPage();
+			AddSectionHeader("Ajustes de usuario");
+
+			// El objeto de ajustes puede venir como dict de claves planas.
+			// Se generan controles editables según el tipo de cada valor.
+			if (r.Data.ValueKind != JsonValueKind.Object)
+			{
+				ShowJsonAsKeyValue(r.Data);
+				AddBackButton();
+				return;
+			}
+
+			var edits = new Dictionary<string, Func<object?>>();
+			if (_pageContainer == null) return;
+
+			foreach (var prop in r.Data.EnumerateObject())
+			{
+				if (prop.Value.ValueKind == JsonValueKind.True || prop.Value.ValueKind == JsonValueKind.False)
+				{
+					var check = new CheckButton { Text = prop.Name, ButtonPressed = prop.Value.GetBoolean() };
+					_pageContainer.AddChild(check);
+					edits[prop.Name] = () => check.ButtonPressed;
+				}
+				else if (prop.Value.ValueKind == JsonValueKind.Number)
+				{
+					var row = new HBoxContainer();
+					var l = new Label { Text = prop.Name + ":", CustomMinimumSize = new Vector2(200, 0) };
+					var input = new LineEdit { Text = prop.Value.ToString(), SizeFlagsHorizontal = SizeFlags.ExpandFill };
+					row.AddChild(l); row.AddChild(input);
+					_pageContainer.AddChild(row);
+					edits[prop.Name] = () =>
+					{
+						if (long.TryParse(input.Text, out var iv)) return iv;
+						if (double.TryParse(input.Text, out var dv)) return dv;
+						return 0;
+					};
+				}
+				else if (prop.Value.ValueKind == JsonValueKind.String)
+				{
+					var row = new HBoxContainer();
+					var l = new Label { Text = prop.Name + ":", CustomMinimumSize = new Vector2(200, 0) };
+					var input = new LineEdit { Text = prop.Value.GetString() ?? "", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+					row.AddChild(l); row.AddChild(input);
+					_pageContainer.AddChild(row);
+					edits[prop.Name] = () => input.Text;
+				}
+				else
+				{
+					AddInfoRow(prop.Name, prop.Value.ToString());
+				}
+			}
+
+			var saveBtn = new Button { Text = "💾 Guardar ajustes" };
+			saveBtn.Pressed += async () =>
+			{
+				var payload = new Dictionary<string, object?>();
+				foreach (var kv in edits) payload[kv.Key] = kv.Value();
+				var sr = await UpdateUserSettingsAsync(payload);
+				if (sr.Ok) { Toast("Ajustes guardados"); await BuildProfilePage(); }
+				else Toast("Error: " + sr.Error, true);
+			};
+			_pageContainer.AddChild(saveBtn);
+
+			AddBackButton();
+		};
+		_pageContainer.AddChild(settingsBtn);
+	}
+
+	private async Task BuildFriendsPage()
+	{
+		ClearPage();
+		AddSectionHeader("Amigos");
+
+		var result = await ListFriendsAsync();
+		if (!result.Ok)
+		{
+			AddError("No se pudieron cargar los amigos: " + result.Error);
+			return;
+		}
+
+		var friends = FindArray(result.Data, "friends", "items", "users");
+		if (friends.ValueKind != JsonValueKind.Array || friends.GetArrayLength() == 0)
+		{
+			AddEmpty("Todavía no tienes amigos.");
+		}
+		else
+		{
+			foreach (var friend in friends.EnumerateArray())
+			{
+				var userId = Long(friend, "user_id", Long(friend, "id", 0));
+				var username = Str(friend, "username", Str(friend, "display_name", $"Usuario {userId}"));
+				var status = Int(friend, "presence", Int(friend, "status", 0));
+				var statusText = status switch
+				{
+					1 => "🟢 En línea",
+					2 => "🟡 Ausente",
+					3 => "🔴 Ocupado",
+					_ => "⚫ Desconectado"
+				};
+
+				AddCard(username, statusText,
+					("Ver perfil", async () =>
+					{
+						var r = await GetUserProfileAsync(userId);
+						if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
+
+						ClearPage();
+						AddSectionHeader($"👤 {username}");
+
+						var p = r.Data;
+						AddInfoRow("Usuario", Str(p, "username", username));
+						AddInfoRow("Nombre visible", Str(p, "display_name", "(sin nombre)"));
+						AddInfoRow("Biografía", Str(p, "bio", "(vacía)"));
+						AddInfoRow("Presencia", Int(p, "presence", 0) switch
+						{
+							1 => "🟢 En línea", 2 => "🟡 Ausente", 3 => "🔴 Ocupado", _ => "⚫ Desconectado"
+						});
+
+						AddSectionHeader("Acciones");
+						if (_pageContainer == null) return;
+						var actions = new HFlowContainer();
+						actions.AddThemeConstantOverride("h_separation", 8);
+						_pageContainer.AddChild(actions);
+
+						AddActionButton(actions, "💬 Enviar DM", async () =>
+						{
+							var dm = await OpenDirectMessageAsync(userId);
+							if (dm.Ok) Toast("Chat DM abierto");
+							else Toast("Error: " + dm.Error, true);
+						});
+
+						AddBackButton();
+					})
+				);
+			}
+		}
+
+		AddSectionHeader("Solicitudes de amistad");
+		var requestsResult = await GetFriendRequestsAsync();
+		if (!requestsResult.Ok)
+		{
+			AddError("No se pudieron cargar las solicitudes: " + requestsResult.Error);
+		}
+		else
+		{
+			var requests = FindArray(requestsResult.Data, "requests", "friend_requests", "items");
+			if (requests.ValueKind != JsonValueKind.Array || requests.GetArrayLength() == 0)
+			{
+				AddEmpty("No tienes solicitudes pendientes.");
+			}
+			else
+			{
+				foreach (var request in requests.EnumerateArray())
+				{
+					var requestId = Long(request, "id", Long(request, "request_id", 0));
+					var requester = Str(request, "username", Str(request, "from_username", "Usuario"));
+					AddCard(requester, "Solicitud de amistad",
+						("Aceptar", async () =>
+						{
+							var accepted = await AcceptFriendRequestAsync(requestId);
+							if (accepted.Ok) { Toast("Solicitud aceptada"); await BuildFriendsPage(); }
+							else Toast("Error: " + accepted.Error, true);
+						}),
+						("Rechazar", async () =>
+						{
+							var declined = await DeclineFriendRequestAsync(requestId);
+							if (declined.Ok) { Toast("Solicitud rechazada"); await BuildFriendsPage(); }
+							else Toast("Error: " + declined.Error, true);
+						})
+					);
+				}
+			}
+		}
+	}
+
+
+	private async Task BuildCatalogPage()
+	{
+		ClearPage();
+		AddSectionHeader("Catálogo");
+
+		AddSectionHeader("Crear artículo del catálogo");
+		AddCatalogItemCreationForm();
+
+		AddSectionHeader("Artículos publicados");
+		var result = await GetCatalogAsync();
+		if (!result.Ok)
+		{
+			AddError("No se pudo cargar el catálogo: " + result.Error);
+		}
+		else
+		{
+			var arr = FindArray(result.Data, "items", "catalog", "products");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var item in arr.EnumerateArray())
+				{
+					var id = Long(item, "id", 0);
+					var name = Str(item, "name", "?");
+					var price = Long(item, "price_bricks", Long(item, "price", 0));
+					var desc = Str(item, "description", "");
+					var assetType = Str(item, "asset_type", "asset");
+					AddCard($"{name} — {price} Bricks", $"{desc} · Tipo: {assetType}",
+						("Comprar", async () =>
+						{
+							var r = await PurchaseCatalogItemAsync(id);
+							if (r.Ok) { Toast($"Compraste {name}"); await BuildCatalogPage(); }
+							else Toast("Error: " + r.Error, true);
+						})
+					);
+				}
+			}
+			else AddEmpty("El catálogo está vacío.");
+		}
+
+		AddSectionHeader("Mis artículos");
+		if (_pageContainer == null) return;
+		var mineBtn = new Button { Text = "Ver mis artículos y borradores" };
+		mineBtn.Pressed += async () => await ShowMyCatalogItemsAsync();
+		_pageContainer.AddChild(mineBtn);
+	}
+
+	private void AddCatalogItemCreationForm()
+	{
+		if (_pageContainer == null) return;
+
+		var nameInput = new LineEdit
+		{
+			PlaceholderText = "Nombre del artículo (obligatorio)",
+			SizeFlagsHorizontal = SizeFlags.ExpandFill
+		};
+		_pageContainer.AddChild(nameInput);
+
+		var descriptionInput = new TextEdit
+		{
+			PlaceholderText = "Descripción (máximo 4000 caracteres)",
+			CustomMinimumSize = new Vector2(0, 90),
+			SizeFlagsHorizontal = SizeFlags.ExpandFill
+		};
+		_pageContainer.AddChild(descriptionInput);
+
+		var priceInput = new SpinBox
+		{
+			MinValue = 0,
+			MaxValue = 1000000000,
+			Step = 1,
+			Value = 0,
+			SizeFlagsHorizontal = SizeFlags.ExpandFill
+		};
+		_pageContainer.AddChild(priceInput);
+
+		var typeLabel = new Label { Text = "Tipo de recurso" };
+		_pageContainer.AddChild(typeLabel);
+
+		var assetTypeInput = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		string[] assetTypes =
+		{
+			"model", "mesh", "xml", "game", "atpf", "atpm", "atml", "atxm",
+			"Decal", "Plugin", "Animation", "Audio", "MeshPart", "DynamicHead",
+			"Video", "Bundle", "Accessories", "Hat", "FaceAccessory", "NeckAccessory",
+			"ShoulderAccessory", "FrontAccessory", "BackAccessory", "WaistAccessory",
+			"Gear", "ClassicClothing", "TShirt", "Shirt", "Pants", "HairAccessory",
+			"Tops", "TShirtAccessory", "ShirtAccessory", "SweaterAccessory",
+			"JacketAccessory", "Bottoms", "PantsAccessory", "ShortsAccessory",
+			"SkirtsAccessory", "Shoes", "LeftShoeAccessory", "RightShoeAccessory",
+			"EmoteAnimation", "Faces", "Place", "Badge", "GamePass",
+			"AvatarAnimations", "BodyParts"
+		};
+		foreach (var assetType in assetTypes) assetTypeInput.AddItem(assetType);
+		assetTypeInput.Selected = 0;
+		_pageContainer.AddChild(assetTypeInput);
+
+		string selectedAssetPath = "";
+		var fileLabel = new Label
+		{
+			Text = "Ningún archivo seleccionado.",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		_pageContainer.AddChild(fileLabel);
+
+		var chooseFileButton = new Button { Text = "Seleccionar archivo del artículo" };
+		chooseFileButton.Pressed += async () =>
+		{
+			var path = await PickFileAsync("Seleccionar archivo del artículo de catálogo");
+			if (string.IsNullOrWhiteSpace(path)) return;
+			selectedAssetPath = path;
+			fileLabel.Text = $"Archivo: {Path.GetFileName(path)}";
+		};
+		_pageContainer.AddChild(chooseFileButton);
+
+		var createButton = new Button { Text = "Crear borrador del artículo" };
+		createButton.Pressed += async () =>
+		{
+			var itemName = nameInput.Text.Trim();
+			var description = descriptionInput.Text.Trim();
+
+			if (string.IsNullOrWhiteSpace(itemName))
+			{
+				Toast("Escribe un nombre para el artículo.", true);
+				return;
+			}
+			if (itemName.Length > 100)
+			{
+				Toast("El nombre no puede superar 100 caracteres.", true);
+				return;
+			}
+			if (description.Length > 4000)
+			{
+				Toast("La descripción no puede superar 4000 caracteres.", true);
+				return;
+			}
+			if (string.IsNullOrWhiteSpace(selectedAssetPath) || !File.Exists(selectedAssetPath))
+			{
+				Toast("Selecciona un archivo válido para el artículo.", true);
+				return;
+			}
+
+			try
+			{
+				var info = new FileInfo(selectedAssetPath);
+				const long maxCatalogAssetBytes = 50L * 1024L * 1024L;
+				if (info.Length <= 0 || info.Length > maxCatalogAssetBytes)
+				{
+					Toast("El archivo debe tener contenido y no superar 50 MiB.", true);
+					return;
+				}
+
+				var bytes = File.ReadAllBytes(selectedAssetPath);
+				var assetType = assetTypeInput.GetItemText(assetTypeInput.Selected);
+				var payload = new
+				{
+					name = itemName,
+					description,
+					price_bricks = (long)Math.Round(priceInput.Value),
+					asset_type = assetType,
+					asset_data_b64 = Convert.ToBase64String(bytes)
+				};
+
+				var created = await CreateCatalogItemAsync(payload);
+				if (!created.Ok)
+				{
+					Toast("No se pudo crear el artículo: " + created.Error, true);
+					return;
+				}
+
+				var itemId = Long(created.Data, "id", 0);
+				Toast(itemId > 0
+					? $"Borrador creado correctamente (ID {itemId})."
+					: "Borrador creado correctamente.");
+				await BuildCatalogPage();
+			}
+			catch (Exception ex)
+			{
+				Toast("Error leyendo o enviando el archivo: " + ex.Message, true);
+			}
+		};
+		_pageContainer.AddChild(createButton);
+
+		var note = new Label
+		{
+			Text = "La creación genera un borrador privado. Puedes publicarlo después desde «Mis artículos». El backend valida el tipo y el contenido del archivo.",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		note.Modulate = new Color(0.72f, 0.72f, 0.78f);
+		_pageContainer.AddChild(note);
+	}
+
+	private async Task ShowMyCatalogItemsAsync()
+	{
+		var result = await GetCatalogMineAsync();
+		if (!result.Ok)
+		{
+			Toast("No se pudieron cargar tus artículos: " + result.Error, true);
+			return;
+		}
+
+		ClearPage();
+		AddSectionHeader("Mis artículos y borradores");
+		var arr = FindArray(result.Data, "items", "catalog", "products");
+		if (arr.ValueKind != JsonValueKind.Array || arr.GetArrayLength() == 0)
+		{
+			AddEmpty("Todavía no has creado artículos.");
+			AddBackButton();
+			return;
+		}
+
+		foreach (var item in arr.EnumerateArray())
+		{
+			var id = Long(item, "id", 0);
+			var name = Str(item, "name", $"Artículo {id}");
+			var description = Str(item, "description", "");
+			var price = Long(item, "price_bricks", 0);
+			var assetType = Str(item, "asset_type", "desconocido");
+			var isPublished = string.Equals(Str(item, "published", "false"), "true", StringComparison.OrdinalIgnoreCase);
+			var status = isPublished ? "Publicado" : "Borrador privado";
+
+			if (isPublished)
+			{
+				AddCard($"{name} · {status}", $"{description} · {price} Bricks · {assetType}",
+					("Eliminar", async () =>
+					{
+						var deleted = await DeleteCatalogItemAsync(id);
+						if (deleted.Ok) { Toast("Artículo eliminado."); await ShowMyCatalogItemsAsync(); }
+						else Toast("No se pudo eliminar: " + deleted.Error, true);
+					})
+				);
+			}
+			else
+			{
+				AddCard($"{name} · {status}", $"{description} · {price} Bricks · {assetType}",
+					("Publicar", async () =>
+					{
+						var published = await PublishCatalogItemAsync(id);
+						if (published.Ok) { Toast("Artículo publicado."); await ShowMyCatalogItemsAsync(); }
+						else Toast("No se pudo publicar: " + published.Error, true);
+					}),
+					("Eliminar", async () =>
+					{
+						var deleted = await DeleteCatalogItemAsync(id);
+						if (deleted.Ok) { Toast("Borrador eliminado."); await ShowMyCatalogItemsAsync(); }
+						else Toast("No se pudo eliminar: " + deleted.Error, true);
+					})
+				);
+			}
+		}
+
+		AddBackButton();
+	}
+
+	private async Task BuildWalletPage()
+	{
+		ClearPage();
+		AddSectionHeader("Cartera");
+
+		var result = await GetWalletAsync();
+		if (result.Ok)
+		{
+			AddInfoRow("Saldo", Long(result.Data, "balance", 0) + " monedas");
+			AddInfoRow("Moneda", Str(result.Data, "currency", "coins"));
+		}
+		else AddError("No se pudo cargar la cartera: " + result.Error);
+
+		AddSectionHeader("Transacciones recientes");
+		var txResult = await GetTransactionsAsync();
+		if (txResult.Ok)
+		{
+			var arr = FindArray(txResult.Data, "transactions", "items", "history");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var tx in arr.EnumerateArray())
+				{
+					var amount = Long(tx, "amount", 0);
+					var kind = Str(tx, "type", Str(tx, "kind", "?"));
+					var reason = Str(tx, "description", Str(tx, "reason", ""));
+					var sign = amount >= 0 ? "+" : "";
+					AddCard($"{kind}: {sign}{amount}", reason);
+				}
+			}
+			else AddEmpty("Sin transacciones.");
+		}
+
+		AddSectionHeader("Canjear código");
+		if (_pageContainer == null) return;
+		var codeInput = new LineEdit { PlaceholderText = "Código", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(codeInput);
+		var redeemBtn = new Button { Text = "Canjear" };
+		redeemBtn.Pressed += async () =>
+		{
+			var r = await RedeemCodeAsync(codeInput.Text);
+			if (r.Ok) { Toast("Código canjeado"); await BuildWalletPage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(redeemBtn);
+	}
+
+	private Task BuildInventoryPage() => BuildInventoryPageFiltered("");
+
+	private async Task BuildInventoryPageFiltered(string categoryFilter)
+	{
+		ClearPage();
+		AddSectionHeader("Inventario");
+
+		var categoriesResult = await GetInventoryCategoriesAsync();
+		if (categoriesResult.Ok)
+		{
+			AddSectionHeader("Categorías de inventario");
+			AddCard("Todas las categorías", "Mostrar todos los artículos.",
+				("Mostrar todo", async () => await BuildInventoryPageFiltered(""))
+			);
+			AddCategoryTree(categoriesResult.Data, true);
+		}
+		else
+		{
+			AddError("No se pudieron cargar las categorías de inventario: " + categoriesResult.Error);
+		}
+
+		AddSectionHeader(string.IsNullOrWhiteSpace(categoryFilter)
+			? "Tus artículos"
+			: "Tus artículos · " + categoryFilter);
+
+		var userId = Long(User, "id", 0);
+		if (userId == 0)
+		{
+			var me = await GetMeAsync();
+			if (me.Ok) userId = Long(me.Data, "id", Long(me.Data, "user_id", 0));
+		}
+		if (userId == 0) { AddError("No se pudo determinar el ID del usuario."); return; }
+
+		var result = await GetUserInventoryAsync(userId, categoryFilter);
+		if (!result.Ok)
+		{
+			AddError("No se pudo cargar el inventario: " + result.Error);
+			return;
+		}
+
+		var arr = FindArray(result.Data, "items", "inventory");
+		if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+		{
+			foreach (var item in arr.EnumerateArray())
+			{
+				var name = Str(item, "name", "?");
+				var cat = Str(item, "category", Str(item, "category_type", "?"));
+				var subcategory = Str(item, "subcategory", "");
+				var qty = Int(item, "quantity", 1);
+				var itemId = Long(item, "id", Long(item, "catalog_item_id", 0));
+				var categoryInfo = string.IsNullOrWhiteSpace(subcategory)
+					? $"Categoría: {cat}"
+					: $"Categoría: {cat} · Subcategoría: {subcategory}";
+				AddCard($"{name} (x{qty})", categoryInfo,
+					("Equipar", async () =>
+					{
+						var r = await WearAvatarItemAsync(itemId);
+						if (r.Ok) { Toast("Equipado"); await BuildInventoryPageFiltered(categoryFilter); }
+						else Toast("No se pudo equipar (puede no ser un artículo compatible con avatar): " + r.Error, true);
+					})
+				);
+			}
+		}
+		else AddEmpty(string.IsNullOrWhiteSpace(categoryFilter)
+			? "Tu inventario está vacío."
+			: "No hay artículos en esta categoría.");
+	}
+
+		private async Task BuildAvatarPage() => await BuildAvatarEditorPage();
+
+	private void AddCategoryTree(JsonElement responseData, bool allowInventoryFilter)
+	{
+		var categories = FindArray(responseData, "categories", "items");
+		if (categories.ValueKind != JsonValueKind.Array || categories.GetArrayLength() == 0)
+		{
+			AddEmpty("El servidor no ha devuelto categorías.");
+			return;
+		}
+
+		void AddNodes(JsonElement nodes, string parentName = "", int depth = 0)
+		{
+			if (nodes.ValueKind != JsonValueKind.Array) return;
+			foreach (var category in nodes.EnumerateArray())
+			{
+				var categoryName = Str(category, "name", Str(category, "display_name", "Categoría"));
+				var displayName = Str(category, "displayName", Str(category, "display_name", categoryName));
+				var categoryType = Str(category, "categoryType", Str(category, "category_type", categoryName));
+				var filterValue = depth == 0 ? categoryName : categoryType;
+				var prefix = depth == 0 ? "" : new string(' ', depth * 3);
+				var description = depth == 0
+					? $"Categoría: {categoryName} · Tipo: {categoryType}"
+					: $"Subcategoría de {parentName} · Tipo: {categoryType}";
+
+				if (allowInventoryFilter)
+				{
+					AddCard(prefix + displayName, description,
+						("Filtrar", async () => await BuildInventoryPageFiltered(filterValue)));
+				}
+				else AddCard(prefix + displayName, description);
+
+				var children = FindArray(category, "items", "subcategories", "children");
+				AddNodes(children, displayName, depth + 1);
+			}
+		}
+
+		AddNodes(categories);
+	}
+
+	private async Task BuildGamesPage()
+	{
+		ClearPage();
+		AddSectionHeader("Mis juegos");
+
+		var result = await GetMyGamesAsync();
+		if (result.Ok)
+		{
+			var arr = FindArray(result.Data, "games", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var game in arr.EnumerateArray())
+				{
+					var id = Long(game, "id", 0);
+					var name = Str(game, "name", "?");
+					var desc = Str(game, "description", "");
+					AddCard(name, desc,
+						("Estado", async () =>
+						{
+							var r = await GetPublishStatusAsync(id);
+							if (r.Ok)
+							{
+								ClearPage();
+								AddSectionHeader($"Publicación: {name}");
+								ShowJsonTree(r.Data);
+								AddBackButton();
+							}
+							else Toast("Error: " + r.Error, true);
+						}),
+						("Borrar", async () =>
+						{
+							var r = await DeleteGameAsync(id);
+							if (r.Ok) { Toast("Juego eliminado"); await BuildGamesPage(); }
+							else Toast("Error: " + r.Error, true);
+						})
+					);
+				}
+			}
+			else AddEmpty("No tienes juegos publicados.");
+		}
+		else AddError("No se pudo cargar tus juegos: " + result.Error);
+
+		AddSectionHeader("Crear nuevo juego");
+		if (_pageContainer == null) return;
+		var nameInput = new LineEdit { PlaceholderText = "Nombre del juego", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var descInput = new LineEdit { PlaceholderText = "Descripción", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(nameInput);
+		_pageContainer.AddChild(descInput);
+		var createBtn = new Button { Text = "Crear" };
+		createBtn.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(nameInput.Text)) { Toast("Nombre requerido", true); return; }
+			var r = await CreateGameAsync(nameInput.Text, descInput.Text);
+			if (r.Ok) { Toast("Juego creado"); await BuildGamesPage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(createBtn);
+
+		AddSectionHeader("Todos los juegos");
+		var all = await GetGamesAsync();
+		if (all.Ok)
+		{
+			var arr = FindArray(all.Data, "games", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var game in arr.EnumerateArray())
+				{
+					var id = Long(game, "id", 0);
+					var name = Str(game, "name", "?");
+					AddCard(name, Str(game, "description", ""),
+						("Unirse", async () =>
+						{
+							await NavigateTo("player", BuildPlayerPage);
+							await StartPlayerJoinAsync(id, name);
+						})
+					);
+				}
+			}
+			else AddEmpty("Sin juegos disponibles.");
+		}
+	}
+
+	// =================================================================
+	// Grupos / Chats / Foros / Presencia / Admin
+	// =================================================================
+
+			private async Task BuildGroupsPage()
+	{
+		ClearPage();
+		AddSectionHeader("Grupos");
+
+		var result = await GetGroupsAsync();
+		if (result.Ok)
+		{
+			var arr = FindArray(result.Data, "groups", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var group in arr.EnumerateArray())
+				{
+					var id = Long(group, "id", 0);
+					var name = Str(group, "name", "?");
+					var desc = Str(group, "description", "");
+					var joinPolicy = Str(group, "join_policy", "open");
+					var membersCount = Int(group, "members_count", Int(group, "member_count", 0));
+
+					var subtitle = string.IsNullOrEmpty(desc)
+						? $"{joinPolicy} · {membersCount} miembros"
+						: $"{desc} · {joinPolicy} · {membersCount} miembros";
+
+					AddCard(name, subtitle,
+						("Ver ficha", async () => await ShowGroupDetailAsync(id)),
+						("⚙️ Configurar", async () => await BuildGroupSettingsPage(id)),
+						("👥 Miembros", async () => await BuildGroupMembersPage(id)),
+						("🛡️ Roles", async () => await BuildGroupRolesPage(id)),
+						("📢 Anuncios", async () => await BuildGroupAnnouncementsPage(id)),
+						("Unirse", async () =>
+						{
+							var r = await JoinGroupAsync(id);
+							if (r.Ok) { Toast("Te uniste al grupo"); await BuildGroupsPage(); }
+							else Toast("Error: " + r.Error, true);
+						})
+					);
+				}
+			}
+			else AddEmpty("No hay grupos.");
+		}
+		else AddError("No se pudo cargar grupos: " + result.Error);
+
+		AddSectionHeader("Crear grupo de comunidad");
+		if (_pageContainer == null) return;
+
+		var nameInput = new LineEdit { PlaceholderText = "Nombre del grupo", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var descInput = new LineEdit { PlaceholderText = "Descripción", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var policyInput = new OptionButton();
+		policyInput.AddItem("open", 0);
+		policyInput.AddItem("invite_only", 1);
+		policyInput.AddItem("closed", 2);
+		var maxInput = new LineEdit { PlaceholderText = "Máx. miembros (opcional)", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var iconInput = new LineEdit { PlaceholderText = "URL icono (opcional)", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var coverInput = new LineEdit { PlaceholderText = "URL cover (opcional)", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+
+		_pageContainer.AddChild(new Label { Text = "Nombre:" });
+		_pageContainer.AddChild(nameInput);
+		_pageContainer.AddChild(new Label { Text = "Descripción:" });
+		_pageContainer.AddChild(descInput);
+		_pageContainer.AddChild(new Label { Text = "Política de ingreso:" });
+		_pageContainer.AddChild(policyInput);
+		_pageContainer.AddChild(new Label { Text = "Máximo de miembros:" });
+		_pageContainer.AddChild(maxInput);
+		_pageContainer.AddChild(new Label { Text = "URL del icono:" });
+		_pageContainer.AddChild(iconInput);
+		_pageContainer.AddChild(new Label { Text = "URL del cover:" });
+		_pageContainer.AddChild(coverInput);
+
+		var createBtn = new Button { Text = "Crear grupo" };
+		createBtn.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(nameInput.Text)) { Toast("Nombre requerido", true); return; }
+			var payload = new Dictionary<string, object?>
+			{
+				["name"] = nameInput.Text,
+				["description"] = descInput.Text,
+				["join_policy"] = policyInput.GetItemText(policyInput.Selected),
+				["max_members"] = string.IsNullOrWhiteSpace(maxInput.Text) ? 0 : int.Parse(maxInput.Text),
+				["icon_url"] = iconInput.Text,
+				["cover_url"] = coverInput.Text
+			};
+			var r = await CreateGroupAsync(payload);
+			if (r.Ok) { Toast("Grupo creado"); await BuildGroupsPage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(createBtn);
+
+		AddSectionHeader("Invitaciones pendientes");
+		var inv = await GetMyGroupInvitesAsync();
+		if (inv.Ok)
+		{
+			var arr = FindArray(inv.Data, "invites", "groups", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var invite in arr.EnumerateArray())
+				{
+					var gid = Long(invite, "group_id", Long(invite, "id", 0));
+					var gname = Str(invite, "group_name", Str(invite, "name", "?"));
+					AddCard(gname, "Invitación pendiente",
+						("Aceptar", async () =>
+						{
+							var r = await AcceptGroupInviteAsync(gid);
+							if (r.Ok) { Toast("Invitación aceptada"); await BuildGroupsPage(); }
+							else Toast("Error: " + r.Error, true);
+						}),
+						("Rechazar", async () =>
+						{
+							Toast("Invitación rechazada");
+							await BuildGroupsPage();
+						})
+					);
+				}
+			}
+			else AddEmpty("Sin invitaciones pendientes.");
+		}
+
+		AddBackButton();
+	}
+
+	/// <summary>Ficha detallada de un grupo: cabecera, imagen, descripción y acciones.</summary>
+	private async Task ShowGroupDetailAsync(long groupId)
+	{
+		ClearPage();
+		AddSectionHeader("Ficha del grupo");
+
+		var resp = await GetGroupAsync(groupId);
+		if (!resp.Ok) { AddError("No se pudo cargar el grupo: " + resp.Error); return; }
+
+		var g = resp.Data;
+		var name = Str(g, "name", "?");
+		var desc = Str(g, "description", "");
+		var policy = Str(g, "join_policy", "open");
+		var maxMembers = Int(g, "max_members", 0);
+		var memberCount = Int(g, "members_count", Int(g, "member_count", 0));
+		var owner = Str(g, "owner_username", Str(g, "owner", "?"));
+		var iconUrl = Str(g, "group_icon", Str(g, "icon_url", ""));
+		var coverUrl = Str(g, "cover_url", "");
+
+		if (_pageContainer == null) return;
+
+		// Cabecera visual: icono + título + subtítulo
+		var header = new HBoxContainer();
+		header.AddThemeConstantOverride("separation", 16);
+		_pageContainer.AddChild(header);
+
+		header.AddChild(await CreateImageBoxAsync(iconUrl, 100));
+
+		var headerText = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		headerText.AddThemeConstantOverride("separation", 4);
+		header.AddChild(headerText);
+
+		var titleLabel = new Label { Text = name };
+		titleLabel.AddThemeFontSizeOverride("font_size", 22);
+		headerText.AddChild(titleLabel);
+
+		var metaLabel = new Label
+		{
+			Text = $"{memberCount}" + (maxMembers > 0 ? $" / {maxMembers}" : "") + $" miembros · {policy} · dueño: {owner}",
+			Modulate = new Color(0.75f, 0.75f, 0.8f),
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		};
+		headerText.AddChild(metaLabel);
+
+		// Cover (si existe)
+		if (!string.IsNullOrEmpty(coverUrl))
+		{
+			var coverBox = await CreateImageBoxAsync(coverUrl, 160);
+			coverBox.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+			_pageContainer.AddChild(coverBox);
+		}
+
+		if (!string.IsNullOrEmpty(desc))
+		{
+			AddSectionHeader("Descripción");
+			var descLabel = new Label
+			{
+				Text = desc,
+				AutowrapMode = TextServer.AutowrapMode.WordSmart,
+				SizeFlagsHorizontal = SizeFlags.ExpandFill
+			};
+			_pageContainer.AddChild(descLabel);
+		}
+
+		AddSectionHeader("Acciones");
+		var actions = new HFlowContainer();
+		actions.AddThemeConstantOverride("h_separation", 8);
+		actions.AddThemeConstantOverride("v_separation", 8);
+		_pageContainer.AddChild(actions);
+
+		AddActionButton(actions, "⚙️ Configurar", async () => await BuildGroupSettingsPage(groupId));
+		AddActionButton(actions, "👥 Miembros", async () => await BuildGroupMembersPage(groupId));
+		AddActionButton(actions, "🛡️ Roles", async () => await BuildGroupRolesPage(groupId));
+		AddActionButton(actions, "📢 Anuncios", async () => await BuildGroupAnnouncementsPage(groupId));
+		AddActionButton(actions, "🚪 Unirse", async () =>
+		{
+			var r = await JoinGroupAsync(groupId);
+			if (r.Ok) Toast("Te uniste al grupo");
+			else Toast("Error: " + r.Error, true);
+		});
+		AddActionButton(actions, "🚶 Salir", async () =>
+		{
+			var r = await LeaveGroupAsync(groupId);
+			if (r.Ok) { Toast("Saliste del grupo"); await BuildGroupsPage(); }
+			else Toast("Error: " + r.Error, true);
+		});
+
+		AddBackButton();
+	}
+
+	/// <summary>Botón con acción async y manejo de errores comunes.</summary>
+	private void AddActionButton(Container parent, string label, Func<Task> action)
+	{
+		var btn = new Button { Text = label };
+		btn.Pressed += async () =>
+		{
+			try { await action(); }
+			catch (Exception ex) { Toast("Error: " + ex.Message, true); }
+		};
+		parent.AddChild(btn);
+	}
+
+	private async Task BuildChatsPage()
+	{
+		ClearPage();
+		AddSectionHeader("Chats de la plataforma");
+
+		var result = await GetChatsAsync();
+		if (result.Ok)
+		{
+			var arr = FindArray(result.Data, "chats", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var chat in arr.EnumerateArray())
+				{
+					var id = Long(chat, "id", 0);
+					var name = Str(chat, "name", Str(chat, "title", "Chat #" + id));
+					var kind = Str(chat, "type", Str(chat, "kind", "?"));
+					AddCard($"{name} ({kind})", null,
+						("Abrir", async () =>
+						{
+							var r = await GetChatMessagesAsync(id);
+							if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
+							ClearPage();
+							AddSectionHeader(name);
+							var msgs = FindArray(r.Data, "messages", "items");
+							if (msgs.ValueKind == JsonValueKind.Array && msgs.GetArrayLength() > 0)
+							{
+								foreach (var msg in msgs.EnumerateArray())
+								{
+									var body = Str(msg, "body", Str(msg, "message", ""));
+									var sender = Str(msg, "sender", Str(msg, "from", "?"));
+									AddCard(sender, body);
+								}
+							}
+							else AddEmpty("Sin mensajes.");
+
+							if (_pageContainer == null) return;
+							var msgInput = new LineEdit { PlaceholderText = "Escribe un mensaje...", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+							_pageContainer.AddChild(msgInput);
+							var sendBtn = new Button { Text = "Enviar" };
+							sendBtn.Pressed += async () =>
+							{
+								if (string.IsNullOrWhiteSpace(msgInput.Text)) return;
+								var sr = await SendChatMessageAsync(id, msgInput.Text);
+								if (sr.Ok) Toast("Mensaje enviado");
+								else Toast("Error: " + sr.Error, true);
+							};
+							_pageContainer.AddChild(sendBtn);
+							AddBackButton();
+						})
+					);
+				}
+			}
+			else AddEmpty("No tienes chats.");
+		}
+		else AddError("No se pudo cargar chats: " + result.Error);
+
+		AddSectionHeader("Crear chat grupal");
+		if (_pageContainer == null) return;
+		var chatName = new LineEdit { PlaceholderText = "Nombre del grupo de chat", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var memberIds = new LineEdit { PlaceholderText = "IDs de miembros separados por coma (ej: 2,3,4)", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(new Label { Text = "Nombre:" });
+		_pageContainer.AddChild(chatName);
+		_pageContainer.AddChild(new Label { Text = "Miembros:" });
+		_pageContainer.AddChild(memberIds);
+
+		var createGroupChatBtn = new Button { Text = "Crear chat grupal" };
+		createGroupChatBtn.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(chatName.Text)) { Toast("Nombre requerido", true); return; }
+			var ids = memberIds.Text
+				.Split(',', StringSplitOptions.RemoveEmptyEntries);
+			var list = new List<long>();
+			foreach (var s in ids)
+				if (long.TryParse(s.Trim(), out var v) && v > 0) list.Add(v);
+			var r = await CreateGroupChatAsync(new { name = chatName.Text, member_ids = list.ToArray() });
+			if (r.Ok) { Toast("Chat grupal creado"); await BuildChatsPage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(createGroupChatBtn);
+
+		AddSectionHeader("Abrir chat directo (DM)");
+		var dmInput = new LineEdit { PlaceholderText = "ID del usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(dmInput);
+		var dmBtn = new Button { Text = "Abrir DM" };
+		dmBtn.Pressed += async () =>
+		{
+			if (!long.TryParse(dmInput.Text, out var uid)) { Toast("ID inválido", true); return; }
+			var r = await OpenDirectMessageAsync(uid);
+			if (r.Ok) { Toast("Chat abierto"); await BuildChatsPage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(dmBtn);
+	}
+
+		private async Task BuildForumsPage()
+	{
+		ClearPage();
+		AddSectionHeader("Foros");
+
+		var result = await GetForumsAsync();
+		if (!result.Ok)
+		{
+			AddError("No se pudo cargar foros: " + result.Error);
+		}
+		else
+		{
+			var arr = FindArray(result.Data, "forums", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var forum in arr.EnumerateArray())
+				{
+					var id = Long(forum, "id", 0);
+					var name = Str(forum, "name", Str(forum, "title", "?"));
+					var desc = Str(forum, "description", "");
+					var postsCount = Int(forum, "posts_count", 0);
+					var subtitle = string.IsNullOrEmpty(desc)
+						? $"{postsCount} posts"
+						: $"{desc} · {postsCount} posts";
+					AddCard(name, subtitle,
+						("Ver posts", async () => await ShowForumPostsAsync(id, name))
+					);
+				}
+			}
+			else AddEmpty("No hay foros.");
+		}
+
+		var isAdmin = Str(User, "role").Contains("admin", StringComparison.OrdinalIgnoreCase)
+					  || (User.ValueKind == JsonValueKind.Object && User.TryGetProperty("is_admin", out var ia) && ia.ValueKind == JsonValueKind.True);
+
+		if (isAdmin)
+		{
+			AddSectionHeader("Crear foro (administrador)");
+			if (_pageContainer == null) return;
+			var forumName = new LineEdit { PlaceholderText = "Nombre del foro", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+			var forumDesc = new LineEdit { PlaceholderText = "Descripción", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+			_pageContainer.AddChild(new Label { Text = "Nombre:" });
+			_pageContainer.AddChild(forumName);
+			_pageContainer.AddChild(new Label { Text = "Descripción:" });
+			_pageContainer.AddChild(forumDesc);
+			var createForumBtn = new Button { Text = "Crear foro" };
+			createForumBtn.Pressed += async () =>
+			{
+				if (string.IsNullOrWhiteSpace(forumName.Text)) { Toast("Nombre requerido", true); return; }
+				var r = await CreateForumAsync(new { name = forumName.Text, description = forumDesc.Text });
+				if (r.Ok) { Toast("Foro creado"); await BuildForumsPage(); }
+				else Toast("Error: " + r.Error, true);
+			};
+			_pageContainer.AddChild(createForumBtn);
+		}
+
+		AddBackButton();
+	}
+
+	private async Task ShowForumPostsAsync(long forumId, string forumName)
+	{
+		ClearPage();
+		AddSectionHeader($"📰 {forumName}");
+
+		var r = await GetForumPostsAsync(forumId);
+		if (!r.Ok) { AddError("No se pudieron cargar los posts: " + r.Error); AddBackButton(); return; }
+
+		var posts = FindArray(r.Data, "posts", "items");
+		if (posts.ValueKind == JsonValueKind.Array && posts.GetArrayLength() > 0)
+		{
+			foreach (var post in posts.EnumerateArray())
+			{
+				var pid = Long(post, "id", 0);
+				var title = Str(post, "title", "(sin título)");
+				var body = Str(post, "body", Str(post, "content", ""));
+				var author = Str(post, "author", Str(post, "author_username", Str(post, "username", "?")));
+				var replies = Int(post, "replies_count", Int(post, "reply_count", 0));
+				var createdAt = Str(post, "created_at", "");
+
+				// Tarjeta custom con más jerarquía visual que AddCard
+				if (_pageContainer == null) return;
+				var card = new PanelContainer();
+				var style = new StyleBoxFlat
+				{
+					BgColor = new Color(0.18f, 0.18f, 0.22f),
+					BorderColor = new Color(0.28f, 0.28f, 0.34f),
+					BorderWidthLeft = 3,
+					ContentMarginLeft = 14, ContentMarginRight = 14, ContentMarginTop = 10, ContentMarginBottom = 10,
+					CornerRadiusTopLeft = 4, CornerRadiusTopRight = 4, CornerRadiusBottomLeft = 4, CornerRadiusBottomRight = 4
+				};
+				card.AddThemeStyleboxOverride("panel", style);
+				_pageContainer.AddChild(card);
+
+				var vbox = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+				vbox.AddThemeConstantOverride("separation", 4);
+				card.AddChild(vbox);
+
+				var titleLabel = new Label { Text = title };
+				titleLabel.AddThemeFontSizeOverride("font_size", 16);
+				vbox.AddChild(titleLabel);
+
+				var metaLabel = new Label
+				{
+					Text = $"por {author}" + (string.IsNullOrEmpty(createdAt) ? "" : $" · {createdAt}") + $" · {replies} respuestas",
+					Modulate = new Color(0.7f, 0.7f, 0.75f)
+				};
+				metaLabel.AddThemeFontSizeOverride("font_size", 12);
+				vbox.AddChild(metaLabel);
+
+				if (!string.IsNullOrEmpty(body))
+				{
+					var bodyLabel = new Label
+					{
+						Text = body,
+						AutowrapMode = TextServer.AutowrapMode.WordSmart,
+						SizeFlagsHorizontal = SizeFlags.ExpandFill
+					};
+					vbox.AddChild(bodyLabel);
+				}
+
+				var actions = new HBoxContainer();
+				actions.AddThemeConstantOverride("separation", 8);
+				vbox.AddChild(actions);
+
+				var replyBtn = new Button { Text = "💬 Responder" };
+				replyBtn.Pressed += () =>
+				{
+					var dialog = new AcceptDialog { Title = $"Responder a: {title}" };
+					var dvbox = new VBoxContainer();
+					var bodyIn = new LineEdit
+					{
+						PlaceholderText = "Tu respuesta...",
+						SizeFlagsHorizontal = SizeFlags.ExpandFill
+					};
+					dvbox.AddChild(bodyIn);
+					dialog.AddChild(dvbox);
+					dialog.Confirmed += async () =>
+					{
+						if (string.IsNullOrWhiteSpace(bodyIn.Text)) { dialog.QueueFree(); return; }
+						var rr = await CreatePostReplyAsync(pid, new { body = bodyIn.Text });
+						if (rr.Ok) { Toast("Respuesta enviada"); await ShowForumPostsAsync(forumId, forumName); }
+						else Toast("Error: " + rr.Error, true);
+						dialog.QueueFree();
+					};
+					dialog.Canceled += () => dialog.QueueFree();
+					AddChild(dialog);
+					dialog.PopupCentered(new Vector2I(500, 140));
+				};
+				actions.AddChild(replyBtn);
+			}
+		}
+		else AddEmpty("Sin posts todavía.");
+
+		AddSectionHeader("Crear nuevo post");
+		if (_pageContainer == null) return;
+		var titleInput = new LineEdit { PlaceholderText = "Título del post", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var bodyInput = new LineEdit { PlaceholderText = "Contenido", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(new Label { Text = "Título:" });
+		_pageContainer.AddChild(titleInput);
+		_pageContainer.AddChild(new Label { Text = "Contenido:" });
+		_pageContainer.AddChild(bodyInput);
+		var createPost = new Button { Text = "Crear post" };
+		createPost.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(titleInput.Text)) { Toast("Título requerido", true); return; }
+			var pr = await CreateForumPostAsync(forumId, new { title = titleInput.Text, body = bodyInput.Text });
+			if (pr.Ok) { Toast("Post creado"); await ShowForumPostsAsync(forumId, forumName); }
+			else Toast("Error: " + pr.Error, true);
+		};
+		_pageContainer.AddChild(createPost);
+
+		var back = new Button { Text = "←  Volver a foros" };
+		back.Pressed += async () => await BuildForumsPage();
+		_pageContainer.AddChild(back);
+	}
+
+	private async Task BuildPresencePage()
+	{
+		ClearPage();
+		AddSectionHeader("Estado de presencia");
+		AddInfoRow("Estado actual", PresenceStatus switch
+		{
+			0 => "Desconectado", 1 => "En línea", 2 => "Ausente", 3 => "Ocupado", _ => "Desconocido"
+		});
+		AddInfoRow("Sesiones activas", _presenceSessions.Count.ToString());
+
+		AddSectionHeader("Cambiar estado");
+		if (_pageContainer == null) return;
+		var row = new HBoxContainer();
+		row.AddThemeConstantOverride("separation", 8);
+		_pageContainer.AddChild(row);
+
+		var statuses = new (string label, int value)[]
+		{
+			("En línea", 1), ("Ausente", 2), ("Ocupado", 3)
+		};
+		foreach (var (label, value) in statuses)
+		{
+			var btn = new Button { Text = label };
+			var v = value;
+			btn.Pressed += async () =>
+			{
+				var r = await SetPresenceAsync(v);
+				if (r.Ok) { PresenceStatus = v; Toast($"Estado: {label}"); await BuildPresencePage(); }
+				else Toast("Error: " + r.Error, true);
+			};
+			row.AddChild(btn);
+		}
+
+		AddSectionHeader("Sesiones");
+		if (_pageContainer == null) return;
+		var studioBtn = new Button { Text = "🟢  Iniciar sesión de Studio" };
+		studioBtn.Pressed += async () =>
+		{
+			var r = await StartPresenceAsync("studio");
+			if (r.Ok) { Toast("Sesión iniciada"); await BuildPresencePage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(studioBtn);
+
+		var endBtn = new Button { Text = "🔴  Terminar todas las sesiones" };
+		endBtn.Pressed += async () =>
+		{
+			await EndPresenceAsync();
+			Toast("Sesiones terminadas");
+			await BuildPresencePage();
+		};
+		_pageContainer.AddChild(endBtn);
+	}
+
+		private async Task BuildAdminPage()
+	{
+		ClearPage();
+		AddSectionHeader("Administración");
+
+		var result = await GetAdminSettingsAsync();
+		if (!result.Ok)
+		{
+			AddError("No tienes acceso de administrador o el servidor no responde: " + result.Error);
+			AddBackButton();
+			return;
+		}
+
+		AddSectionHeader("Ajustes de la plataforma");
+		if (_pageContainer == null) return;
+
+		// Fila de acción: editar ajustes
+		var editBtn = new Button { Text = "✏️ Editar ajustes de la plataforma" };
+		editBtn.Pressed += () =>
+		{
+			var dialog = new AcceptDialog { Title = "Editar ajustes" };
+			var v = new VBoxContainer();
+			var input = new TextEdit
+			{
+				Text = JsonSerializer.Serialize(result.Data, new JsonSerializerOptions { WriteIndented = true }),
+				CustomMinimumSize = new Vector2(500, 300)
+			};
+			v.AddChild(new Label { Text = "Pega el JSON de ajustes actualizado:" });
+			v.AddChild(input);
+			dialog.AddChild(v);
+			dialog.Confirmed += async () =>
+			{
+				try
+				{
+					using var doc = JsonDocument.Parse(input.Text);
+					var sr = await SetAdminSettingsAsync(doc.RootElement.Clone());
+					if (sr.Ok) { Toast("Ajustes guardados"); await BuildAdminPage(); }
+					else Toast("Error: " + sr.Error, true);
+				}
+				catch (Exception ex) { Toast("JSON inválido: " + ex.Message, true); }
+				dialog.QueueFree();
+			};
+			dialog.Canceled += () => dialog.QueueFree();
+			AddChild(dialog);
+			dialog.PopupCentered(new Vector2I(600, 400));
+		};
+		_pageContainer.AddChild(editBtn);
+
+		ShowJsonAsKeyValue(result.Data, 240);
+
+		AddSectionHeader("Administradores");
+		var admins = await ListAdminsAsync();
+		if (admins.Ok)
+		{
+			var arr = FindArray(admins.Data, "admins", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var admin in arr.EnumerateArray())
+				{
+					var id = Long(admin, "user_id", Long(admin, "id", 0));
+					var username = Str(admin, "username", "?");
+					AddCard(username, $"ID: {id}",
+						("Revocar", async () =>
+						{
+							var r = await RevokeAdminAsync(id);
+							if (r.Ok) { Toast("Admin revocado"); await BuildAdminPage(); }
+							else Toast("Error: " + r.Error, true);
+						})
+					);
+				}
+			}
+			else AddEmpty("Sin administradores.");
+		}
+
+		AddSectionHeader("Conceder admin");
+		if (_pageContainer == null) return;
+		var userIdInput = new LineEdit { PlaceholderText = "ID de usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(userIdInput);
+		var grantBtn = new Button { Text = "Conceder" };
+		grantBtn.Pressed += async () =>
+		{
+			if (!long.TryParse(userIdInput.Text, out var uid)) { Toast("ID inválido", true); return; }
+			var r = await GrantAdminAsync(uid);
+			if (r.Ok) { Toast("Admin concedido"); await BuildAdminPage(); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(grantBtn);
+
+		AddBackButton();
+	}
+	// =================================================================
+	// Configuración de grupo: icono, cover, miembros, roles, anuncios
+	// =================================================================
+
+	private async Task BuildGroupSettingsPage(long groupId)
+	{
+		ClearPage();
+		AddSectionHeader("⚙️ Configuración del grupo");
+
+		var groupResp = await GetGroupAsync(groupId);
+		if (!groupResp.Ok)
+		{
+			AddError("No se pudo cargar el grupo: " + groupResp.Error);
+			return;
+		}
+
+		var g = groupResp.Data;
+		var currentName = Str(g, "name", "");
+		var currentDesc = Str(g, "description", "");
+		var currentJoin = Str(g, "join_policy", "open");
+		var currentMax = Int(g, "max_members", 0);
+		var currentIconUrl = Str(g, "group_icon", Str(g, "icon_url", ""));
+		var currentCoverUrl = Str(g, "cover_url", "");
+
+		if (_pageContainer == null) return;
+
+		var previewRow = new HBoxContainer();
+		previewRow.AddThemeConstantOverride("separation", 16);
+		_pageContainer.AddChild(previewRow);
+
+		previewRow.AddChild(await CreateImageBoxAsync(currentIconUrl, 80));
+		previewRow.AddChild(await CreateImageBoxAsync(currentCoverUrl, 80));
+
+		_pageContainer.AddChild(new Label { Text = "Nombre:" });
+		var nameInput = new LineEdit { Text = currentName, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(nameInput);
+
+		_pageContainer.AddChild(new Label { Text = "Descripción:" });
+		var descInput = new LineEdit { Text = currentDesc, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(descInput);
+
+		_pageContainer.AddChild(new Label { Text = "Política de ingreso:" });
+		var policyInput = new OptionButton();
+		policyInput.AddItem("open", 0);
+		policyInput.AddItem("invite_only", 1);
+		policyInput.AddItem("closed", 2);
+		for (int i = 0; i < policyInput.GetItemCount(); i++)
+			if (policyInput.GetItemText(i) == currentJoin) { policyInput.Selected = i; break; }
+		_pageContainer.AddChild(policyInput);
+
+		_pageContainer.AddChild(new Label { Text = "Máximo de miembros:" });
+		var maxInput = new LineEdit { Text = currentMax.ToString(), SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(maxInput);
+
+		byte[]? iconBytes = null;
+		byte[]? coverBytes = null;
+
+		var iconRow = new HBoxContainer();
+		_pageContainer.AddChild(iconRow);
+		var iconLabel = new Label { Text = "Icono: (sin archivo)", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		iconRow.AddChild(iconLabel);
+		var iconPick = new Button { Text = "Seleccionar archivo" };
+		iconPick.Pressed += async () =>
+		{
+			var path = await PickFileAsync("Selecciona una imagen para el icono (PNG/JPG/GIF/WebP)");
+			if (string.IsNullOrEmpty(path)) return;
+			iconBytes = File.ReadAllBytes(path);
+			iconLabel.Text = $"Icono: {Path.GetFileName(path)} ({iconBytes.Length} bytes)";
+		};
+		iconRow.AddChild(iconPick);
+
+		var coverRow = new HBoxContainer();
+		_pageContainer.AddChild(coverRow);
+		var coverLabel = new Label { Text = "Cover: (sin archivo)", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		coverRow.AddChild(coverLabel);
+		var coverPick = new Button { Text = "Seleccionar archivo" };
+		coverPick.Pressed += async () =>
+		{
+			var path = await PickFileAsync("Selecciona una imagen para el cover (PNG/JPG/GIF/WebP)");
+			if (string.IsNullOrEmpty(path)) return;
+			coverBytes = File.ReadAllBytes(path);
+			coverLabel.Text = $"Cover: {Path.GetFileName(path)} ({coverBytes.Length} bytes)";
+		};
+		coverRow.AddChild(coverPick);
+
+		var saveBtn = new Button { Text = "💾 Guardar cambios" };
+		saveBtn.Pressed += async () =>
+		{
+			var fields = new Dictionary<string, string>
+			{
+				["name"] = nameInput.Text.Trim(),
+				["description"] = descInput.Text.Trim(),
+				["join_policy"] = policyInput.GetItemText(policyInput.Selected),
+				["max_members"] = maxInput.Text.Trim()
+			};
+
+			var files = new Dictionary<string, byte[]>();
+			if (iconBytes != null) files["icon_file"] = iconBytes;
+			if (coverBytes != null) files["cover_file"] = coverBytes;
+
+			var r = await PatchMultipartAsync(
+				$"{ApiRoot}/groups/{groupId}/settings",
+				fields, files);
+
+			if (r.Ok)
+			{
+				Toast("Configuración del grupo actualizada");
+				await BuildGroupSettingsPage(groupId);
+			}
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(saveBtn);
+
+		AddBackButton();
+	}
+
+	private async Task BuildGroupMembersPage(long groupId)
+	{
+		ClearPage();
+		AddSectionHeader("👥 Miembros del grupo");
+
+		var resp = await GetGroupAsync(groupId);
+		if (!resp.Ok)
+		{
+			AddError("No se pudo cargar el grupo: " + resp.Error);
+			return;
+		}
+
+		var members = FindArray(resp.Data, "members", "items");
+		if (members.ValueKind != JsonValueKind.Array || members.GetArrayLength() == 0)
+		{
+			AddEmpty("El grupo no tiene miembros.");
+			AddBackButton();
+			return;
+		}
+
+		foreach (var m in members.EnumerateArray())
+		{
+			var userId = Long(m, "user_id", Long(m, "id", 0));
+			var username = Str(m, "username", "?");
+			var role = Str(m, "role", "member");
+
+			AddCard($"{username} — {role}", $"ID: {userId}",
+				("Cambiar rol", async () =>
+				{
+					var dialog = new AcceptDialog { Title = "Cambiar rol" };
+					var v = new VBoxContainer();
+					var roleInput = new LineEdit { Text = role, PlaceholderText = "Nombre del rol" };
+					v.AddChild(roleInput);
+					dialog.AddChild(v);
+					dialog.Confirmed += async () =>
+					{
+						var r = await SetGroupMemberRoleAsync(groupId, userId, roleInput.Text.Trim());
+						if (r.Ok) { Toast("Rol actualizado"); await BuildGroupMembersPage(groupId); }
+						else Toast("Error: " + r.Error, true);
+						dialog.QueueFree();
+					};
+					dialog.Canceled += () => dialog.QueueFree();
+					AddChild(dialog);
+					dialog.PopupCentered(new Vector2I(320, 120));
+				}),
+				("Expulsar", async () =>
+				{
+					var r = await RemoveGroupMemberAsync(groupId, userId);
+					if (r.Ok) { Toast("Miembro expulsado"); await BuildGroupMembersPage(groupId); }
+					else Toast("Error: " + r.Error, true);
+				}),
+				("Banear", async () =>
+				{
+					var r = await BanGroupMemberAsync(groupId, userId);
+					if (r.Ok) { Toast("Miembro baneado"); await BuildGroupMembersPage(groupId); }
+					else Toast("Error: " + r.Error, true);
+				})
+			);
+		}
+
+		AddBackButton();
+	}
+
+	private async Task BuildGroupRolesPage(long groupId)
+	{
+		ClearPage();
+		AddSectionHeader("🛡️ Roles del grupo");
+
+		var resp = await GetGroupRolesAsync(groupId);
+		if (resp.Ok)
+		{
+			var roles = FindArray(resp.Data, "roles", "items");
+			if (roles.ValueKind == JsonValueKind.Array && roles.GetArrayLength() > 0)
+			{
+				foreach (var role in roles.EnumerateArray())
+				{
+					var rName = Str(role, "name", "?");
+					AddCard(rName, Str(role, "description", ""),
+						("Editar", async () =>
+						{
+							var dialog = new AcceptDialog { Title = "Editar rol" };
+							var v = new VBoxContainer();
+							var nameIn = new LineEdit { Text = rName };
+							var descIn = new LineEdit { Text = Str(role, "description", "") };
+							v.AddChild(new Label { Text = "Nombre:" }); v.AddChild(nameIn);
+							v.AddChild(new Label { Text = "Descripción:" }); v.AddChild(descIn);
+							dialog.AddChild(v);
+							dialog.Confirmed += async () =>
+							{
+								var r = await UpdateGroupRoleAsync(groupId, rName,
+									new { name = nameIn.Text, description = descIn.Text });
+								if (r.Ok) { Toast("Rol actualizado"); await BuildGroupRolesPage(groupId); }
+								else Toast("Error: " + r.Error, true);
+								dialog.QueueFree();
+							};
+							dialog.Canceled += () => dialog.QueueFree();
+							AddChild(dialog);
+							dialog.PopupCentered(new Vector2I(360, 180));
+						}),
+						("Eliminar", async () =>
+						{
+							var r = await DeleteGroupRoleAsync(groupId, rName);
+							if (r.Ok) { Toast("Rol eliminado"); await BuildGroupRolesPage(groupId); }
+							else Toast("Error: " + r.Error, true);
+						})
+					);
+				}
+			}
+			else AddEmpty("Sin roles definidos.");
+		}
+		else AddError("No se pudieron cargar los roles: " + resp.Error);
+
+		AddSectionHeader("Crear nuevo rol");
+		if (_pageContainer == null) return;
+		var newName = new LineEdit { PlaceholderText = "Nombre del rol" };
+		var newDesc = new LineEdit { PlaceholderText = "Descripción" };
+		_pageContainer.AddChild(newName);
+		_pageContainer.AddChild(newDesc);
+		var createBtn = new Button { Text = "Crear rol" };
+		createBtn.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(newName.Text)) { Toast("Nombre requerido", true); return; }
+			var r = await CreateGroupRoleAsync(groupId,
+				new { name = newName.Text.Trim(), description = newDesc.Text.Trim() });
+			if (r.Ok) { Toast("Rol creado"); await BuildGroupRolesPage(groupId); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(createBtn);
+
+		AddBackButton();
+	}
+
+	private async Task BuildGroupAnnouncementsPage(long groupId)
+	{
+		ClearPage();
+		AddSectionHeader("📢 Anuncios del grupo");
+
+		var resp = await GetGroupAnnouncementsAsync(groupId);
+		if (resp.Ok)
+		{
+			var arr = FindArray(resp.Data, "announcements", "items");
+			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+			{
+				foreach (var ann in arr.EnumerateArray())
+				{
+					AddCard(Str(ann, "title", "(sin título)"),
+							Str(ann, "body", Str(ann, "content", "")));
+				}
+			}
+			else AddEmpty("Sin anuncios.");
+		}
+		else AddError("No se pudieron cargar los anuncios: " + resp.Error);
+
+		AddSectionHeader("Publicar anuncio");
+		if (_pageContainer == null) return;
+		var titleIn = new LineEdit { PlaceholderText = "Título del anuncio" };
+		var bodyIn = new LineEdit { PlaceholderText = "Contenido del anuncio" };
+		_pageContainer.AddChild(titleIn);
+		_pageContainer.AddChild(bodyIn);
+		var postBtn = new Button { Text = "Publicar" };
+		postBtn.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(titleIn.Text)) { Toast("Título requerido", true); return; }
+			var r = await PostGroupAnnouncementAsync(groupId,
+				new { title = titleIn.Text.Trim(), body = bodyIn.Text.Trim() });
+			if (r.Ok) { Toast("Anuncio publicado"); await BuildGroupAnnouncementsPage(groupId); }
+			else Toast("Error: " + r.Error, true);
+		};
+		_pageContainer.AddChild(postBtn);
+
+		AddBackButton();
+	}
+}
