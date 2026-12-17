@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dgSpecHash": "7QkBmazd4mw=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\ALAINIKER\\Desktop\\Documents\\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\\altoria-play-c-sharp\\AltoriaPlayCSharp.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\ALAINIKER\\.nuget\\packages\\godot.sourcegenerators\\4.8.0\\godot.sourcegenerators.4.8.0.nupkg.sha512",
+    "C:\\Users\\ALAINIKER\\.nuget\\packages\\godotsharp\\4.8.0\\godotsharp.4.8.0.nupkg.sha512",
+    "C:\\Users\\ALAINIKER\\.nuget\\packages\\microsoft.netcore.app.runtime.linux-arm64\\10.0.16\\microsoft.netcore.app.runtime.linux-arm64.10.0.16.nupkg.sha512",
+    "C:\\Users\\ALAINIKER\\.nuget\\packages\\microsoft.aspnetcore.app.runtime.linux-arm64\\10.0.16\\microsoft.aspnetcore.app.runtime.linux-arm64.10.0.16.nupkg.sha512"
+  ],
+  "logs": []
+}

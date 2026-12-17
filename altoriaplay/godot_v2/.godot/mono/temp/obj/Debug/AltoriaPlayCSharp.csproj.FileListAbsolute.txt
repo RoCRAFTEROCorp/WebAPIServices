@@ -1,0 +1,17 @@
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\bin\Debug\AltoriaPlayCSharp.deps.json
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\bin\Debug\AltoriaPlayCSharp.runtimeconfig.json
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\bin\Debug\AltoriaPlayCSharp.dll
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\bin\Debug\AltoriaPlayCSharp.pdb
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\bin\Debug\GodotSharp.dll
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\bin\Debug\GodotSharpEditor.dll
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.csproj.AssemblyReference.cache
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.AssemblyInfoInputs.cache
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.AssemblyInfo.cs
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.csproj.CoreCompileInputs.cache
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaP.933D8CC3.Up2Date
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.dll
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\refint\AltoriaPlayCSharp.dll
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.pdb
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\AltoriaPlayCSharp.genruntimeconfig.cache
+C:\Users\ALAINIKER\Desktop\Documents\AltoriaPlay_Godot_Studio_Player_Avatar_Integrado_fix_compilacion\altoria-play-c-sharp\.godot\mono\temp\obj\Debug\ref\AltoriaPlayCSharp.dll
