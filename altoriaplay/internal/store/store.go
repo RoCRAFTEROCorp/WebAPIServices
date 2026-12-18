@@ -152,6 +152,13 @@ func (s *Store) init() error {
 		}
 	}
 
+	// Older versions allowed repeated inventory rows for the same account and
+	// catalog item. Collapse legacy duplicates before adding the uniqueness
+	// constraint; the oldest acquisition row is retained.
+	if _, err := s.DB.Exec(`DELETE FROM user_inventory WHERE id NOT IN (SELECT keep_id FROM (SELECT MIN(id) AS keep_id FROM user_inventory GROUP BY user_id,catalog_item_id) AS unique_inventory_rows)`); err != nil {
+		return fmt.Errorf("deduplicate legacy user inventory: %w", err)
+	}
+
 	// Additive migrations keep existing SQLite installations compatible.
 	for _, tableColumn := range []struct{ table, name, definition string }{
 		{"groups", "icon_url", "TEXT NOT NULL DEFAULT ''"},
@@ -187,6 +194,7 @@ func (s *Store) init() error {
 		`CREATE INDEX IF NOT EXISTS idx_presence_sessions_user_expiry ON presence_sessions(user_id,expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_presence_sessions_auth_token ON presence_sessions(auth_token_hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_inventory_user ON user_inventory(user_id, acquired_at DESC)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS ux_user_inventory_owner_item ON user_inventory(user_id,catalog_item_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_avatar_items_user ON user_avatar_items(user_id,equipped_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_avatar_items_catalog ON user_avatar_items(catalog_item_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_games_published ON games(published, updated_at DESC)`,

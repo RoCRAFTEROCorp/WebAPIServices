@@ -267,6 +267,18 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, 404, "item not available")
 			return
 		}
+		// Ownership is authoritative on the server. A second request for the
+		// same item must never debit the wallet or create another inventory row.
+		var alreadyOwned int
+		ownershipErr := tx.QueryRow(`SELECT 1 FROM user_inventory WHERE user_id=? AND catalog_item_id=? LIMIT 1`, uid, id).Scan(&alreadyOwned)
+		if ownershipErr == nil {
+			errJSON(w, http.StatusConflict, "item already owned")
+			return
+		}
+		if ownershipErr != sql.ErrNoRows {
+			errJSON(w, 500, "could not verify item ownership")
+			return
+		}
 		if price < 0 {
 			errJSON(w, 500, "catalog item has an invalid price")
 			return
@@ -322,7 +334,13 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		}
 		now := time.Now().Unix()
 		if _, err := tx.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`, uid, id, now); err != nil {
-			errJSON(w, 500, "could not add item to inventory")
+			// The unique index is the final guard against concurrent purchase
+			// requests. Returning here rolls back the wallet debit in this tx.
+			if isUniqueConstraintViolation(err) {
+				errJSON(w, http.StatusConflict, "item already owned")
+			} else {
+				errJSON(w, 500, "could not add item to inventory")
+			}
 			return
 		}
 		if _, err := tx.Exec(`INSERT INTO transactions(user_id,amount,kind,description,created_at) VALUES(?,?,?,?,?)`, uid, -price, "purchase", "Catalog purchase #"+itoa(id), now); err != nil {
@@ -359,6 +377,18 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		}
 		ok(w, map[string]any{"purchased": id, "charged": price, "creator_earned": (price/100)*sharePct + ((price%100)*sharePct)/100})
 	}
+}
+
+// isUniqueConstraintViolation normalizes duplicate-key errors from the supported SQL drivers.
+func isUniqueConstraintViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unique constraint") ||
+		strings.Contains(message, "duplicate entry") ||
+		strings.Contains(message, "duplicate key value") ||
+		strings.Contains(message, "violates unique constraint")
 }
 
 // UpdateCatalogItem lets the owner edit the descriptive metadata and price of a catalog entry.

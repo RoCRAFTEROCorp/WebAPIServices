@@ -177,6 +177,7 @@ func (d *DB) adapt(q string) string {
 		q = mysqlUpsert.ReplaceAllString(q, "ON DUPLICATE KEY UPDATE")
 		q = excludedColumn.ReplaceAllString(q, "VALUES($1)")
 		q = strings.ReplaceAll(q, "strftime('%s','now')", "UNIX_TIMESTAMP()")
+		q = strings.ReplaceAll(q, "CREATE UNIQUE INDEX IF NOT EXISTS", "CREATE UNIQUE INDEX")
 		q = strings.ReplaceAll(q, "CREATE INDEX IF NOT EXISTS", "CREATE INDEX")
 		q = strings.ReplaceAll(q, " BLOB", " LONGBLOB")
 	}

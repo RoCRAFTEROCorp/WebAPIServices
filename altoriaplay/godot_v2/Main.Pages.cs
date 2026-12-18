@@ -78,78 +78,234 @@ public partial class Main
 		};
 		_pageContainer.AddChild(editBtn);
 
-		var settingsBtn = new Button { Text = "⚙️  Editar ajustes de usuario" };
-		settingsBtn.Pressed += async () =>
+		var settingsBtn = new Button { Text = "⚙️  Ajustes de cuenta y privacidad" };
+		settingsBtn.Pressed += async () => await BuildUserSettingsPage();
+		_pageContainer.AddChild(settingsBtn);
+	}
+
+	private async Task BuildUserSettingsPage()
+	{
+		var result = await GetUserSettingsAsync();
+		if (!result.Ok)
 		{
-			var r = await GetUserSettingsAsync();
-			if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
+			Toast("No se pudieron cargar los ajustes: " + result.Error, true);
+			return;
+		}
 
-			ClearPage();
-			AddSectionHeader("Ajustes de usuario");
+		// The Go API returns { data: { settings: { ... } } }. Accept the
+		// older flat shape as well, but never render the wrapper as a setting.
+		var settings = result.Data;
+		if (settings.ValueKind == JsonValueKind.Object && settings.TryGetProperty("settings", out var nested))
+			settings = nested;
+		if (settings.ValueKind != JsonValueKind.Object)
+		{
+			Toast("El servidor devolvió un formato de ajustes no válido.", true);
+			return;
+		}
 
-			// El objeto de ajustes puede venir como dict de claves planas.
-			// Se generan controles editables según el tipo de cada valor.
-			if (r.Data.ValueKind != JsonValueKind.Object)
+		ClearPage();
+		AddSectionHeader("Ajustes de cuenta y privacidad");
+		if (_pageContainer == null) return;
+		_pageContainer.AddChild(new Label
+		{
+			Text = "Configura quién puede ver tus secciones, cómo pueden contactarte y las preferencias del cliente. Los perfiles públicos siguen siendo accesibles mediante su URL; la privacidad controla el descubrimiento y las secciones compatibles.",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart
+		});
+
+		var edits = new Dictionary<string, Func<object?>>();
+		string ReadString(string key, string fallback)
+		{
+			return settings.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+				? value.GetString() ?? fallback
+				: fallback;
+		}
+		bool ReadBool(string key, bool fallback)
+		{
+			return settings.TryGetProperty(key, out var value) &&
+				(value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.False)
+				? value.GetBoolean()
+				: fallback;
+		}
+		void AddToggle(string key, string label, string hint, bool fallback)
+		{
+			var block = new VBoxContainer();
+			var toggle = new CheckButton { Text = label, ButtonPressed = ReadBool(key, fallback) };
+			block.AddChild(toggle);
+			block.AddChild(new Label
 			{
-				ShowJsonAsKeyValue(r.Data);
-				AddBackButton();
+				Text = hint,
+				AutowrapMode = TextServer.AutowrapMode.WordSmart,
+				Modulate = new Color(0.7f, 0.7f, 0.75f)
+			});
+			_pageContainer.AddChild(block);
+			edits[key] = () => toggle.ButtonPressed;
+		}
+		void AddChoice(string key, string label, string hint, string current, (string Label, string Value)[] choices)
+		{
+			var block = new VBoxContainer();
+			block.AddChild(new Label { Text = label });
+			var selector = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+			var values = new List<string>();
+			foreach (var choice in choices)
+			{
+				selector.AddItem(choice.Label);
+				values.Add(choice.Value);
+			}
+			// Preserve a value introduced by a newer backend instead of silently
+			// replacing it with the first option when this client is older.
+			if (!values.Contains(current))
+			{
+				selector.AddItem(current);
+				values.Add(current);
+			}
+			var selected = values.FindIndex(value => string.Equals(value, current, StringComparison.Ordinal));
+			selector.Select(Math.Max(0, selected));
+			block.AddChild(selector);
+			block.AddChild(new Label
+			{
+				Text = hint,
+				AutowrapMode = TextServer.AutowrapMode.WordSmart,
+				Modulate = new Color(0.7f, 0.7f, 0.75f)
+			});
+			_pageContainer.AddChild(block);
+			edits[key] = () =>
+			{
+				var index = selector.GetSelected();
+				return index >= 0 && index < values.Count ? values[index] : current;
+			};
+		}
+
+		var visibilityChoices = new (string Label, string Value)[]
+		{
+			("Público", "public"), ("Solo amigos", "friends"), ("Nadie", "nobody")
+		};
+		var contactChoices = new (string Label, string Value)[]
+		{
+			("Todos", "everyone"), ("Solo amigos", "friends"), ("Nadie", "nobody")
+		};
+
+		AddSectionHeader("Privacidad y visibilidad");
+		AddChoice("profile_search_visibility", "Aparición en búsquedas", "Controla quién puede encontrar tu perfil mediante búsquedas y listados.", ReadString("profile_search_visibility", "public"), visibilityChoices);
+		AddChoice("games_visibility", "Visibilidad de tus juegos", "Quién puede ver la sección de juegos de tu perfil.", ReadString("games_visibility", "public"), visibilityChoices);
+		AddChoice("friends_visibility", "Visibilidad de tus amigos", "Quién puede consultar tu lista de amigos.", ReadString("friends_visibility", "public"), visibilityChoices);
+		AddChoice("inventory_visibility", "Visibilidad de tu inventario", "Quién puede ver los artículos que tienes.", ReadString("inventory_visibility", "public"), visibilityChoices);
+		AddChoice("groups_visibility", "Visibilidad de tus grupos", "Quién puede ver los grupos asociados a tu perfil.", ReadString("groups_visibility", "public"), visibilityChoices);
+		AddChoice("forums_visibility", "Visibilidad de tu actividad en foros", "Quién puede consultar la sección de foros compatible con privacidad.", ReadString("forums_visibility", "public"), visibilityChoices);
+		AddChoice("chat_visibility", "Visibilidad de chats", "Controla la visibilidad de la sección de chats.", ReadString("chat_visibility", "friends"), visibilityChoices);
+
+		AddSectionHeader("Contacto, presencia e invitaciones");
+		AddChoice("friend_request_privacy", "Quién puede enviarte solicitudes de amistad", "Puedes permitir a todos, solo a amigos o a nadie.", ReadString("friend_request_privacy", "everyone"), contactChoices);
+		AddChoice("message_privacy", "Quién puede enviarte mensajes", "Regula quién puede iniciar o enviarte mensajes directos.", ReadString("message_privacy", "friends"), contactChoices);
+		AddChoice("presence_visibility", "Quién puede ver tu presencia", "Elige quién puede consultar tu estado en línea.", ReadString("presence_visibility", "everyone"), contactChoices);
+		AddChoice("activity_visibility", "Quién puede ver tu actividad", "Controla la visibilidad de tu actividad reciente.", ReadString("activity_visibility", "friends"), contactChoices);
+		AddToggle("show_online_status", "Mostrar estado en línea", "Desactívalo para ocultar tu presencia aunque la visibilidad esté configurada para otros.", true);
+		AddToggle("allow_group_invites", "Permitir invitaciones a grupos", "Permite que otros miembros te inviten a grupos.", true);
+
+		AddSectionHeader("Notificaciones");
+		AddToggle("email_notifications", "Notificaciones por correo electrónico", "Activa o desactiva las notificaciones por email compatibles con el servicio.", true);
+		AddToggle("push_notifications", "Notificaciones push", "Preferencia para notificaciones push compatibles con el servicio.", true);
+
+		AddSectionHeader("Apariencia e idioma");
+		AddChoice("theme", "Tema preferido", "Preferencia de apariencia guardada en tu cuenta.", ReadString("theme", "system"), new (string, string)[]
+		{
+			("Según el sistema", "system"), ("Claro", "light"), ("Oscuro", "dark")
+		});
+		AddChoice("language", "Idioma de la cuenta", "Preferencia de idioma guardada en tu cuenta.", ReadString("language", "en"), new (string, string)[]
+		{
+			("English", "en"), ("Español", "es")
+		});
+
+		var saveSettings = new Button { Text = "💾 Guardar preferencias" };
+		saveSettings.Pressed += async () =>
+		{
+			var payload = new Dictionary<string, object?>();
+			foreach (var setting in edits) payload[setting.Key] = setting.Value();
+			var saved = await UpdateUserSettingsAsync(payload);
+			if (saved.Ok)
+			{
+				Toast("Preferencias guardadas.");
+				await BuildUserSettingsPage();
+			}
+			else Toast("No se pudieron guardar las preferencias: " + saved.Error, true);
+		};
+		_pageContainer.AddChild(saveSettings);
+
+		AddSectionHeader("Datos de la cuenta");
+		var meResult = await GetMeAsync();
+		var account = meResult.Ok ? meResult.Data : User;
+		var oldUsername = Str(account, "username", Str(User, "username", ""));
+		var oldEmail = Str(account, "email", "");
+		var usernameInput = new LineEdit { Text = oldUsername, PlaceholderText = "Nombre de usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var emailInput = new LineEdit { Text = oldEmail, PlaceholderText = "Correo electrónico", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var accountPassword = new LineEdit { PlaceholderText = "Contraseña actual (obligatoria)", Secret = true, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		AddInfoRow("Nombre actual", oldUsername);
+		AddInfoRow("Correo actual", string.IsNullOrWhiteSpace(oldEmail) ? "No configurado" : oldEmail);
+		_pageContainer.AddChild(new Label { Text = "Nuevo nombre de usuario" });
+		_pageContainer.AddChild(usernameInput);
+		_pageContainer.AddChild(new Label { Text = "Nuevo correo electrónico" });
+		_pageContainer.AddChild(emailInput);
+		_pageContainer.AddChild(new Label { Text = "Confirma los cambios con tu contraseña actual" });
+		_pageContainer.AddChild(accountPassword);
+		var saveAccount = new Button { Text = "Guardar datos de la cuenta" };
+		saveAccount.Pressed += async () =>
+		{
+			if (string.IsNullOrWhiteSpace(accountPassword.Text)) { Toast("Introduce tu contraseña actual.", true); return; }
+			var payload = new Dictionary<string, object?> { ["current_password"] = accountPassword.Text };
+			var newUsername = usernameInput.Text.Trim();
+			var newEmail = emailInput.Text.Trim();
+			if (!string.Equals(newUsername, oldUsername, StringComparison.Ordinal)) payload["username"] = newUsername;
+			if (!string.Equals(newEmail, oldEmail, StringComparison.OrdinalIgnoreCase)) payload["email"] = newEmail;
+			if (payload.Count == 1) { Toast("No has cambiado ningún dato de la cuenta.", true); return; }
+			var updated = await UpdateAccountAsync(payload);
+			if (!updated.Ok) { Toast("No se pudo actualizar la cuenta: " + updated.Error, true); return; }
+			accountPassword.Clear();
+			var refreshed = await GetMeAsync();
+			if (refreshed.Ok)
+			{
+				CacheAuthenticatedUser(refreshed.Data);
+				if (_sidebarUser != null) _sidebarUser.Text = "👤  " + Str(User, "username", "jugador");
+			}
+			Toast("Datos de la cuenta actualizados.");
+			await BuildUserSettingsPage();
+		};
+		_pageContainer.AddChild(saveAccount);
+
+		AddSectionHeader("Seguridad: cambiar contraseña");
+		var currentPasswordInput = new LineEdit { PlaceholderText = "Contraseña actual", Secret = true, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var newPasswordInput = new LineEdit { PlaceholderText = "Nueva contraseña (8-72 caracteres)", Secret = true, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		var confirmPasswordInput = new LineEdit { PlaceholderText = "Repite la nueva contraseña", Secret = true, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer.AddChild(currentPasswordInput);
+		_pageContainer.AddChild(newPasswordInput);
+		_pageContainer.AddChild(confirmPasswordInput);
+		var changePassword = new Button { Text = "Cambiar contraseña" };
+		changePassword.Pressed += async () =>
+		{
+			if (string.IsNullOrEmpty(currentPasswordInput.Text) || newPasswordInput.Text.Length < 8 || newPasswordInput.Text.Length > 72)
+			{
+				Toast("La contraseña actual es obligatoria y la nueva debe tener entre 8 y 72 caracteres.", true);
 				return;
 			}
-
-			var edits = new Dictionary<string, Func<object?>>();
-			if (_pageContainer == null) return;
-
-			foreach (var prop in r.Data.EnumerateObject())
+			if (!string.Equals(newPasswordInput.Text, confirmPasswordInput.Text, StringComparison.Ordinal))
 			{
-				if (prop.Value.ValueKind == JsonValueKind.True || prop.Value.ValueKind == JsonValueKind.False)
-				{
-					var check = new CheckButton { Text = prop.Name, ButtonPressed = prop.Value.GetBoolean() };
-					_pageContainer.AddChild(check);
-					edits[prop.Name] = () => check.ButtonPressed;
-				}
-				else if (prop.Value.ValueKind == JsonValueKind.Number)
-				{
-					var row = new HBoxContainer();
-					var l = new Label { Text = prop.Name + ":", CustomMinimumSize = new Vector2(200, 0) };
-					var input = new LineEdit { Text = prop.Value.ToString(), SizeFlagsHorizontal = SizeFlags.ExpandFill };
-					row.AddChild(l); row.AddChild(input);
-					_pageContainer.AddChild(row);
-					edits[prop.Name] = () =>
-					{
-						if (long.TryParse(input.Text, out var iv)) return iv;
-						if (double.TryParse(input.Text, out var dv)) return dv;
-						return 0;
-					};
-				}
-				else if (prop.Value.ValueKind == JsonValueKind.String)
-				{
-					var row = new HBoxContainer();
-					var l = new Label { Text = prop.Name + ":", CustomMinimumSize = new Vector2(200, 0) };
-					var input = new LineEdit { Text = prop.Value.GetString() ?? "", SizeFlagsHorizontal = SizeFlags.ExpandFill };
-					row.AddChild(l); row.AddChild(input);
-					_pageContainer.AddChild(row);
-					edits[prop.Name] = () => input.Text;
-				}
-				else
-				{
-					AddInfoRow(prop.Name, prop.Value.ToString());
-				}
+				Toast("Las nuevas contraseñas no coinciden.", true);
+				return;
 			}
-
-			var saveBtn = new Button { Text = "💾 Guardar ajustes" };
-			saveBtn.Pressed += async () =>
-			{
-				var payload = new Dictionary<string, object?>();
-				foreach (var kv in edits) payload[kv.Key] = kv.Value();
-				var sr = await UpdateUserSettingsAsync(payload);
-				if (sr.Ok) { Toast("Ajustes guardados"); await BuildProfilePage(); }
-				else Toast("Error: " + sr.Error, true);
-			};
-			_pageContainer.AddChild(saveBtn);
-
-			AddBackButton();
+			var changed = await ChangePasswordAsync(currentPasswordInput.Text, newPasswordInput.Text);
+			if (!changed.Ok) { Toast("No se pudo cambiar la contraseña: " + changed.Error, true); return; }
+			// The backend revokes every active session after a password change.
+			await LogoutAsync();
+			ShowLoginScreen();
+			Toast("Contraseña cambiada. Inicia sesión con la nueva contraseña.");
 		};
-		_pageContainer.AddChild(settingsBtn);
+		_pageContainer.AddChild(changePassword);
+		_pageContainer.AddChild(new Label
+		{
+			Text = "Por seguridad, el cambio de contraseña cierra las sesiones activas y tendrás que volver a iniciar sesión.",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			Modulate = new Color(0.75f, 0.7f, 0.6f)
+		});
+
+		AddBackButton();
 	}
 
 	private async Task BuildFriendsPage()
@@ -276,6 +432,39 @@ public partial class Main
 		}
 		else
 		{
+			var currentUserId = Long(User, "id", Long(User, "user_id", 0));
+			if (currentUserId <= 0)
+			{
+				var me = await GetMeAsync();
+				if (me.Ok)
+				{
+					CacheAuthenticatedUser(me.Data);
+					currentUserId = Long(me.Data, "id", Long(me.Data, "user_id", 0));
+				}
+			}
+
+			var ownedItemIds = new HashSet<long>();
+			var inventoryReadable = false;
+			if (currentUserId > 0)
+			{
+				var inventory = await GetUserInventoryAsync(currentUserId);
+				if (inventory.Ok)
+				{
+					inventoryReadable = true;
+					var ownedItems = FindArray(inventory.Data, "items", "inventory");
+					if (ownedItems.ValueKind == JsonValueKind.Array)
+					{
+						foreach (var ownedItem in ownedItems.EnumerateArray())
+						{
+							var ownedId = Long(ownedItem, "catalog_item_id", Long(ownedItem, "item_id", 0));
+							if (ownedId > 0) ownedItemIds.Add(ownedId);
+						}
+					}
+				}
+			}
+			if (!inventoryReadable)
+				AddInfoRow("Inventario", "No se pudo verificar la propiedad de todos los artículos. El servidor seguirá comprobándolo antes de cobrar.");
+
 			var arr = FindArray(result.Data, "items", "catalog", "products");
 			if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
 			{
@@ -286,12 +475,43 @@ public partial class Main
 					var price = Long(item, "price_bricks", Long(item, "price", 0));
 					var desc = Str(item, "description", "");
 					var assetType = Str(item, "asset_type", "asset");
+					var creatorId = Long(item, "creator_id", 0);
+					if (currentUserId > 0 && creatorId == currentUserId)
+					{
+						AddCard($"{name} — {price} Bricks", $"{desc} · Tipo: {assetType} · Es tu artículo", ("Gestionar", async () => await ShowMyCatalogItemsAsync()));
+						continue;
+					}
+					if (ownedItemIds.Contains(id))
+					{
+						AddCard($"{name} — {price} Bricks", $"{desc} · Tipo: {assetType} · Ya está en tu inventario", ("Ver inventario", async () => await BuildInventoryPage()));
+						continue;
+					}
+
+					var purchaseInProgress = false;
 					AddCard($"{name} — {price} Bricks", $"{desc} · Tipo: {assetType}",
 						("Comprar", async () =>
 						{
-							var r = await PurchaseCatalogItemAsync(id);
-							if (r.Ok) { Toast($"Compraste {name}"); await BuildCatalogPage(); }
-							else Toast("Error: " + r.Error, true);
+							if (purchaseInProgress) return;
+							purchaseInProgress = true;
+							try
+							{
+								var purchase = await PurchaseCatalogItemAsync(id);
+								if (purchase.Ok)
+								{
+									Toast($"Compraste {name}");
+									await BuildCatalogPage();
+								}
+								else if (purchase.StatusCode == 409)
+								{
+									Toast("Este artículo ya está en tu inventario. No se ha realizado ningún cobro.", true);
+									await BuildCatalogPage();
+								}
+								else Toast("No se pudo comprar: " + purchase.Error, true);
+							}
+							finally
+							{
+								purchaseInProgress = false;
+							}
 						})
 					);
 				}

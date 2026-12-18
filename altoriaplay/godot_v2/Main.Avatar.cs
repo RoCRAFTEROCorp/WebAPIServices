@@ -127,6 +127,7 @@ public partial class Main
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         });
 
+        var ownedCatalogItemIds = new HashSet<long>();
         var inventoryList = new VBoxContainer();
         var inventoryScroll = new ScrollContainer
         {
@@ -178,6 +179,14 @@ public partial class Main
                 var inv = await GetUserInventoryAsync(userId, category);
                 if (!inv.Ok) { inventoryList.AddChild(new Label { Text = "Error: " + inv.Error }); return; }
                 var items = FindArray(inv.Data, "items", "inventory");
+                if (items.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    foreach (var ownedItem in items.EnumerateArray())
+                    {
+                        var ownedId = Long(ownedItem, "catalog_item_id", Long(ownedItem, "item_id", 0));
+                        if (ownedId > 0) ownedCatalogItemIds.Add(ownedId);
+                    }
+                }
                 if (items.ValueKind != System.Text.Json.JsonValueKind.Array || items.GetArrayLength() == 0)
                 {
                     inventoryList.AddChild(new Label { Text = "No hay artículos en esta categoría." });
@@ -243,23 +252,43 @@ public partial class Main
                     var price = Long(catalogItem, "price_bricks", 0);
                     var detail = Str(catalogItem, "description", "");
                     detail += $" · {catalogType} · {price} Bricks";
-                    var ownItem = creatorId > 0 && creatorId == Long(User, "id", Long(User, "user_id", 0));
+                    var currentUserId = userId > 0 ? userId : Long(User, "id", Long(User, "user_id", 0));
+                    var ownItem = creatorId > 0 && creatorId == currentUserId;
                     if (ownItem)
                     {
                         AddCard(catalogName, detail + " · Es tu artículo", ("Gestionar en Catálogo", async () => await BuildCatalogPage()));
                     }
+                    else if (ownedCatalogItemIds.Contains(catalogItemId))
+                    {
+                        AddCard(catalogName, detail + " · Ya está en tu inventario", ("Ver inventario", async () => await BuildAvatarEditorPage()));
+                    }
                     else
                     {
+                        var purchaseInProgress = false;
                         AddCard(catalogName, detail,
                             ("Comprar", async () =>
                             {
-                                var purchase = await PurchaseCatalogItemAsync(catalogItemId);
-                                if (purchase.Ok)
+                                if (purchaseInProgress) return;
+                                purchaseInProgress = true;
+                                try
                                 {
-                                    Toast("Artículo comprado. Ya está disponible en tu inventario.");
-                                    await BuildAvatarEditorPage();
+                                    var purchase = await PurchaseCatalogItemAsync(catalogItemId);
+                                    if (purchase.Ok)
+                                    {
+                                        Toast("Artículo comprado. Ya está disponible en tu inventario.");
+                                        await BuildAvatarEditorPage();
+                                    }
+                                    else if (purchase.StatusCode == 409)
+                                    {
+                                        Toast("Este artículo ya está en tu inventario. No se ha realizado ningún cobro.", true);
+                                        await BuildAvatarEditorPage();
+                                    }
+                                    else Toast("No se pudo comprar: " + purchase.Error, true);
                                 }
-                                else Toast("No se pudo comprar: " + purchase.Error, true);
+                                finally
+                                {
+                                    purchaseInProgress = false;
+                                }
                             })
                         );
                     }
