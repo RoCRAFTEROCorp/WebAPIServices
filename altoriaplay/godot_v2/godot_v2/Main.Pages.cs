@@ -15,73 +15,7 @@ public partial class Main
 	// Perfil / Amigos / Catálogo / Cartera / Inventario / Avatar / Juegos
 	// =================================================================
 
-		private async Task BuildProfilePage()
-	{
-		ClearPage();
-		AddSectionHeader("Información de perfil");
-
-		var result = await GetMyProfileAsync();
-		if (!result.Ok)
-		{
-			var meResult = await GetMeAsync();
-			if (!meResult.Ok)
-			{
-				AddError("No se pudo cargar el perfil: " + result.Error);
-				return;
-			}
-			result = meResult;
-		}
-
-		var data = result.Data;
-		AddInfoRow("Usuario", Str(data, "username", "(sin nombre)"));
-		AddInfoRow("Email", Str(data, "email", "(no configurado)"));
-		AddInfoRow("Nombre visible", Str(data, "display_name", "(sin nombre)"));
-		AddInfoRow("Biografía", Str(data, "bio", "(vacía)"));
-		AddInfoRow("Presencia", PresenceStatus switch
-		{
-			0 => "Desconectado", 1 => "En línea", 2 => "Ausente", 3 => "Ocupado", _ => "Desconocido"
-		});
-
-		AddSectionHeader("Acciones");
-
-		if (_pageContainer == null) return;
-		var editBtn = new Button { Text = "✏️  Editar nombre y biografía" };
-		editBtn.Pressed += () =>
-		{
-			var dialog = new AcceptDialog { Title = "Editar perfil" };
-			var vbox = new VBoxContainer();
-			var nameInput = new LineEdit
-			{
-				PlaceholderText = "Nuevo nombre visible",
-				Text = Str(data, "display_name", ""),
-				SizeFlagsHorizontal = SizeFlags.ExpandFill
-			};
-			vbox.AddChild(nameInput);
-			var bioInput = new LineEdit
-			{
-				PlaceholderText = "Nueva biografía",
-				Text = Str(data, "bio", ""),
-				SizeFlagsHorizontal = SizeFlags.ExpandFill
-			};
-			vbox.AddChild(bioInput);
-			dialog.AddChild(vbox);
-			dialog.Confirmed += async () =>
-			{
-				var r = await UpdateMyProfileAsync(new { display_name = nameInput.Text, bio = bioInput.Text });
-				if (r.Ok) { Toast("Perfil actualizado"); await BuildProfilePage(); }
-				else Toast("Error: " + r.Error, true);
-				dialog.QueueFree();
-			};
-			dialog.Canceled += () => dialog.QueueFree();
-			AddChild(dialog);
-			dialog.PopupCentered(new Vector2I(420, 180));
-		};
-		_pageContainer.AddChild(editBtn);
-
-		var settingsBtn = new Button { Text = "⚙️  Ajustes de cuenta y privacidad" };
-		settingsBtn.Pressed += async () => await BuildUserSettingsPage();
-		_pageContainer.AddChild(settingsBtn);
-	}
+	private async Task BuildProfilePage() => await BuildOwnProfilePageAsync();
 
 	private async Task BuildUserSettingsPage()
 	{
@@ -216,19 +150,69 @@ public partial class Main
 		});
 
 		var saveSettings = new Button { Text = "💾 Guardar preferencias" };
+		var serverResponse = new Label
+		{
+			Text = "Los cambios se enviarán a la API de AltoriaPlay y se mostrarán aquí cuando el servidor responda.",
+			AutowrapMode = TextServer.AutowrapMode.WordSmart,
+			SizeFlagsHorizontal = SizeFlags.ExpandFill,
+			Modulate = new Color(0.72f, 0.76f, 0.82f)
+		};
 		saveSettings.Pressed += async () =>
 		{
 			var payload = new Dictionary<string, object?>();
 			foreach (var setting in edits) payload[setting.Key] = setting.Value();
+			saveSettings.Disabled = true;
+			saveSettings.Text = "Guardando…";
+			serverResponse.Text = "Enviando preferencias al servidor…";
+			serverResponse.Modulate = new Color(0.78f, 0.82f, 0.9f);
 			var saved = await UpdateUserSettingsAsync(payload);
 			if (saved.Ok)
 			{
-				Toast("Preferencias guardadas.");
-				await BuildUserSettingsPage();
+				var accepted = saved.Data;
+				if (accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("settings", out var returnedSettings))
+					accepted = returnedSettings;
+				var lines = new List<string> { "✓ El servidor ha guardado tus preferencias." };
+				var confirmationFields = new (string Key, string Label)[]
+				{
+					("profile_search_visibility", "Quién puede encontrarte"),
+					("friends_visibility", "Visibilidad de amigos"),
+					("games_visibility", "Visibilidad de juegos"),
+					("presence_visibility", "Visibilidad de presencia"),
+					("show_online_status", "Mostrar estado en línea"),
+					("allow_group_invites", "Permitir invitaciones a grupos"),
+					("theme", "Tema")
+				};
+				foreach (var field in confirmationFields)
+				{
+					if (accepted.ValueKind != JsonValueKind.Object || !accepted.TryGetProperty(field.Key, out var value)) continue;
+					var displayValue = value.ValueKind switch
+					{
+						JsonValueKind.True => "Sí",
+						JsonValueKind.False => "No",
+						JsonValueKind.String => value.GetString() ?? "",
+						_ => value.ToString()
+					};
+					lines.Add($"{field.Label}: {displayValue}");
+				}
+				serverResponse.Text = string.Join("\n", lines);
+				serverResponse.Modulate = new Color(0.55f, 0.9f, 0.62f);
+				saveSettings.Text = "✓ Preferencias guardadas";
+				Toast("Preferencias guardadas en el servidor.");
 			}
-			else Toast("No se pudieron guardar las preferencias: " + saved.Error, true);
+			else
+			{
+				serverResponse.Text = $"✕ El servidor no ha aceptado los cambios (HTTP {saved.StatusCode}).\n{saved.Error}";
+				serverResponse.Modulate = new Color(1f, 0.55f, 0.55f);
+				saveSettings.Text = "Reintentar guardado";
+				Toast("No se pudieron guardar las preferencias: " + saved.Error, true);
+			}
+			saveSettings.Disabled = false;
 		};
 		_pageContainer.AddChild(saveSettings);
+		_pageContainer.AddChild(serverResponse);
+		var reloadSettings = new Button { Text = "↻ Recargar ajustes desde el servidor" };
+		reloadSettings.Pressed += async () => await BuildUserSettingsPage();
+		_pageContainer.AddChild(reloadSettings);
 
 		AddSectionHeader("Datos de la cuenta");
 		var meResult = await GetMeAsync();
@@ -345,32 +329,14 @@ public partial class Main
 					{
 						var r = await GetUserProfileAsync(userId);
 						if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
-
-						ClearPage();
-						AddSectionHeader($"👤 {username}");
-
-						var p = r.Data;
-						AddInfoRow("Usuario", Str(p, "username", username));
-						AddInfoRow("Nombre visible", Str(p, "display_name", "(sin nombre)"));
-						AddInfoRow("Biografía", Str(p, "bio", "(vacía)"));
-						AddInfoRow("Presencia", Int(p, "presence", 0) switch
-						{
-							1 => "🟢 En línea", 2 => "🟡 Ausente", 3 => "🔴 Ocupado", _ => "⚫ Desconectado"
-						});
-
-						AddSectionHeader("Acciones");
-						if (_pageContainer == null) return;
-						var actions = new HFlowContainer();
-						actions.AddThemeConstantOverride("h_separation", 8);
-						_pageContainer.AddChild(actions);
-
-						AddActionButton(actions, "💬 Enviar DM", async () =>
-						{
-							var dm = await OpenDirectMessageAsync(userId);
-							if (dm.Ok) Toast("Chat DM abierto");
-							else Toast("Error: " + dm.Error, true);
-						});
-
+						await RenderProfileDetailsAsync(r.Data, false);
+						AddCard("Contacto", "Inicia una conversación privada con este amigo.",
+							("💬 Enviar DM", async () =>
+							{
+								var dm = await OpenDirectMessageAsync(userId);
+								if (dm.Ok) Toast("Chat DM abierto");
+								else Toast("Error: " + dm.Error, true);
+							}));
 						AddBackButton();
 					}),
 					("Eliminar amigo", async () =>
@@ -804,6 +770,17 @@ public partial class Main
 	{
 		ClearPage();
 		AddSectionHeader("Inventario");
+		AddInfoRow("Tu inventario", "Consulta y administra tus artículos. También puedes abrir el inventario público de otro usuario si su privacidad lo permite.");
+		var otherUserIdInput = new LineEdit { PlaceholderText = "ID de otro usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer?.AddChild(otherUserIdInput);
+		var otherInventoryButton = new Button { Text = "Ver inventario de otro usuario" };
+		otherInventoryButton.Pressed += async () =>
+		{
+			if (!long.TryParse(otherUserIdInput.Text.Trim(), out var targetId) || targetId <= 0)
+			{ Toast("Introduce un ID de usuario válido.", true); return; }
+			await BuildUserInventoryPage(targetId, "Usuario " + targetId);
+		};
+		_pageContainer?.AddChild(otherInventoryButton);
 
 		var categoriesResult = await GetInventoryCategoriesAsync();
 		if (categoriesResult.Ok)

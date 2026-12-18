@@ -380,7 +380,7 @@ public partial class Main
             "cylinder" => new CylinderMesh { TopRadius = 0.5f, BottomRadius = 0.5f, Height = 1.0f, RadialSegments = 24 },
             "plane" => new BoxMesh { Size = new Vector3(2.0f, 0.05f, 2.0f) },
             "capsule" => new CapsuleMesh { Radius = 0.5f, Height = 1.5f, RadialSegments = 24, Rings = 12 },
-            "cone" => new ConeMesh { BottomRadius = 0.5f, TopRadius = 0.0f, Height = 1.0f, RadialSegments = 24 },
+            "cone" => new CylinderMesh { BottomRadius = 0.5f, TopRadius = 0.0f, Height = 1.0f, RadialSegments = 24 },
             "torus" => new TorusMesh { InnerRadius = 0.3f, OuterRadius = 0.5f, Rings = 24, RingSegments = 12 },
             _ => new BoxMesh { Size = Vector3.One }
         };
@@ -428,10 +428,9 @@ public partial class Main
     private static string GetStudio3DPrimitiveType(MeshInstance3D node)
     {
         if (node.Mesh is SphereMesh) return "sphere";
-        if (node.Mesh is CylinderMesh) return "cylinder";
+        if (node.Mesh is CylinderMesh cylinder) return Mathf.IsZeroApprox(cylinder.TopRadius) ? "cone" : "cylinder";
         if (node.Mesh is CapsuleMesh) return "capsule";
-        if (node.Mesh is ConeMesh) return "cone";
-        if (node.Mesh is TorusMesh) return "torus";
+                if (node.Mesh is TorusMesh) return "torus";
         if (node.Mesh is BoxMesh box && box.Size.Y < 0.1f) return "plane";
         return "box";
     }
@@ -467,7 +466,7 @@ public partial class Main
         {
             var node = _studio3DEditorObjects[i];
             if (!string.IsNullOrEmpty(filter) &&
-                !node.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                !node.Name.ToString().Contains(filter, StringComparison.OrdinalIgnoreCase))
                 continue;
             _studio3DHierarchy.AddItem("◇  " + node.Name);
             _studio3DHierarchyIndices.Add(i);

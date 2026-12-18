@@ -295,9 +295,11 @@ public partial class Main
 	private async Task BuildFriendsPage()
 	{
 		ClearPage();
+		var pageGeneration = _pageGeneration;
 		AddSectionHeader("Amigos");
 
 		var result = await ListFriendsAsync();
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!result.Ok)
 		{
 			AddError("No se pudieron cargar los amigos: " + result.Error);
@@ -325,19 +327,12 @@ public partial class Main
 				};
 
 				AddCard(username, statusText,
-					("Ver perfil", async () =>
+					("Ver perfil", async () => await ShowPublicProfileAsync(userId)),
+					("💬 Enviar DM", async () =>
 					{
-						var r = await GetUserProfileAsync(userId);
-						if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
-						await RenderProfileDetailsAsync(r.Data, false);
-						AddCard("Contacto", "Inicia una conversación privada con este amigo.",
-							("💬 Enviar DM", async () =>
-							{
-								var dm = await OpenDirectMessageAsync(userId);
-								if (dm.Ok) Toast("Chat DM abierto");
-								else Toast("Error: " + dm.Error, true);
-							}));
-						AddBackButton();
+						var dm = await OpenDirectMessageAsync(userId);
+						if (dm.Ok) Toast("Chat DM abierto");
+						else Toast("Error: " + dm.Error, true);
 					}),
 					("Eliminar amigo", async () =>
 					{
@@ -355,6 +350,7 @@ public partial class Main
 
 		AddSectionHeader("Solicitudes de amistad");
 		var requestsResult = await GetFriendRequestsAsync();
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!requestsResult.Ok)
 		{
 			AddError("No se pudieron cargar las solicitudes: " + requestsResult.Error);
@@ -769,20 +765,17 @@ public partial class Main
 	private async Task BuildInventoryPageFiltered(string categoryFilter)
 	{
 		ClearPage();
+		var pageGeneration = _pageGeneration;
 		AddSectionHeader("Inventario");
 		AddInfoRow("Tu inventario", "Consulta y administra tus artículos. También puedes abrir el inventario público de otro usuario si su privacidad lo permite.");
-		var otherUserIdInput = new LineEdit { PlaceholderText = "ID de otro usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
-		_pageContainer?.AddChild(otherUserIdInput);
+		var otherUserInput = new LineEdit { PlaceholderText = "Nombre de usuario o ID de otro usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer?.AddChild(otherUserInput);
 		var otherInventoryButton = new Button { Text = "Ver inventario de otro usuario" };
-		otherInventoryButton.Pressed += async () =>
-		{
-			if (!long.TryParse(otherUserIdInput.Text.Trim(), out var targetId) || targetId <= 0)
-			{ Toast("Introduce un ID de usuario válido.", true); return; }
-			await BuildUserInventoryPage(targetId, "Usuario " + targetId);
-		};
+		otherInventoryButton.Pressed += async () => await OpenUserInventoryLookupAsync(otherUserInput.Text.Trim());
 		_pageContainer?.AddChild(otherInventoryButton);
 
 		var categoriesResult = await GetInventoryCategoriesAsync();
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (categoriesResult.Ok)
 		{
 			AddSectionHeader("Categorías de inventario");
@@ -804,11 +797,13 @@ public partial class Main
 		if (userId == 0)
 		{
 			var me = await GetMeAsync();
+			if (!IsPageGenerationCurrent(pageGeneration)) return;
 			if (me.Ok) userId = Long(me.Data, "id", Long(me.Data, "user_id", 0));
 		}
 		if (userId == 0) { AddError("No se pudo determinar el ID del usuario."); return; }
 
 		var result = await GetUserInventoryAsync(userId, categoryFilter);
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!result.Ok)
 		{
 			AddError("No se pudo cargar el inventario: " + result.Error);
@@ -1092,9 +1087,11 @@ public partial class Main
 	private async Task ShowGroupDetailAsync(long groupId)
 	{
 		ClearPage();
+		var pageGeneration = _pageGeneration;
 		AddSectionHeader("Ficha del grupo");
 
 		var resp = await GetGroupAsync(groupId);
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!resp.Ok) { AddError("No se pudo cargar el grupo: " + resp.Error); return; }
 
 		var g = resp.Data;
@@ -1114,7 +1111,8 @@ public partial class Main
 		header.AddThemeConstantOverride("separation", 16);
 		_pageContainer.AddChild(header);
 
-		header.AddChild(await CreateImageBoxAsync(iconUrl, 100));
+		await AddImageBoxAsync(header, iconUrl, 100, pageGeneration);
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 
 		var headerText = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
 		headerText.AddThemeConstantOverride("separation", 4);
@@ -1135,9 +1133,8 @@ public partial class Main
 		// Cover (si existe)
 		if (!string.IsNullOrEmpty(coverUrl))
 		{
-			var coverBox = await CreateImageBoxAsync(coverUrl, 160);
-			coverBox.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-			_pageContainer.AddChild(coverBox);
+			await AddImageBoxAsync(_pageContainer, coverUrl, 160, pageGeneration, expandHorizontal: true);
+			if (!IsPageGenerationCurrent(pageGeneration)) return;
 		}
 
 		if (!string.IsNullOrEmpty(desc))
@@ -1744,9 +1741,11 @@ public partial class Main
 	private async Task BuildGroupSettingsPage(long groupId)
 	{
 		ClearPage();
+		var pageGeneration = _pageGeneration;
 		AddSectionHeader("⚙️ Configuración del grupo");
 
 		var groupResp = await GetGroupAsync(groupId);
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!groupResp.Ok)
 		{
 			AddError("No se pudo cargar el grupo: " + groupResp.Error);
@@ -1767,8 +1766,10 @@ public partial class Main
 		previewRow.AddThemeConstantOverride("separation", 16);
 		_pageContainer.AddChild(previewRow);
 
-		previewRow.AddChild(await CreateImageBoxAsync(currentIconUrl, 80));
-		previewRow.AddChild(await CreateImageBoxAsync(currentCoverUrl, 80));
+		await AddImageBoxAsync(previewRow, currentIconUrl, 80, pageGeneration);
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
+		await AddImageBoxAsync(previewRow, currentCoverUrl, 80, pageGeneration);
+		if (!IsPageGenerationCurrent(pageGeneration)) return;
 
 		_pageContainer.AddChild(new Label { Text = "Nombre:" });
 		var nameInput = new LineEdit { Text = currentName, SizeFlagsHorizontal = SizeFlags.ExpandFill };
