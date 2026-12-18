@@ -489,6 +489,7 @@ public partial class Main
 	}
 
 	public Task<ApiResult> ListFriendsAsync() => GetAsync($"{ApiRoot}/friends");
+	public Task<ApiResult> RemoveFriendAsync(long userId) => DeleteAsync($"{ApiRoot}/friends/{userId}");
 	public Task<ApiResult> SendFriendRequestAsync(long userId) => PostJsonAsync($"{ApiRoot}/friend-requests", new { to_user_id = userId });
 	public Task<ApiResult> GetFriendRequestsAsync() => GetAsync($"{ApiRoot}/friend-requests");
 	public Task<ApiResult> AcceptFriendRequestAsync(long requestId) => PostJsonAsync($"{ApiRoot}/friend-requests/{requestId}/accept", new { });

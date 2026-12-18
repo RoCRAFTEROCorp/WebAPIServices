@@ -1294,15 +1294,20 @@ Privacy settings accepted by the settings API include `games_visibility`, `frien
 | GET | /altoriaplay-service/presence | Presence list for all users |
 | GET | /altoriaplay-service/presence/list | Alias for the global presence list |
 | PUT | /altoriaplay-service/presence | Legacy Studio-only lease adapter; new clients should use session routes |
+
+
 | POST | /altoriaplay-service/presence/sessions/studio/start | Start an authenticated Studio activity session |
 | POST | /altoriaplay-service/presence/sessions/games/{game_id}/start | Start an authenticated game activity session |
 | POST | /altoriaplay-service/presence/sessions/{session_id}/heartbeat | Renew one activity session lease |
 | DELETE | /altoriaplay-service/presence/sessions/{session_id} | End one activity session without affecting other sessions |
 | GET | /altoriaplay-service/friends | Friends list, including privacy-filtered current presence for each friend |
+| DELETE | /altoriaplay-service/friends/{user_id} | Remove an existing friend from the authenticated user's friend list (removes the friendship for both users) |
 | POST | /altoriaplay-service/friend-requests | Send a friend request |
 | GET | /altoriaplay-service/friend-requests | Pending incoming requests |
 | POST | /altoriaplay-service/friend-requests/{id}/accept | Accept |
 | POST | /altoriaplay-service/friend-requests/{id}/decline | Decline |
+
+**Remove a friend:** `DELETE /altoriaplay-service/friends/{user_id}` requires authentication and the `friends` feature to be enabled. `user_id` is the ID of the friend to remove; the authenticated account is always the caller, so clients cannot choose another account as the owner of the operation. The server verifies that the caller and target are friends, then deletes both directional rows in one database transaction. It returns `204 No Content` on success, `400` for an invalid/self ID, `401` when unauthenticated, `404` when the friendship does not exist, and `5xx` for a service/database failure. Example: `DELETE /altoriaplay-service/friends/42`.
 
 ### AltoriaPlay — catalog, codes, economy
 

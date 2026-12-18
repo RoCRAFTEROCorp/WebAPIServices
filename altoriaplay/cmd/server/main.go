@@ -135,6 +135,7 @@ func run() error {
 	mux.Handle("POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat", gate(f.Presence, "presence", handlers.HeartbeatPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("DELETE /altoriaplay-service/presence/sessions/{session_id}", gate(f.Presence, "presence", handlers.EndPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("GET /altoriaplay-service/friends", gate(f.Friends, "friends", handlers.ListFriends(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("DELETE /altoriaplay-service/friends/{user_id}", gate(f.Friends, "friends", handlers.RemoveFriend(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.SendFriendRequest(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/friend-requests", gate(f.Friends, "friends", handlers.ListFriendRequests(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/friend-requests/{id}/accept", gate(f.Friends, "friends", handlers.AcceptFriendRequest(st, authMgr)))

@@ -278,3 +278,49 @@ func DeclineFriendRequest(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		ok(w, map[string]any{"declined": true})
 	}
 }
+
+// RemoveFriend removes an existing friendship for the authenticated caller.
+// Friendship rows are stored in both directions, so both sides are deleted
+// atomically. The target user ID is taken from the URL; the caller identity is
+// always taken from the authenticated session.
+func RemoveFriend(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		friendID, err := pathInt(r, "user_id")
+		if err != nil || friendID <= 0 || friendID == uid {
+			errJSON(w, http.StatusBadRequest, "valid friend user_id other than yourself is required")
+			return
+		}
+
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, http.StatusServiceUnavailable, "friend service temporarily unavailable")
+			return
+		}
+		defer tx.Rollback()
+
+		var exists int
+		err = tx.QueryRow(`SELECT 1 FROM friends WHERE user_id=? AND friend_id=?`, uid, friendID).Scan(&exists)
+		if err == sql.ErrNoRows {
+			errJSON(w, http.StatusNotFound, "friendship not found")
+			return
+		}
+		if err != nil {
+			errJSON(w, http.StatusInternalServerError, "could not verify friendship")
+			return
+		}
+
+		if _, err := tx.Exec(`DELETE FROM friends WHERE (user_id=? AND friend_id=?) OR (user_id=? AND friend_id=?)`, uid, friendID, friendID, uid); err != nil {
+			errJSON(w, http.StatusInternalServerError, "could not remove friendship")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, http.StatusInternalServerError, "could not complete friend removal")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}

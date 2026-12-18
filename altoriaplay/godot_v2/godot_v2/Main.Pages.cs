@@ -372,6 +372,16 @@ public partial class Main
 						});
 
 						AddBackButton();
+					}),
+					("Eliminar amigo", async () =>
+					{
+						var removed = await RemoveFriendAsync(userId);
+						if (removed.Ok)
+						{
+							Toast($"Has eliminado a {username} de tus amigos.");
+							await BuildFriendsPage();
+						}
+						else Toast("No se pudo eliminar al amigo: " + removed.Error, true);
 					})
 				);
 			}
