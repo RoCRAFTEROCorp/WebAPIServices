@@ -285,6 +285,7 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/admin/admins", gate(f.Admin, "admin", handlers.ListAdmins(st, authMgr)))
 	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/grant", gate(f.Admin, "admin", handlers.GrantAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
 	mux.Handle("POST /altoriaplay-service/admin/admins/{id}/revoke", gate(f.Admin, "admin", handlers.RevokeAdmin(st, authMgr, cfg.AltoriaPlay.Admin)))
+	mux.Handle("PUT /altoriaplay-service/admin/users/{id}/restriction", gate(f.Admin, "admin", handlers.SetAccountRestriction(st, authMgr)))
 
 	// Endpoint-specific request budgets are bounded by server.max_body_bytes,
 	// which is applied as the outer hard cap. Group create/settings requests

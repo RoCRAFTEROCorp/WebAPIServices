@@ -48,6 +48,15 @@ public partial class Main
         _playerLeaveButton = new Button { Text = "Salir del juego", Disabled = _playerTcpClient?.Connected != true };
         _playerLeaveButton.Pressed += async () => await LeavePlayerGameAsync();
         actions.AddChild(_playerLeaveButton);
+        var resetCamera = new Button { Text = "Centrar cámara" };
+        resetCamera.Pressed += ResetPlayerCamera;
+        actions.AddChild(resetCamera);
+        var zoomIn = new Button { Text = "Zoom +" };
+        zoomIn.Pressed += () => ZoomStudio3DCamera(_playerCamera, 0.85f);
+        actions.AddChild(zoomIn);
+        var zoomOut = new Button { Text = "Zoom −" };
+        zoomOut.Pressed += () => ZoomStudio3DCamera(_playerCamera, 1.18f);
+        actions.AddChild(zoomOut);
 
         var viewportContainer = CreateStudio3DViewport(
             "AltoriaPlayer", out var viewport, out var worldRoot, out var camera, new Vector3(7, 5, 9));
@@ -55,6 +64,12 @@ public partial class Main
         _playerWorldRoot = worldRoot;
         _playerCamera = camera;
         _pageContainer.AddChild(viewportContainer);
+        var playerHelp = new Label
+        {
+            Text = "Controles de cámara: W/A/S/D para desplazarte, ESPACIO para subir y las flechas ←/→ para girar. Usa Zoom y Centrar cámara para recuperar la vista.",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart
+        };
+        _pageContainer.AddChild(playerHelp);
 
         _playerCoreGui = new CoreGuiRuntime();
         viewport.AddChild(_playerCoreGui);
@@ -203,6 +218,14 @@ public partial class Main
             _playerNetworkStream = null;
             Toast("No se pudo iniciar el juego: " + ex.Message, true);
         }
+    }
+
+    private void ResetPlayerCamera()
+    {
+        if (_playerCamera == null) return;
+        _playerCamera.Position = new Vector3(7, 5, 9);
+        _playerCamera.Fov = 65;
+        _playerCamera.LookAt(new Vector3(0, 0.8f, 0), Vector3.Up);
     }
 
     private void DisplayPlayerAtpfScene(JsonElement document)

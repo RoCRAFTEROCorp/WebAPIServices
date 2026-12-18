@@ -134,16 +134,34 @@ func CreateGroupChat(st *store.Store, am *auth.Manager, requireFriendship bool) 
 			return
 		}
 		var body struct {
-			Name    string  `json:"name"`
-			Members []int64 `json:"members"`
+			Name      string  `json:"name"`
+			Members   []int64 `json:"members"`
+			MemberIDs []int64 `json:"member_ids"`
 		}
 		if err := decode(r, &body); err != nil {
 			decodeFailure(w, err, "invalid JSON body")
 			return
 		}
+		// Accept both API spellings for compatibility with existing clients.
+		if len(body.Members) > 0 && len(body.MemberIDs) > 0 {
+			errJSON(w, 400, "provide either members or member_ids, not both")
+			return
+		}
+		if len(body.MemberIDs) > 0 {
+			body.Members = body.MemberIDs
+		}
 		body.Name = strings.TrimSpace(body.Name)
-		if body.Name == "" || len(body.Name) > 80 || len(body.Members) > 50 {
-			errJSON(w, 400, "name (1-80 chars) and no more than 50 members are required")
+		if body.Name == "" || len(body.Name) > 80 || len(body.Members) == 0 || len(body.Members) > 50 {
+			errJSON(w, 400, "name (1-80 chars) and between 1 and 50 members are required")
+			return
+		}
+		var actorStatus string
+		if err := st.DB.QueryRow(`SELECT COALESCE((SELECT status FROM account_restrictions WHERE user_id=?),'active')`, uid).Scan(&actorStatus); err != nil {
+			errJSON(w, 500, "could not verify your account status")
+			return
+		}
+		if actorStatus != "active" {
+			errJSON(w, 403, "restricted accounts cannot create group chats")
 			return
 		}
 		unique := map[int64]struct{}{uid: {}}
@@ -174,6 +192,16 @@ func CreateGroupChat(st *store.Store, am *auth.Manager, requireFriendship bool) 
 					return
 				}
 				errJSON(w, 500, "could not verify group chat member")
+				return
+			}
+			var accountStatus string
+			err := tx.QueryRow(`SELECT COALESCE((SELECT status FROM account_restrictions WHERE user_id=?),'active')`, memberID).Scan(&accountStatus)
+			if err != nil {
+				errJSON(w, 500, "could not verify group chat member account status")
+				return
+			}
+			if accountStatus == "suspended" || accountStatus == "banned" {
+				errJSON(w, 403, "group chat members cannot be suspended or banned accounts")
 				return
 			}
 			if requireFriendship {
@@ -244,7 +272,25 @@ func InviteToGroupChat(st *store.Store, am *auth.Manager, requireFriendship bool
 		if !requireChatMember(st, chatID, uid, w) {
 			return
 		}
+		var inviterStatus string
+		if err := st.DB.QueryRow(`SELECT COALESCE((SELECT status FROM account_restrictions WHERE user_id=?),'active')`, uid).Scan(&inviterStatus); err != nil {
+			errJSON(w, 500, "could not verify your account status")
+			return
+		}
+		if inviterStatus != "active" {
+			errJSON(w, 403, "restricted accounts cannot invite group chat members")
+			return
+		}
 		if !requireUserExists(st, body.UserID, w, "target user not found") {
+			return
+		}
+		var accountStatus string
+		if err := st.DB.QueryRow(`SELECT COALESCE((SELECT status FROM account_restrictions WHERE user_id=?),'active')`, body.UserID).Scan(&accountStatus); err != nil {
+			errJSON(w, 500, "could not verify target account status")
+			return
+		}
+		if accountStatus != "active" {
+			errJSON(w, 403, "suspended or banned accounts cannot be invited to group chats")
 			return
 		}
 		if requireFriendship && !requireFriends(st, uid, body.UserID, w, "you can only invite friends") {

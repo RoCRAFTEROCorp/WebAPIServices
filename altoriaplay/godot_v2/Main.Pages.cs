@@ -1282,12 +1282,23 @@ public partial class Main
 		createGroupChatBtn.Pressed += async () =>
 		{
 			if (string.IsNullOrWhiteSpace(chatName.Text)) { Toast("Nombre requerido", true); return; }
-			var ids = memberIds.Text
-				.Split(',', StringSplitOptions.RemoveEmptyEntries);
+			var rawIds = memberIds.Text.Trim();
+			if (string.IsNullOrWhiteSpace(rawIds)) { Toast("Añade al menos un ID de amigo.", true); return; }
+			var ids = rawIds.Split(',', StringSplitOptions.TrimEntries);
 			var list = new List<long>();
-			foreach (var s in ids)
-				if (long.TryParse(s.Trim(), out var v) && v > 0) list.Add(v);
-			var r = await CreateGroupChatAsync(new { name = chatName.Text, member_ids = list.ToArray() });
+			foreach (var rawId in ids)
+			{
+				if (!long.TryParse(rawId, out var userId) || userId <= 0)
+				{
+					Toast($"ID de miembro no válido: '{rawId}'. No se ha creado el chat.", true);
+					return;
+				}
+				if (!list.Contains(userId)) list.Add(userId);
+			}
+			if (list.Count > 50) { Toast("Puedes añadir como máximo 50 miembros.", true); return; }
+			createGroupChatBtn.Disabled = true;
+			var r = await CreateGroupChatAsync(new { name = chatName.Text.Trim(), member_ids = list.ToArray() });
+			createGroupChatBtn.Disabled = false;
 			if (r.Ok) { Toast("Chat grupal creado"); await BuildChatsPage(); }
 			else Toast("Error: " + r.Error, true);
 		};

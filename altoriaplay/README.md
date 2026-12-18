@@ -1100,6 +1100,7 @@ admin from the existing account.
 | GET | /altoriaplay-service/admin/admins | admin | List every admin |
 | POST | /altoriaplay-service/admin/admins/{id}/grant | admin | Promote a user |
 | POST | /altoriaplay-service/admin/admins/{id}/revoke | admin | Demote a user (unless protected) |
+| PUT | /altoriaplay-service/admin/users/{id}/restriction | admin | Set account status to active, suspended, or banned |
 
 ### Guards
 
@@ -1460,6 +1461,35 @@ transport, plus rate limiting/abuse controls at the edge.
 | POST | /altoriaplay-service/chats/{id}/invite | Invite a friend to a group chat |
 | GET | /altoriaplay-service/chats/{id}/messages | Message history |
 | POST | /altoriaplay-service/chats/{id}/messages | Send a message (current DM privacy is rechecked) |
+
+Group-chat creation accepts either `members` or `member_ids` (do not send both).
+The list must contain 1–50 positive user IDs. The server verifies that every
+member exists, is not platform-suspended or platform-banned, and (when
+`altoriaplay.chat.group_invite_requires_friends` is enabled) is already a friend
+of the creator. Invalid IDs are rejected by the Godot client before submission;
+the backend independently validates every ID and never silently ignores malformed
+or ineligible members.
+
+```bash
+curl -X POST http://localhost:8080/altoriaplay-service/chats/group \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Build Team","member_ids":[2,3]}'
+```
+
+Platform account restrictions are managed by an administrator:
+
+```bash
+curl -X PUT http://localhost:8080/altoriaplay-service/admin/users/7/restriction \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"status":"suspended","reason":"Policy review"}'
+```
+
+Allowed statuses are `active`, `suspended`, and `banned`. Set `active` to restore
+social eligibility. The restriction is stored in `account_restrictions`; accounts
+without a row are treated as `active`. The same eligibility check is applied to
+group-chat invitations.
 
 #### Local group image uploads
 

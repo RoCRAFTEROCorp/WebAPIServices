@@ -34,6 +34,9 @@ public partial class Main
     private Camera3D? _studio3DEditorCamera;
     private readonly List<MeshInstance3D> _studio3DEditorObjects = new();
     private OptionButton? _studio3DEditorSelector;
+    private ItemList? _studio3DHierarchy;
+    private LineEdit? _studio3DHierarchyFilter;
+    private readonly List<int> _studio3DHierarchyIndices = new();
     private LineEdit? _studio3DEditorName;
     private SpinBox? _studio3DPositionX;
     private SpinBox? _studio3DPositionY;
@@ -73,6 +76,9 @@ public partial class Main
         Add3DToolbarButton(toolbar, "＋ Esfera", () => AddStudio3DPrimitive("sphere"));
         Add3DToolbarButton(toolbar, "＋ Cilindro", () => AddStudio3DPrimitive("cylinder"));
         Add3DToolbarButton(toolbar, "＋ Plano", () => AddStudio3DPrimitive("plane"));
+        Add3DToolbarButton(toolbar, "＋ Cápsula", () => AddStudio3DPrimitive("capsule"));
+        Add3DToolbarButton(toolbar, "＋ Cono", () => AddStudio3DPrimitive("cone"));
+        Add3DToolbarButton(toolbar, "＋ Toro", () => AddStudio3DPrimitive("torus"));
         Add3DToolbarButton(toolbar, "Duplicar", DuplicateSelectedStudio3DObject);
         Add3DToolbarButton(toolbar, "Abrir .atpf", async () => await LoadStudio3DEditorSceneAsync());
         Add3DToolbarButton(toolbar, "Guardar .atpf", async () => await SaveStudio3DEditorSceneAsync());
@@ -85,6 +91,27 @@ public partial class Main
         };
         layout.AddThemeConstantOverride("separation", 10);
         _pageContainer.AddChild(layout);
+
+        var hierarchyPanel = new PanelContainer { CustomMinimumSize = new Vector2(190, 0) };
+        layout.AddChild(hierarchyPanel);
+        var hierarchyLayout = new VBoxContainer();
+        hierarchyLayout.AddThemeConstantOverride("separation", 5);
+        hierarchyPanel.AddChild(hierarchyLayout);
+        hierarchyLayout.AddChild(new Label { Text = "Explorer · Jerarquía" });
+        _studio3DHierarchyFilter = new LineEdit { PlaceholderText = "Buscar objetos…" };
+        _studio3DHierarchyFilter.TextChanged += _ => RefreshStudio3DHierarchy();
+        hierarchyLayout.AddChild(_studio3DHierarchyFilter);
+        _studio3DHierarchy = new ItemList
+        {
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            SelectMode = ItemList.SelectModeEnum.Single
+        };
+        _studio3DHierarchy.ItemSelected += index =>
+        {
+            if (index >= 0 && index < _studio3DHierarchyIndices.Count)
+                SelectStudio3DEditorObject(_studio3DHierarchyIndices[(int)index]);
+        };
+        hierarchyLayout.AddChild(_studio3DHierarchy);
 
         var viewportContainer = CreateStudio3DViewport(
             "Studio3DEditor", out _, out var worldRoot, out var camera, new Vector3(7, 6, 9));
@@ -140,6 +167,37 @@ public partial class Main
         var removeButton = new Button { Text = "Eliminar objeto seleccionado" };
         removeButton.Pressed += RemoveSelectedStudio3DObject;
         inspector.AddChild(removeButton);
+
+        var utilityRow = new HBoxContainer();
+        var focusButton = new Button { Text = "Enfocar" };
+        focusButton.Pressed += FocusSelectedStudio3DObject;
+        utilityRow.AddChild(focusButton);
+        var resetTransformButton = new Button { Text = "Reset transform" };
+        resetTransformButton.Pressed += ResetSelectedStudio3DTransform;
+        utilityRow.AddChild(resetTransformButton);
+        inspector.AddChild(utilityRow);
+
+        var snapRow = new HBoxContainer();
+        snapRow.AddChild(new Label { Text = "Snap" });
+        var snapStep = new OptionButton();
+        foreach (var step in new[] { "0.1", "0.25", "0.5", "1", "5" }) snapStep.AddItem(step);
+        snapStep.Select(2);
+        snapRow.AddChild(snapStep);
+        var snapButton = new Button { Text = "Ajustar posición" };
+        snapButton.Pressed += () =>
+        {
+            if (_studio3DSelectedObject == null) return;
+            var step = float.Parse(snapStep.GetItemText(snapStep.Selected), System.Globalization.CultureInfo.InvariantCulture);
+            var pos = _studio3DSelectedObject.Position;
+            _studio3DSelectedObject.Position = new Vector3(
+                (float)(Math.Round(pos.X / step) * step),
+                (float)(Math.Round(pos.Y / step) * step),
+                (float)(Math.Round(pos.Z / step) * step));
+            SelectStudio3DEditorObject(_studio3DEditorObjects.IndexOf(_studio3DSelectedObject));
+            Toast($"Posición ajustada a una cuadrícula de {step}.");
+        };
+        snapRow.AddChild(snapButton);
+        inspector.AddChild(snapRow);
 
         inspector.AddChild(new HSeparator());
         inspector.AddChild(new Label
@@ -321,6 +379,9 @@ public partial class Main
             "sphere" => new SphereMesh { Radius = 0.5f, Height = 1.0f, RadialSegments = 24, Rings = 12 },
             "cylinder" => new CylinderMesh { TopRadius = 0.5f, BottomRadius = 0.5f, Height = 1.0f, RadialSegments = 24 },
             "plane" => new BoxMesh { Size = new Vector3(2.0f, 0.05f, 2.0f) },
+            "capsule" => new CapsuleMesh { Radius = 0.5f, Height = 1.5f, RadialSegments = 24, Rings = 12 },
+            "cone" => new ConeMesh { BottomRadius = 0.5f, TopRadius = 0.0f, Height = 1.0f, RadialSegments = 24 },
+            "torus" => new TorusMesh { InnerRadius = 0.3f, OuterRadius = 0.5f, Rings = 24, RingSegments = 12 },
             _ => new BoxMesh { Size = Vector3.One }
         };
 
@@ -331,6 +392,9 @@ public partial class Main
                 "sphere" => new Color(0.22f, 0.62f, 0.92f),
                 "cylinder" => new Color(0.92f, 0.58f, 0.20f),
                 "plane" => new Color(0.35f, 0.75f, 0.48f),
+                "capsule" => new Color(0.82f, 0.36f, 0.52f),
+                "cone" => new Color(0.92f, 0.78f, 0.24f),
+                "torus" => new Color(0.25f, 0.78f, 0.72f),
                 _ => new Color(0.68f, 0.48f, 0.88f)
             }),
             Roughness = 0.78f
@@ -355,6 +419,9 @@ public partial class Main
         if (value.Contains("sphere") || value.Contains("esfera")) return "sphere";
         if (value.Contains("cylinder") || value.Contains("cilind")) return "cylinder";
         if (value.Contains("plane") || value.Contains("plano")) return "plane";
+        if (value.Contains("capsule") || value.Contains("cápsula")) return "capsule";
+        if (value.Contains("cone") || value.Contains("cono")) return "cone";
+        if (value.Contains("torus") || value.Contains("toro")) return "torus";
         return "box";
     }
 
@@ -362,6 +429,9 @@ public partial class Main
     {
         if (node.Mesh is SphereMesh) return "sphere";
         if (node.Mesh is CylinderMesh) return "cylinder";
+        if (node.Mesh is CapsuleMesh) return "capsule";
+        if (node.Mesh is ConeMesh) return "cone";
+        if (node.Mesh is TorusMesh) return "torus";
         if (node.Mesh is BoxMesh box && box.Size.Y < 0.1f) return "plane";
         return "box";
     }
@@ -376,13 +446,34 @@ public partial class Main
         if (_studio3DEditorObjects.Count == 0)
         {
             _studio3DSelectedObject = null;
+            RefreshStudio3DHierarchy();
             return;
         }
 
         var selectedIndex = select != null ? _studio3DEditorObjects.IndexOf(select) : 0;
         if (selectedIndex < 0) selectedIndex = 0;
         _studio3DEditorSelector.Select(selectedIndex);
+        RefreshStudio3DHierarchy();
         SelectStudio3DEditorObject(selectedIndex);
+    }
+
+    private void RefreshStudio3DHierarchy()
+    {
+        if (_studio3DHierarchy == null) return;
+        _studio3DHierarchy.Clear();
+        _studio3DHierarchyIndices.Clear();
+        var filter = _studio3DHierarchyFilter?.Text?.Trim() ?? "";
+        for (var i = 0; i < _studio3DEditorObjects.Count; i++)
+        {
+            var node = _studio3DEditorObjects[i];
+            if (!string.IsNullOrEmpty(filter) &&
+                !node.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            _studio3DHierarchy.AddItem("◇  " + node.Name);
+            _studio3DHierarchyIndices.Add(i);
+            if (node == _studio3DSelectedObject)
+                _studio3DHierarchy.Select(_studio3DHierarchyIndices.Count - 1);
+        }
     }
 
     private void SelectStudio3DEditorObject(int index)
@@ -404,6 +495,7 @@ public partial class Main
         if (_studio3DMaterialColor != null && node.MaterialOverride is StandardMaterial3D material)
             _studio3DMaterialColor.Color = material.AlbedoColor;
         _studio3DUpdatingInspector = false;
+        RefreshStudio3DHierarchy();
     }
 
     private static void SetSpin(SpinBox? spin, float value)
@@ -463,6 +555,26 @@ public partial class Main
         node.QueueFree();
         _studio3DSelectedObject = null;
         RefreshStudio3DEditorSelector();
+    }
+
+    private void FocusSelectedStudio3DObject()
+    {
+        if (_studio3DEditorCamera == null || _studio3DSelectedObject == null) return;
+        var target = _studio3DSelectedObject.GlobalPosition;
+        var offset = _studio3DEditorCamera.GlobalPosition - target;
+        if (offset.Length() < 0.5f) offset = new Vector3(7, 6, 9);
+        _studio3DEditorCamera.GlobalPosition = target + offset.Normalized() * Math.Clamp(offset.Length(), 4f, 30f);
+        _studio3DEditorCamera.LookAt(target, Vector3.Up);
+    }
+
+    private void ResetSelectedStudio3DTransform()
+    {
+        if (_studio3DSelectedObject == null) return;
+        _studio3DSelectedObject.Position = Vector3.Zero;
+        _studio3DSelectedObject.RotationDegrees = Vector3.Zero;
+        _studio3DSelectedObject.Scale = Vector3.One;
+        SelectStudio3DEditorObject(_studio3DEditorObjects.IndexOf(_studio3DSelectedObject));
+        Toast("Transformación restablecida.");
     }
 
     private void ResetStudio3DEditorCamera()

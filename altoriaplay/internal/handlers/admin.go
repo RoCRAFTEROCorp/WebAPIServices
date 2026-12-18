@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"altoriaplay/internal/auth"
 	"altoriaplay/internal/config"
@@ -214,5 +215,49 @@ func RevokeAdmin(st *store.Store, am *auth.Manager, adminCfg config.AdminConfig)
 			return
 		}
 		ok(w, map[string]any{"revoked": true, "user_id": target, "was_admin": n == 1})
+	}
+}
+
+// SetAccountRestriction changes a platform account's eligibility for social features.
+func SetAccountRestriction(st *store.Store, am *auth.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		if !requireAdmin(st, uid, w) {
+			return
+		}
+		targetID, err := pathInt(r, "id")
+		if err != nil || targetID <= 0 {
+			errJSON(w, 400, "invalid user id")
+			return
+		}
+		var body struct {
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+		}
+		if err := decode(r, &body); err != nil {
+			decodeFailure(w, err, "invalid restriction body")
+			return
+		}
+		body.Status = strings.ToLower(strings.TrimSpace(body.Status))
+		body.Reason = strings.TrimSpace(body.Reason)
+		if body.Status != "active" && body.Status != "suspended" && body.Status != "banned" {
+			errJSON(w, 400, "status must be active, suspended, or banned")
+			return
+		}
+		if len(body.Reason) > 500 {
+			errJSON(w, 400, "reason must be 500 characters or fewer")
+			return
+		}
+		if !requireUserExists(st, targetID, w, "user not found") {
+			return
+		}
+		if _, err := st.DB.Exec(`INSERT INTO account_restrictions(user_id,status,reason,updated_at) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET status=excluded.status,reason=excluded.reason,updated_at=excluded.updated_at`, targetID, body.Status, body.Reason, time.Now().Unix()); err != nil {
+			errJSON(w, 500, "could not update account restriction")
+			return
+		}
+		ok(w, map[string]any{"user_id": targetID, "status": body.Status})
 	}
 }
