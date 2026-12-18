@@ -416,6 +416,9 @@ public partial class Main
 	public Task<ApiResult> RemoveAvatarItemAsync(long itemId) => DeleteAsync($"{ApiRoot}/users/me/avatar/items/{itemId}");
 
 	public Task<ApiResult> GetPresenceAsync() => GetAsync($"{ApiRoot}/presence");
+	// The current Go API has no dedicated /users/search route. The presence
+	// listing returns user IDs and usernames, which the client can filter locally.
+	public Task<ApiResult> GetPublicProfileDirectoryAsync() => GetAsync($"{ApiRoot}/presence");
 	public Task<ApiResult> SetPresenceAsync(int status, string codes = "") => PutJsonAsync($"{ApiRoot}/presence", new { presence = status, codes });
 
 	public async Task<ApiResult> StartPresenceAsync(string kind, long gameId = 0)

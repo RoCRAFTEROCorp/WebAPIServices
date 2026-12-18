@@ -603,6 +603,7 @@ public partial class Main : Control
 		sidebarVBox.AddChild(new HSeparator());
 
 		AddNavButton(sidebarVBox, "👤  Perfil", "profile", BuildProfilePage);
+		AddNavButton(sidebarVBox, "🌐  Perfiles públicos", "public_profiles", BuildPublicProfilesNavPage);
 		AddNavButton(sidebarVBox, "👥  Amigos", "friends", BuildFriendsPage);
 		AddNavButton(sidebarVBox, "🛒  Catálogo", "catalog", BuildCatalogPage);
 		AddNavButton(sidebarVBox, "💰  Cartera", "wallet", BuildWalletPage);
@@ -750,6 +751,7 @@ public partial class Main : Control
 			_pageTitle.Text = pageId switch
 			{
 				"profile"   => "👤  Perfil",
+				"public_profiles" => "🌐  Perfiles públicos",
 				"friends"   => "👥  Amigos",
 				"catalog"   => "🛒  Catálogo",
 				"wallet"    => "💰  Cartera",

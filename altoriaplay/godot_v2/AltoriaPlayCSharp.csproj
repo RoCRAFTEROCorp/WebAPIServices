@@ -6,5 +6,7 @@
   <ItemGroup>
     <!-- El servidor dedicado es un proyecto .NET separado y no debe compilarse dentro de Godot. -->
     <Compile Remove="DedicatedServer/**/*.cs" />
+    <!-- The repository contains a synchronized nested Godot project. Do not compile its duplicate source files here. -->
+    <Compile Remove="godot_v2/**/*.cs" />
   </ItemGroup>
 </Project>
