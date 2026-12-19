@@ -263,6 +263,12 @@ public partial class Main
         }
         else AddEmpty("La lista de amigos está oculta o no está disponible para esta cuenta.");
 
+        // The authenticated public-profile response includes the relationship
+        // state for this viewer, so these controls remain correct after the
+        // profile is reopened (including requests sent from another session).
+        if (!isOwnProfile && id > 0 && Long(User, "id", Long(User, "user_id", 0)) != id)
+            RenderProfileFriendshipActions(id, data, pageGeneration);
+
         AddSectionHeader("Grupos");
         var groups = data.TryGetProperty("groups", out var groupsValue) && groupsValue.ValueKind == JsonValueKind.Array
             ? groupsValue : default;
@@ -297,6 +303,96 @@ public partial class Main
                 ("Editar", async () => await OpenMyProfileEditor(data)));
             AddCard("Ajustes de cuenta y privacidad", "Administra la visibilidad, presencia, invitaciones, idioma y tema.",
                 ("Abrir ajustes", async () => await BuildUserSettingsPage()));
+        }
+    }
+
+    private void RenderProfileFriendshipActions(long profileUserId, JsonElement profileData, long pageGeneration)
+    {
+        if (!IsPageGenerationCurrent(pageGeneration) || profileUserId <= 0) return;
+        if (!IsAuthenticated()) return;
+
+        var currentUserId = Long(User, "id", Long(User, "user_id", 0));
+        if (currentUserId <= 0 || currentUserId == profileUserId) return;
+
+        var relationship = Str(profileData, "friendship_status", "unknown");
+        var requestId = Long(profileData, "friend_request_id", 0);
+        AddSectionHeader("Amistad");
+
+        switch (relationship)
+        {
+            case "friends":
+                AddCard("Ya sois amigos", "Esta cuenta forma parte de tu lista de amigos.",
+                    ("Eliminar amigo", async () =>
+                    {
+                        var removed = await RemoveFriendAsync(profileUserId);
+                        if (!IsPageGenerationCurrent(pageGeneration)) return;
+                        if (!removed.Ok)
+                        {
+                            Toast("No se pudo eliminar al amigo: " + removed.Error, true);
+                            return;
+                        }
+                        Toast("Has eliminado a este usuario de tus amigos.");
+                        await ShowPublicProfileAsync(profileUserId);
+                    }));
+                break;
+
+            case "outgoing_pending":
+                AddCard("Solicitud de amistad pendiente",
+                    "Ya has enviado una solicitud. El usuario debe aceptarla para que seáis amigos.");
+                break;
+
+            case "incoming_pending":
+                if (requestId <= 0)
+                {
+                    AddInfoRow("Solicitud", "Has recibido una solicitud de amistad pendiente.");
+                    break;
+                }
+                AddCard("Solicitud de amistad recibida", "Este usuario quiere añadirte a su lista de amigos.",
+                    ("Aceptar", async () =>
+                    {
+                        var accepted = await AcceptFriendRequestAsync(requestId);
+                        if (!IsPageGenerationCurrent(pageGeneration)) return;
+                        if (!accepted.Ok)
+                        {
+                            Toast("No se pudo aceptar la solicitud: " + accepted.Error, true);
+                            return;
+                        }
+                        Toast("Ahora sois amigos.");
+                        await ShowPublicProfileAsync(profileUserId);
+                    }),
+                    ("Rechazar", async () =>
+                    {
+                        var declined = await DeclineFriendRequestAsync(requestId);
+                        if (!IsPageGenerationCurrent(pageGeneration)) return;
+                        if (!declined.Ok)
+                        {
+                            Toast("No se pudo rechazar la solicitud: " + declined.Error, true);
+                            return;
+                        }
+                        Toast("Solicitud rechazada.");
+                        await ShowPublicProfileAsync(profileUserId);
+                    }));
+                break;
+
+            case "none":
+                AddCard("No sois amigos", "Puedes enviar una solicitud de amistad a este usuario.",
+                    ("➕ Añadir amigo", async () =>
+                    {
+                        var sent = await SendFriendRequestAsync(profileUserId);
+                        if (!IsPageGenerationCurrent(pageGeneration)) return;
+                        if (!sent.Ok)
+                        {
+                            Toast("No se pudo enviar la solicitud: " + sent.Error, true);
+                            return;
+                        }
+                        Toast("Solicitud de amistad enviada.");
+                        await ShowPublicProfileAsync(profileUserId);
+                    }));
+                break;
+
+            default:
+                AddInfoRow("Estado de amistad", "No se pudo determinar la relación. Comprueba que el backend esté actualizado.");
+                break;
         }
     }
 

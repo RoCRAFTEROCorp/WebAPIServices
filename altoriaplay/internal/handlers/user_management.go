@@ -337,6 +337,50 @@ func writeUserProfile(st *store.Store, am *auth.Manager, r *http.Request, w http
 		return
 	}
 	profile := publicUser(u)
+	// Expose the relationship with the profile owner only to the authenticated
+	// viewer. The public profile remains safe to request without a session, but
+	// friend controls need to distinguish an existing friendship from an
+	// outgoing or incoming pending request.
+	if viewerID > 0 && viewerID != id {
+		var exists int
+		relationshipStatus := "none"
+		err := st.DB.QueryRow(`
+			SELECT 1 FROM friends
+			WHERE (user_id=? AND friend_id=?) OR (user_id=? AND friend_id=?)
+			LIMIT 1`, viewerID, id, id, viewerID).Scan(&exists)
+		if err == nil {
+			relationshipStatus = "friends"
+		} else if err != sql.ErrNoRows {
+			errJSON(w, http.StatusInternalServerError, "Profile friendship status could not be read")
+			return
+		} else {
+			var requestID int64
+			err = st.DB.QueryRow(`
+				SELECT id FROM friend_requests
+				WHERE from_user_id=? AND to_user_id=? AND status='pending'
+				ORDER BY id DESC LIMIT 1`, viewerID, id).Scan(&requestID)
+			if err == nil {
+				relationshipStatus = "outgoing_pending"
+				profile["friend_request_id"] = requestID
+			} else if err == sql.ErrNoRows {
+				err = st.DB.QueryRow(`
+					SELECT id FROM friend_requests
+					WHERE from_user_id=? AND to_user_id=? AND status='pending'
+					ORDER BY id DESC LIMIT 1`, id, viewerID).Scan(&requestID)
+				if err == nil {
+					relationshipStatus = "incoming_pending"
+					profile["friend_request_id"] = requestID
+				} else if err != sql.ErrNoRows {
+					errJSON(w, http.StatusInternalServerError, "Profile friend request status could not be read")
+					return
+				}
+			} else {
+				errJSON(w, http.StatusInternalServerError, "Profile friend request status could not be read")
+				return
+			}
+		}
+		profile["friendship_status"] = relationshipStatus
+	}
 	showPresence, presenceErr := profilePresenceVisibleForViewer(st, viewerID, id)
 	if presenceErr != nil {
 		errJSON(w, 500, "Profile presence privacy check failed")
