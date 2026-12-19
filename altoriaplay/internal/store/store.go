@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -238,6 +240,15 @@ func (s *Store) init() error {
 			return fmt.Errorf("create database index: %w", err)
 		}
 	}
+
+	// Older catalog purchase flows could write the purchase ledger without
+	// creating the corresponding user_inventory row. Reconcile those durable
+	// purchase records on every startup; the unique owner/item index makes this
+	// migration idempotent and prevents duplicate ownership rows.
+	if err := s.backfillInventoryFromPurchaseTransactions(); err != nil {
+		return fmt.Errorf("backfill catalog purchases into inventory: %w", err)
+	}
+
 	// Populate the standard role set for both new and pre-existing groups.
 	defaultRoles := []struct {
 		name, permissions string
@@ -294,3 +305,64 @@ func strconvBool(v bool) string {
 }
 func strconvI(v int) string     { return fmt.Sprint(v) }
 func strconvI64(v int64) string { return fmt.Sprint(v) }
+
+// backfillInventoryFromPurchaseTransactions restores legacy catalog ownership
+// rows from the purchase ledger. It only accepts the exact description format
+// written by PurchaseCatalogItem ("Catalog purchase #<id>"); unrelated economy
+// transactions are ignored. Re-running this during startup is safe because
+// user_inventory has a unique index on (user_id,catalog_item_id).
+func (s *Store) backfillInventoryFromPurchaseTransactions() error {
+	rows, err := s.DB.Query(`SELECT user_id,description,created_at FROM transactions WHERE kind=?`, "purchase")
+	if err != nil {
+		return err
+	}
+
+	type purchaseRecord struct {
+		userID        int64
+		catalogItemID int64
+		acquiredAt    int64
+	}
+	const descriptionPrefix = "Catalog purchase #"
+	records := make([]purchaseRecord, 0)
+	for rows.Next() {
+		var userID, createdAt sql.NullInt64
+		var description sql.NullString
+		if err := rows.Scan(&userID, &description, &createdAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !userID.Valid || !description.Valid || userID.Int64 <= 0 {
+			continue
+		}
+		descriptionText := strings.TrimSpace(description.String)
+		if !strings.HasPrefix(descriptionText, descriptionPrefix) {
+			continue
+		}
+		catalogItemID, parseErr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(descriptionText, descriptionPrefix)), 10, 64)
+		if parseErr != nil || catalogItemID <= 0 {
+			continue
+		}
+		acquiredAt := int64(0)
+		if createdAt.Valid {
+			acquiredAt = createdAt.Int64
+		}
+		records = append(records, purchaseRecord{userID: userID.Int64, catalogItemID: catalogItemID, acquiredAt: acquiredAt})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, record := range records {
+		if _, err := s.DB.Exec(
+			`INSERT OR IGNORE INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`,
+			record.userID, record.catalogItemID, record.acquiredAt,
+		); err != nil {
+			return fmt.Errorf("restore user %d catalog item %d: %w", record.userID, record.catalogItemID, err)
+		}
+	}
+	return nil
+}

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"altoriaplay/internal/auth"
+	"altoriaplay/internal/config"
 	"altoriaplay/internal/store"
 )
 
@@ -69,6 +71,69 @@ func TestPurchaseCatalogItemCannotChargeTwice(t *testing.T) {
 	first := purchase()
 	if first.Code != http.StatusOK {
 		t.Fatalf("first purchase should succeed, got %d: %s", first.Code, first.Body.String())
+	}
+
+	var purchaseResponse struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			CatalogItemID int64 `json:"catalog_item_id"`
+			InventoryID   int64 `json:"inventory_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &purchaseResponse); err != nil {
+		t.Fatalf("decode purchase response: %v", err)
+	}
+	if !purchaseResponse.OK || purchaseResponse.Data.CatalogItemID != itemID || purchaseResponse.Data.InventoryID <= 0 {
+		t.Fatalf("purchase response did not confirm inventory ownership: %#v", purchaseResponse)
+	}
+
+	readInventory := func(path, pathID, token string) []map[string]any {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		if pathID != "" {
+			request.SetPathValue("id", pathID)
+		}
+		recorder := httptest.NewRecorder()
+		if path == "/users/me/inventory" {
+			GetMyInventoryWithCategories(st, manager, config.DefaultAvatarCategories()).ServeHTTP(recorder, request)
+		} else {
+			GetUserInventoryWithCategories(st, manager, config.DefaultAvatarCategories()).ServeHTTP(recorder, request)
+		}
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d: %s", path, recorder.Code, recorder.Body.String())
+		}
+		var response struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Items     []map[string]any `json:"items"`
+				Inventory []map[string]any `json:"inventory"`
+				Count     int              `json:"count"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode GET %s response: %v", path, err)
+		}
+		if !response.OK || response.Data.Count != len(response.Data.Items) ||
+			len(response.Data.Items) != len(response.Data.Inventory) {
+			t.Fatalf("GET %s returned inconsistent inventory envelope: %#v", path, response)
+		}
+		return response.Data.Items
+	}
+
+	selfItems := readInventory("/users/me/inventory", "", token)
+	if len(selfItems) != 1 || selfItems[0]["catalog_item_id"] != float64(itemID) ||
+		selfItems[0]["name"] != "Test Hat" {
+		t.Fatalf("buyer's /users/me/inventory did not contain the purchased catalog item: %#v", selfItems)
+	}
+
+	creatorToken, err := manager.Issue(st, 2)
+	if err != nil {
+		t.Fatalf("issue creator session: %v", err)
+	}
+	otherUserItems := readInventory("/users/1/inventory", "1", creatorToken)
+	if len(otherUserItems) != 1 || otherUserItems[0]["catalog_item_id"] != float64(itemID) {
+		t.Fatalf("another user's public inventory did not contain the purchased catalog item: %#v", otherUserItems)
 	}
 
 	second := purchase()

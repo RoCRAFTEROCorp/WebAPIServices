@@ -343,6 +343,11 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			}
 			return
 		}
+		var inventoryID int64
+		if err := tx.QueryRow(`SELECT id FROM user_inventory WHERE user_id=? AND catalog_item_id=?`, uid, id).Scan(&inventoryID); err != nil {
+			errJSON(w, 500, "purchased item could not be verified in inventory")
+			return
+		}
 		if _, err := tx.Exec(`INSERT INTO transactions(user_id,amount,kind,description,created_at) VALUES(?,?,?,?,?)`, uid, -price, "purchase", "Catalog purchase #"+itoa(id), now); err != nil {
 			errJSON(w, 500, "could not record purchase")
 			return
@@ -375,7 +380,10 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, 500, "purchase failed")
 			return
 		}
-		ok(w, map[string]any{"purchased": id, "charged": price, "creator_earned": (price/100)*sharePct + ((price%100)*sharePct)/100})
+		ok(w, map[string]any{
+			"purchased": id, "catalog_item_id": id, "inventory_id": inventoryID,
+			"charged": price, "creator_earned": (price/100)*sharePct + ((price%100)*sharePct)/100,
+		})
 	}
 }
 

@@ -108,6 +108,7 @@ func run() error {
 	mux.Handle("PATCH /altoriaplay-service/users/me/settings", gate(f.Users, "users", handlers.UpdateUserSettings(st, authMgr)))
 	mux.Handle("PUT /altoriaplay-service/users/me/password", gate(f.Users, "users", handlers.ChangePassword(st, authMgr, cfg.Auth.BcryptCost, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("PATCH /altoriaplay-service/users/me/account", gate(f.Users, "users", handlers.UpdateAccount(st, authMgr)))
+	mux.Handle("GET /altoriaplay-service/users/me/inventory", gate(f.Inventory, "inventory", handlers.GetMyInventoryWithCategories(st, authMgr, cfg.AltoriaPlay.Avatar.Categories)))
 	mux.Handle("GET /altoriaplay-service/users/{id}/inventory", gate(f.Inventory, "inventory", handlers.GetUserInventoryWithCategories(st, authMgr, cfg.AltoriaPlay.Avatar.Categories)))
 	mux.Handle("GET /altoriaplay-service/inventory/categories", gate(f.Inventory, "inventory", handlers.AvatarCategories(cfg.AltoriaPlay.Avatar.Categories)))
 
