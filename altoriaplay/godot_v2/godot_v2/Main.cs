@@ -383,7 +383,7 @@ public partial class Main : Control
 		try
 		{
 			if (_playerTcpClient != null) await LeavePlayerGameAsync();
-			if (_presenceSessions.Count > 0) await EndPresenceAsync();
+			// LogoutAsync ends active presence sessions and explicitly sets Offline.
 			if (IsAuthenticated()) await LogoutAsync();
 		}
 		catch { }

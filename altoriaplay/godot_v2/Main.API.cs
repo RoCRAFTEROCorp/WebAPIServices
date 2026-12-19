@@ -373,7 +373,12 @@ public partial class Main
 		else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("user", out var loginUser))
 			User = loginUser.Clone();
 
-		PresenceStatus = Int(data, "presence", 1);
+		// A successful authentication always establishes the base Online state.
+		// Presence codes are defined by config.json: online=1, studio=2, game=3.
+		var online = await SetPresenceAsync(1);
+		PresenceStatus = online.Ok ? Int(online.Data, "presence", 1) : 1;
+		if (!online.Ok)
+			NotificationReceived?.Invoke("Login succeeded, but Online presence could not be updated: " + online.Error);
 		SaveSettings();
 		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(true);
@@ -394,7 +399,11 @@ public partial class Main
 		}
 		var data = result.Data;
 		CacheAuthenticatedUser(data);
-		PresenceStatus = Int(data, "presence", 1);
+		// Restored sessions must also refresh the server-side presence to Online.
+		var online = await SetPresenceAsync(1);
+		PresenceStatus = online.Ok ? Int(online.Data, "presence", 1) : 1;
+		if (!online.Ok)
+			NotificationReceived?.Invoke("Session restored, but Online presence could not be updated: " + online.Error);
 		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(true);
 		return result;
@@ -402,9 +411,16 @@ public partial class Main
 
 	public async Task LogoutAsync()
 	{
+		// End studio/game sessions first, then explicitly set the account Offline.
+		// Offline is 0 and is intentionally not part of presence_codes in config.json.
 		await EndPresenceAsync();
 		if (IsAuthenticated())
+		{
+			var offline = await SetPresenceAsync(0);
+			if (!offline.Ok)
+				NotificationReceived?.Invoke("Could not set presence Offline before logout: " + offline.Error);
 			await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+		}
 
 		Token = "";
 		User = default;
