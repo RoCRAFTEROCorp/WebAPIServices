@@ -383,7 +383,7 @@ public partial class Main : Control
 		try
 		{
 			if (_playerTcpClient != null) await LeavePlayerGameAsync();
-			// LogoutAsync ends active presence sessions and explicitly sets Offline.
+			// LogoutAsync ends this token's activity and lets the backend recalculate account-wide presence.
 			if (IsAuthenticated()) await LogoutAsync();
 		}
 		catch { }

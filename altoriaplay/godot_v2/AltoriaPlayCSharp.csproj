@@ -4,14 +4,9 @@
     <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
   <ItemGroup>
-    <!-- El servidor dedicado se compila mediante su propio proyecto .NET. -->
+    <!-- El servidor dedicado es un proyecto .NET separado y no debe compilarse dentro de Godot. -->
     <Compile Remove="DedicatedServer/**/*.cs" />
-
-    <!--
-      Esta carpeta contiene una segunda copia completa de Godot (incluidos
-      Main.cs, LuauRuntime.cs y CoreGuiRuntime.cs). Es otro proyecto y no debe
-      formar parte de la compilación del cliente situado en esta carpeta.
-    -->
+    <!-- This nested folder is a separate duplicate Godot project. -->
     <Compile Remove="godot_v2/**/*.cs" />
   </ItemGroup>
 </Project>

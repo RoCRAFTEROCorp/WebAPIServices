@@ -353,27 +353,71 @@ public partial class Main
 		return result;
 	}
 
-	public async Task LogoutAsync()
+	public async Task<ApiResult> LogoutAsync()
 	{
-		// End studio/game sessions first, then explicitly set the account Offline.
-		// Offline is 0 and is intentionally not part of presence_codes in config.json.
-		await EndPresenceAsync();
-		if (IsAuthenticated())
+		if (!IsAuthenticated())
+			return Fail("Not authenticated");
+
+		// Stop heartbeats while the server atomically revokes this token,
+		// removes every activity session owned by it, and recalculates the
+		// account-wide presence. Do not send one DELETE per activity session:
+		// /auth/logout is the authoritative cleanup operation.
+		_heartbeatTimer.Stop();
+
+		var logout = await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+		if (!logout.Ok)
 		{
-			var offline = await SetPresenceAsync(0);
-			if (!offline.Ok)
-				NotificationReceived?.Invoke("Could not set presence Offline before logout: " + offline.Error);
-			await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+			// Keep the token and local session IDs so the user can retry.
+			// Resume heartbeats if the request failed and activity is still live.
+			if (_presenceSessions.Count > 0)
+				_heartbeatTimer.Start();
+
+			NotificationReceived?.Invoke(
+				$"Logout failed (HTTP {logout.StatusCode}): {logout.Error}");
+			return logout;
 		}
+
+		// RequestAsync unwraps the standard { ok, data } envelope through
+		// ApiResult.Data. Validate the actual endpoint payload before clearing
+		// local credentials or announcing a successful logout.
+		var data = logout.Data;
+		if (data.ValueKind != JsonValueKind.Object ||
+			!data.TryGetProperty("logged_out", out var loggedOut) ||
+			loggedOut.ValueKind != JsonValueKind.True)
+		{
+			if (_presenceSessions.Count > 0)
+				_heartbeatTimer.Start();
+
+			var invalid = Fail("Invalid /auth/logout response: expected data.logged_out=true.");
+			NotificationReceived?.Invoke(invalid.Error);
+			return invalid;
+		}
+
+		if (!data.TryGetProperty("presence", out var presenceElement) ||
+			presenceElement.ValueKind != JsonValueKind.Number ||
+			!presenceElement.TryGetInt32(out var serverPresence) ||
+			serverPresence < 0 || serverPresence > 3)
+		{
+			// The backend contract returns presence for an authenticated token.
+			// Treat a missing/invalid value as a protocol error, not as Offline.
+			var invalid = Fail("Invalid /auth/logout response: expected presence between 0 and 3.");
+			NotificationReceived?.Invoke(invalid.Error);
+			return invalid;
+		}
+
+		// The server has confirmed logout. Clear this token's local activity
+		// bookkeeping and apply the account-wide presence returned by the API.
+		_presenceSessions.Clear();
+		_heartbeatTimer.Stop();
 
 		Token = "";
 		User = default;
 		SaveSettings();
-		PresenceStatus = 0;
-		PresenceChanged?.Invoke(0);
+		PresenceStatus = serverPresence;
+		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(false);
+		return logout;
 	}
-
 	public Task<ApiResult> GetMeAsync() => GetAsync($"{ApiRoot}/auth/me");
 
 	private void CacheAuthenticatedUser(JsonElement data)

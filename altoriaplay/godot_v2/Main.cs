@@ -385,13 +385,30 @@ public partial class Main : Control
 
 	private async Task CloseGracefullyAsync()
 	{
-		try
+		// Leaving the game transport must not prevent the auth logout request.
+		if (_playerTcpClient != null)
 		{
-			if (_playerTcpClient != null) await LeavePlayerGameAsync();
-			// LogoutAsync ends active presence sessions and explicitly sets Offline.
-			if (IsAuthenticated()) await LogoutAsync();
+			try { await LeavePlayerGameAsync(); }
+			catch (Exception ex)
+			{
+				NotificationReceived?.Invoke("Could not leave game cleanly: " + ex.Message);
+			}
 		}
-		catch { }
+
+		if (IsAuthenticated())
+		{
+			try
+			{
+				var logout = await LogoutAsync();
+				if (!logout.Ok)
+					NotificationReceived?.Invoke("Graceful logout failed; presence will clear when the server-side lease expires: " + logout.Error);
+			}
+			catch (Exception ex)
+			{
+				NotificationReceived?.Invoke("Graceful logout failed; presence will clear when the server-side lease expires: " + ex.Message);
+			}
+		}
+
 		CallDeferred(nameof(QuitGame));
 	}
 
@@ -630,7 +647,12 @@ public partial class Main : Control
 		{
 			try
 			{
-				await LogoutAsync();
+				var logout = await LogoutAsync();
+				if (!logout.Ok)
+				{
+					Toast("No se pudo cerrar la sesión: " + logout.Error, true);
+					return;
+				}
 				ShowLoginScreen();
 				Toast("Sesión cerrada.");
 			}
