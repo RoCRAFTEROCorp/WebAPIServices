@@ -411,25 +411,59 @@ public partial class Main
 
 	public async Task LogoutAsync()
 	{
-		// End studio/game sessions first, then explicitly set the account Offline.
-		// Offline is 0 and is intentionally not part of presence_codes in config.json.
-		await EndPresenceAsync();
 		if (IsAuthenticated())
 		{
-			var offline = await SetPresenceAsync(0);
-			if (!offline.Ok)
-				NotificationReceived?.Invoke("Could not set presence Offline before logout: " + offline.Error);
-			await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+			// Cierra primero las sesiones locales de Studio/Juego. El endpoint
+			// /auth/logout también elimina las sesiones restantes de este token
+			// y recalcula la presencia global de la cuenta.
+			await EndPresenceAsync();
+
+			var logout = await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+			if (!logout.Ok)
+			{
+				NotificationReceived?.Invoke(
+					$"Logout failed (HTTP {logout.StatusCode}): {logout.Error}");
+				return; // Se conserva la sesión local para poder reintentar.
+			}
+
+			// El backend responde { ok: true, data: { logged_out: true, presence: N } }.
+			var data = logout.Data;
+			if (data.ValueKind != JsonValueKind.Object ||
+				!data.TryGetProperty("logged_out", out var loggedOut) ||
+				loggedOut.ValueKind != JsonValueKind.True)
+			{
+				NotificationReceived?.Invoke(
+					"Logout response did not confirm logged_out=true. The local session was kept.");
+				return;
+			}
+
+			// Presence is account-wide: another device may keep it Online, Studio
+			// or Game. Never force it to Offline on the client.
+			var serverPresence = Int(data, "presence", PresenceStatus);
+			if (serverPresence < 0 || serverPresence > 3)
+			{
+				NotificationReceived?.Invoke(
+					$"Logout completed, but the server returned an invalid presence value ({serverPresence}).");
+				serverPresence = PresenceStatus;
+			}
+
+			Token = "";
+			User = default;
+			SaveSettings();
+			PresenceStatus = serverPresence;
+			PresenceChanged?.Invoke(PresenceStatus);
+			AuthChanged?.Invoke(false);
+			return;
 		}
 
+		// No server session exists: clear any residual local authentication state.
 		Token = "";
 		User = default;
 		SaveSettings();
 		PresenceStatus = 0;
-		PresenceChanged?.Invoke(0);
+		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(false);
 	}
-
 	public Task<ApiResult> GetMeAsync() => GetAsync($"{ApiRoot}/auth/me");
 
 	private void CacheAuthenticatedUser(JsonElement data)
