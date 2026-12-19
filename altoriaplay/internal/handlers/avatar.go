@@ -369,6 +369,21 @@ func UpdateAvatarBodyColors(st *store.Store, am *auth.Manager, defaults map[stri
 	}
 }
 
+// GetMyInventoryWithCategories is the authenticated alias for the current
+// user's inventory. The numeric /users/{id}/inventory endpoint remains
+// available for public/friend inventory lookups.
+func GetMyInventoryWithCategories(st *store.Store, am *auth.Manager, categories []config.AvatarCategory) http.HandlerFunc {
+	getInventory := GetUserInventoryWithCategories(st, am, categories)
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, authenticated := requireAuth(st, am, w, r)
+		if !authenticated {
+			return
+		}
+		r.SetPathValue("id", fmt.Sprintf("%d", uid))
+		getInventory.ServeHTTP(w, r)
+	}
+}
+
 func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categories []config.AvatarCategory) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := pathInt(r, "id")
@@ -439,7 +454,15 @@ func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categorie
 			errJSON(w, http.StatusInternalServerError, "inventory data could not be read")
 			return
 		}
-		ok(w, items)
+		// Keep the response an object in the standard API envelope. Both field
+		// names are provided for compatibility with clients that use either
+		// "items" or "inventory" when reading list resources.
+		ok(w, map[string]any{
+			"user_id":   id,
+			"items":     items,
+			"inventory": items,
+			"count":     len(items),
+		})
 	}
 }
 

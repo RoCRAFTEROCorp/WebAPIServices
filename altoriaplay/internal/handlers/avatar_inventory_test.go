@@ -117,8 +117,12 @@ func TestGetUserInventoryWithCategoriesReturnsOwnedItemsForRootAndLeafFilters(t 
 			t.Fatalf("inventory request category=%q returned %d: %s", category, rec.Code, rec.Body.String())
 		}
 		var response struct {
-			OK   bool             `json:"ok"`
-			Data []map[string]any `json:"data"`
+			OK   bool `json:"ok"`
+			Data struct {
+				Items     []map[string]any `json:"items"`
+				Inventory []map[string]any `json:"inventory"`
+				Count     int              `json:"count"`
+			} `json:"data"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 			t.Fatalf("decode inventory response: %v", err)
@@ -126,7 +130,12 @@ func TestGetUserInventoryWithCategoriesReturnsOwnedItemsForRootAndLeafFilters(t 
 		if !response.OK {
 			t.Fatalf("inventory response category=%q was not marked successful", category)
 		}
-		return response.Data
+		if response.Data.Count != len(response.Data.Items) ||
+			len(response.Data.Inventory) != len(response.Data.Items) {
+			t.Fatalf("inventory aliases/count do not agree: count=%d items=%d inventory=%d",
+				response.Data.Count, len(response.Data.Items), len(response.Data.Inventory))
+		}
+		return response.Data.Items
 	}
 
 	all := request("")
