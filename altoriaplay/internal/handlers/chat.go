@@ -18,21 +18,48 @@ func ListChats(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if !authenticated {
 			return
 		}
-		rows, err := st.DB.Query(`SELECT c.id,c.kind,c.name FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE m.user_id=? ORDER BY c.id DESC LIMIT 200`, uid)
+		// Include the complete member list with usernames. The client needs this
+		// to label direct messages with the other participant instead of falling
+		// back to an anonymous "Chat #id" title.
+		rows, err := st.DB.Query(`
+			SELECT c.id,c.kind,COALESCE(c.name,''),cm.user_id,COALESCE(u.username,'')
+			FROM chats c
+			JOIN chat_members viewer ON viewer.chat_id=c.id AND viewer.user_id=?
+			JOIN chat_members cm ON cm.chat_id=c.id
+			LEFT JOIN users u ON u.id=cm.user_id
+			WHERE c.id IN (
+				SELECT my_chat.chat_id FROM chat_members my_chat
+				WHERE my_chat.user_id=? ORDER BY my_chat.chat_id DESC LIMIT 200
+			)
+			ORDER BY c.id DESC,cm.user_id ASC`, uid, uid)
 		if err != nil {
 			errJSON(w, 500, "chats lookup failed")
 			return
 		}
 		defer rows.Close()
 		out := []map[string]any{}
+		byID := make(map[int64]map[string]any)
 		for rows.Next() {
-			var id int64
-			var kind, name string
-			if err := rows.Scan(&id, &kind, &name); err != nil {
+			var id, memberID int64
+			var kind, name, username string
+			if err := rows.Scan(&id, &kind, &name, &memberID, &username); err != nil {
 				errJSON(w, 500, "chat data could not be read")
 				return
 			}
-			out = append(out, map[string]any{"id": id, "kind": kind, "name": name})
+			chat, exists := byID[id]
+			if !exists {
+				members := []map[string]any{}
+				chat = map[string]any{"id": id, "kind": kind, "name": name, "members": members}
+				byID[id] = chat
+				out = append(out, chat)
+			}
+			members := chat["members"].([]map[string]any)
+			members = append(members, map[string]any{
+				"user_id":  memberID,
+				"username": username,
+				"is_self":  memberID == uid,
+			})
+			chat["members"] = members
 		}
 		if err := rows.Err(); err != nil {
 			errJSON(w, 500, "chat data could not be read")
@@ -330,7 +357,15 @@ func ListMessages(st *store.Store, am *auth.Manager, maxFetch int) http.HandlerF
 				return
 			}
 		}
-		rows, err := st.DB.Query(`SELECT id,sender_id,body,created_at FROM (SELECT id,sender_id,body,created_at FROM messages WHERE chat_id=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?) ORDER BY id ASC`, chatID, beforeID, beforeID, fetchLimit)
+		rows, err := st.DB.Query(`
+			SELECT m.id,m.sender_id,COALESCE(u.username,''),m.body,m.created_at
+			FROM (
+				SELECT id,sender_id,body,created_at FROM messages
+				WHERE chat_id=? AND (?=0 OR id<?)
+				ORDER BY id DESC LIMIT ?
+			) m
+			LEFT JOIN users u ON u.id=m.sender_id
+			ORDER BY m.id ASC`, chatID, beforeID, beforeID, fetchLimit)
 		if err != nil {
 			errJSON(w, 500, "messages lookup failed")
 			return
@@ -339,12 +374,22 @@ func ListMessages(st *store.Store, am *auth.Manager, maxFetch int) http.HandlerF
 		out := []map[string]any{}
 		for rows.Next() {
 			var id, senderID, createdAt int64
-			var body string
-			if err := rows.Scan(&id, &senderID, &body, &createdAt); err != nil {
+			var senderUsername, body string
+			if err := rows.Scan(&id, &senderID, &senderUsername, &body, &createdAt); err != nil {
 				errJSON(w, 500, "message data could not be read")
 				return
 			}
-			out = append(out, map[string]any{"id": id, "sender_id": senderID, "body": body, "created_at": createdAt})
+			if strings.TrimSpace(senderUsername) == "" {
+				senderUsername = "Usuario #" + strconv.FormatInt(senderID, 10)
+			}
+			out = append(out, map[string]any{
+				"id":              id,
+				"sender_id":       senderID,
+				"sender_username": senderUsername,
+				"sender":          senderUsername, // Backwards-compatible display field.
+				"body":            body,
+				"created_at":      createdAt,
+			})
 		}
 		if err := rows.Err(); err != nil {
 			errJSON(w, 500, "message data could not be read")

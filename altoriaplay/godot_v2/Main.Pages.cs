@@ -1187,6 +1187,82 @@ public partial class Main
 		parent.AddChild(btn);
 	}
 
+	private long CurrentChatUserId() => Long(User, "id", Long(User, "user_id", 0));
+
+	private string CurrentChatUsername()
+	{
+		var username = Str(User, "username", "").Trim();
+		return string.IsNullOrWhiteSpace(username) ? "Tú" : username;
+	}
+
+	private static string ChatMemberUsername(JsonElement member)
+	{
+		return Str(member, "username", Str(member, "user_name", "")).Trim();
+	}
+
+	private string ResolveChatTitle(JsonElement chat, long chatId)
+	{
+		var kind = Str(chat, "kind", Str(chat, "type", "")).Trim().ToLowerInvariant();
+		var configuredName = Str(chat, "name", Str(chat, "title", "")).Trim();
+		if (kind is "dm" or "direct" or "direct_message")
+		{
+			var members = FindArray(chat, "members", "participants", "users");
+			if (members.ValueKind == JsonValueKind.Array)
+			{
+				var currentUserId = CurrentChatUserId();
+				foreach (var member in members.EnumerateArray())
+				{
+					var memberId = Long(member, "user_id", Long(member, "id", 0));
+					if (memberId > 0 && memberId != currentUserId)
+					{
+						var username = ChatMemberUsername(member);
+						if (!string.IsNullOrWhiteSpace(username)) return username;
+					}
+				}
+			}
+			return string.IsNullOrWhiteSpace(configuredName) ? $"Chat directo #{chatId}" : configuredName;
+		}
+
+		if (!string.IsNullOrWhiteSpace(configuredName)) return configuredName;
+		return kind == "group" ? $"Chat grupal #{chatId}" : $"Chat #{chatId}";
+	}
+
+	private string ResolveChatMessageSender(JsonElement message, JsonElement chat)
+	{
+		var username = Str(message, "sender_username",
+			Str(message, "sender_name", Str(message, "username", ""))).Trim();
+		if (!string.IsNullOrWhiteSpace(username)) return username;
+
+		if (message.TryGetProperty("sender", out var senderObject) && senderObject.ValueKind == JsonValueKind.Object)
+		{
+			username = Str(senderObject, "username", Str(senderObject, "name", "")).Trim();
+			if (!string.IsNullOrWhiteSpace(username)) return username;
+		}
+		var legacySender = Str(message, "sender", Str(message, "from", "")).Trim();
+		if (!string.IsNullOrWhiteSpace(legacySender) && legacySender != "?") return legacySender;
+
+		var senderId = Long(message, "sender_id", Long(message, "user_id", Long(message, "from_user_id", 0)));
+		if (senderId > 0)
+		{
+			if (senderId == CurrentChatUserId()) return CurrentChatUsername();
+			var members = FindArray(chat, "members", "participants", "users");
+			if (members.ValueKind == JsonValueKind.Array)
+			{
+				foreach (var member in members.EnumerateArray())
+				{
+					var memberId = Long(member, "user_id", Long(member, "id", 0));
+					if (memberId == senderId)
+					{
+						username = ChatMemberUsername(member);
+						if (!string.IsNullOrWhiteSpace(username)) return username;
+					}
+				}
+			}
+			return $"Usuario #{senderId}";
+		}
+		return "Usuario desconocido";
+	}
+
 	private async Task BuildChatsPage()
 	{
 		ClearPage();
@@ -1201,9 +1277,10 @@ public partial class Main
 				foreach (var chat in arr.EnumerateArray())
 				{
 					var id = Long(chat, "id", 0);
-					var name = Str(chat, "name", Str(chat, "title", "Chat #" + id));
-					var kind = Str(chat, "type", Str(chat, "kind", "?"));
-					AddCard($"{name} ({kind})", null,
+					var name = ResolveChatTitle(chat, id);
+					var kind = Str(chat, "kind", Str(chat, "type", "chat")).Trim().ToLowerInvariant();
+					var kindLabel = kind is "dm" or "direct" or "direct_message" ? "DM" : kind == "group" ? "Grupal" : kind;
+					AddCard($"{name} ({kindLabel})", null,
 						("Abrir", async () =>
 						{
 							var r = await GetChatMessagesAsync(id);
@@ -1216,7 +1293,7 @@ public partial class Main
 								foreach (var msg in msgs.EnumerateArray())
 								{
 									var body = Str(msg, "body", Str(msg, "message", ""));
-									var sender = Str(msg, "sender", Str(msg, "from", "?"));
+									var sender = ResolveChatMessageSender(msg, chat);
 									AddCard(sender, body);
 								}
 							}
@@ -1228,9 +1305,14 @@ public partial class Main
 							var sendBtn = new Button { Text = "Enviar" };
 							sendBtn.Pressed += async () =>
 							{
-								if (string.IsNullOrWhiteSpace(msgInput.Text)) return;
-								var sr = await SendChatMessageAsync(id, msgInput.Text);
-								if (sr.Ok) Toast("Mensaje enviado");
+								var text = msgInput.Text.Trim();
+								if (string.IsNullOrWhiteSpace(text)) return;
+								var sr = await SendChatMessageAsync(id, text);
+								if (sr.Ok)
+								{
+									msgInput.Text = "";
+									Toast("Mensaje enviado");
+								}
 								else Toast("Error: " + sr.Error, true);
 							};
 							_pageContainer.AddChild(sendBtn);
