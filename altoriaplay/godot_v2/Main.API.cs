@@ -411,25 +411,49 @@ public partial class Main
 
 	public async Task LogoutAsync()
 	{
-		// End studio/game sessions first, then explicitly set the account Offline.
-		// Offline is 0 and is intentionally not part of presence_codes in config.json.
+		if (!IsAuthenticated())
+			return;
+
+		// Stop local Studio/Game activity first. The logout endpoint is the
+		// authoritative operation: it revokes this bearer token, removes any
+		// remaining activity sessions for this token, and recalculates presence.
 		await EndPresenceAsync();
-		if (IsAuthenticated())
+
+		var logout = await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+		if (!logout.Ok)
 		{
-			var offline = await SetPresenceAsync(0);
-			if (!offline.Ok)
-				NotificationReceived?.Invoke("Could not set presence Offline before logout: " + offline.Error);
-			await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
+			NotificationReceived?.Invoke(
+				$"Logout failed (HTTP {logout.StatusCode}): {logout.Error}");
+			return; // Keep the token so the user can retry; do not claim Offline.
+		}
+
+		var data = logout.Data;
+		if (data.ValueKind != JsonValueKind.Object ||
+			!data.TryGetProperty("logged_out", out var loggedOut) ||
+			loggedOut.ValueKind != JsonValueKind.True)
+		{
+			NotificationReceived?.Invoke(
+				"Logout response was successful but did not confirm logged_out=true. The local session was kept.");
+			return;
+		}
+
+		// Presence is account-wide. Another device may still keep the account
+		// Online/Studio/Game after this particular bearer session is closed.
+		var serverPresence = Int(data, "presence", 0);
+		if (serverPresence < 0 || serverPresence > 3)
+		{
+			NotificationReceived?.Invoke(
+				$"Logout completed, but the server returned an invalid presence value ({serverPresence}).");
+			serverPresence = 0;
 		}
 
 		Token = "";
 		User = default;
 		SaveSettings();
-		PresenceStatus = 0;
-		PresenceChanged?.Invoke(0);
+		PresenceStatus = serverPresence;
+		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(false);
 	}
-
 	public Task<ApiResult> GetMeAsync() => GetAsync($"{ApiRoot}/auth/me");
 
 	private void CacheAuthenticatedUser(JsonElement data)
