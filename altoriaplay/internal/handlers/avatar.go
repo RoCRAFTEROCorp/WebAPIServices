@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -389,9 +390,9 @@ func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categorie
 		}
 		filter := strings.TrimSpace(r.URL.Query().Get("category"))
 		rows, err := st.DB.Query(`SELECT ui.id,ui.catalog_item_id,ui.acquired_at,
-			CASE WHEN EXISTS(SELECT 1 FROM user_avatar_items uai WHERE uai.user_id=ui.user_id AND uai.catalog_item_id=ui.catalog_item_id) THEN 1 ELSE 0 END,
-			c.name,c.description,c.asset_type
-			FROM user_inventory ui JOIN catalog_items c ON c.id=ui.catalog_item_id
+			CASE WHEN ui.equipped=1 OR EXISTS(SELECT 1 FROM user_avatar_items uai WHERE uai.user_id=ui.user_id AND uai.catalog_item_id=ui.catalog_item_id) THEN 1 ELSE 0 END,
+			c.id,c.name,c.description,c.asset_type
+			FROM user_inventory ui LEFT JOIN catalog_items c ON c.id=ui.catalog_item_id
 			WHERE ui.user_id=? ORDER BY ui.acquired_at DESC,ui.id DESC LIMIT 1000`, id)
 		if err != nil {
 			errJSON(w, http.StatusInternalServerError, "inventory lookup failed")
@@ -402,22 +403,36 @@ func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categorie
 		for rows.Next() {
 			var inventoryID, catalogItemID, acquiredAt int64
 			var equipped int
-			var name, description, assetType string
-			if err := rows.Scan(&inventoryID, &catalogItemID, &acquiredAt, &equipped, &name, &description, &assetType); err != nil {
+			var name, description, assetType sql.NullString
+			var catalogItemIDFromCatalog sql.NullInt64
+			if err := rows.Scan(&inventoryID, &catalogItemID, &acquiredAt, &equipped, &catalogItemIDFromCatalog, &name, &description, &assetType); err != nil {
 				errJSON(w, http.StatusInternalServerError, "inventory data could not be read")
 				return
 			}
-			meta := inventoryCategoryForAsset(assetType, categories)
+			catalogItemAvailable := catalogItemIDFromCatalog.Valid
+			itemName := strings.TrimSpace(name.String)
+			if itemName == "" {
+				itemName = fmt.Sprintf("Artículo #%d", catalogItemID)
+			}
+			itemDescription := description.String
+			itemAssetType := assetType.String
+			if itemAssetType == "" {
+				itemAssetType = "Uncategorized"
+			}
+			meta := inventoryCategoryForAsset(itemAssetType, categories)
 			if filter != "" && !meta.matches(filter) {
 				continue
 			}
 			items = append(items, map[string]any{
 				"inventory_id": inventoryID, "catalog_item_id": catalogItemID,
 				"acquired_at": acquiredAt, "equipped": equipped == 1,
-				"name": name, "description": description, "asset_type": assetType,
-				"category": meta.Category, "category_display_name": meta.DisplayName,
+				"name": itemName, "description": itemDescription, "asset_type": itemAssetType,
+				"catalog_item_available": catalogItemAvailable,
+				"category":               meta.Category, "category_display_name": meta.DisplayName,
 				"category_type": meta.CategoryType, "category_id": meta.CategoryID,
-				"subcategory": meta.Subcategory, "subcategory_id": meta.SubcategoryID,
+				"parent_category_type": meta.ParentCategoryType,
+				"subcategory":          meta.Subcategory, "subcategory_display_name": meta.SubcategoryDisplayName,
+				"subcategory_id": meta.SubcategoryID,
 			})
 		}
 		if err := rows.Err(); err != nil {
@@ -429,18 +444,35 @@ func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categorie
 }
 
 type inventoryCategoryMeta struct {
-	Category      string
-	DisplayName   string
-	CategoryType  string
-	CategoryID    int
-	Subcategory   string
-	SubcategoryID int
+	Category               string
+	DisplayName            string
+	CategoryType           string
+	CategoryID             int
+	ParentCategoryType     string
+	Subcategory            string
+	SubcategoryDisplayName string
+	SubcategoryID          int
 }
 
 func (m inventoryCategoryMeta) matches(filter string) bool {
 	filter = strings.ToLower(strings.TrimSpace(filter))
-	for _, candidate := range []string{m.Category, m.DisplayName, m.CategoryType, m.Subcategory, strings.TrimSpace(m.CategoryType)} {
-		if strings.ToLower(candidate) == filter {
+	if filter == "" {
+		return true
+	}
+
+	// Category selectors in clients can send either the category name,
+	// display name, root categoryType, or the selected item's categoryType.
+	// Keep the root type as well as the leaf type so selecting a parent
+	// category includes every inventory item contained by its subcategories.
+	for _, candidate := range []string{
+		m.Category,
+		m.DisplayName,
+		m.ParentCategoryType,
+		m.CategoryType,
+		m.Subcategory,
+		m.SubcategoryDisplayName,
+	} {
+		if candidate != "" && strings.EqualFold(strings.TrimSpace(candidate), filter) {
 			return true
 		}
 	}
@@ -448,30 +480,51 @@ func (m inventoryCategoryMeta) matches(filter string) bool {
 }
 
 func inventoryCategoryForAsset(assetType string, categories []config.AvatarCategory) inventoryCategoryMeta {
+	assetType = strings.TrimSpace(assetType)
+
 	// Resolve top-level categories first. The supplied tree intentionally has
 	// a top-level Faces entry and a Faces bundle under Dynamic Heads; prefer
 	// the explicit top-level category when the persisted asset type is Faces.
 	for _, category := range categories {
-		rootType := category.CategoryType
+		rootType := strings.TrimSpace(category.CategoryType)
 		if rootType == "" {
-			rootType = category.Name
+			rootType = strings.TrimSpace(category.Name)
 		}
-		if strings.EqualFold(rootType, assetType) || strings.EqualFold(category.Name, assetType) || strings.EqualFold(category.DisplayName, assetType) {
-			return inventoryCategoryMeta{Category: category.Name, DisplayName: category.DisplayName, CategoryType: rootType, CategoryID: category.ID}
+		if strings.EqualFold(rootType, assetType) ||
+			strings.EqualFold(strings.TrimSpace(category.Name), assetType) ||
+			strings.EqualFold(strings.TrimSpace(category.DisplayName), assetType) {
+			return inventoryCategoryMeta{
+				Category: category.Name, DisplayName: category.DisplayName,
+				CategoryType: rootType, ParentCategoryType: rootType,
+				CategoryID: category.ID,
+			}
 		}
 	}
+
 	for _, category := range categories {
+		rootType := strings.TrimSpace(category.CategoryType)
+		if rootType == "" {
+			rootType = strings.TrimSpace(category.Name)
+		}
 		for _, item := range category.Items {
-			if strings.EqualFold(item.CategoryType, assetType) || strings.EqualFold(item.Name, assetType) || strings.EqualFold(item.DisplayName, assetType) {
+			if strings.EqualFold(strings.TrimSpace(item.CategoryType), assetType) ||
+				strings.EqualFold(strings.TrimSpace(item.Name), assetType) ||
+				strings.EqualFold(strings.TrimSpace(item.DisplayName), assetType) {
 				return inventoryCategoryMeta{
 					Category: category.Name, DisplayName: category.DisplayName,
-					CategoryType: item.CategoryType, CategoryID: item.ID,
-					Subcategory: item.Name, SubcategoryID: item.ID,
+					CategoryType: item.CategoryType, ParentCategoryType: rootType,
+					CategoryID:  category.ID,
+					Subcategory: item.Name, SubcategoryDisplayName: item.DisplayName,
+					SubcategoryID: item.ID,
 				}
 			}
 		}
 	}
-	return inventoryCategoryMeta{Category: "Uncategorized", DisplayName: "Uncategorized", CategoryType: assetType}
+
+	return inventoryCategoryMeta{
+		Category: "Uncategorized", DisplayName: "Uncategorized",
+		CategoryType: assetType, ParentCategoryType: "Uncategorized",
+	}
 }
 
 func normalizeBodyColorPatch(colors *map[string]string) (map[string]string, error) {
