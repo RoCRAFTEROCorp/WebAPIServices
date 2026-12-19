@@ -325,6 +325,9 @@ public partial class Main : Control
 	private Control? _loginScreen;
 	private Control? _mainScreen;
 	private VBoxContainer? _pageContainer;
+	// Monotonically increasing token used to reject asynchronous UI work
+	// that belongs to a page which has already been replaced.
+	private long _pageGeneration;
 	private Label? _pageTitle;
 	private Label? _sidebarUser;
 	private PanelContainer? _toastPanel;
@@ -366,6 +369,8 @@ public partial class Main : Control
 
 	public override void _ExitTree()
 	{
+		// Invalidate outstanding page continuations before disposing the HTTP client.
+		_pageGeneration++;
 		if (_heartbeatTimer != null)
 		{
 			_heartbeatTimer.Timeout -= OnHeartbeatTimeout;
@@ -383,7 +388,7 @@ public partial class Main : Control
 		try
 		{
 			if (_playerTcpClient != null) await LeavePlayerGameAsync();
-			// LogoutAsync ends this token's activity and lets the backend recalculate account-wide presence.
+			// LogoutAsync ends active presence sessions and explicitly sets Offline.
 			if (IsAuthenticated()) await LogoutAsync();
 		}
 		catch { }
@@ -745,6 +750,8 @@ public partial class Main : Control
 
 	private async Task NavigateTo(string pageId, Func<Task> builder)
 	{
+		// Invalidate old asynchronous page work before the new builder starts.
+		_pageGeneration++;
 		_pageBuilder = builder;
 		if (_pageTitle != null)
 		{
@@ -796,9 +803,28 @@ public partial class Main : Control
 
 	private void ClearPage()
 	{
-		if (_pageContainer == null) return;
+		// QueueFree is deferred by Godot. Incrementing the generation makes every
+		// continuation from the previous page stale immediately, before children
+		// are actually freed at the end of the frame.
+		_pageGeneration++;
+		ClearPageContents();
+	}
+
+	private void ClearPageContents()
+	{
+		if (_pageContainer == null || !GodotObject.IsInstanceValid(_pageContainer)) return;
 		foreach (Node child in _pageContainer.GetChildren())
-			child.QueueFree();
+		{
+			if (GodotObject.IsInstanceValid(child) && !child.IsQueuedForDeletion())
+				child.QueueFree();
+		}
+	}
+
+	private bool IsPageGenerationCurrent(long generation)
+	{
+		return generation == _pageGeneration && IsInsideTree() &&
+			_pageContainer != null && GodotObject.IsInstanceValid(_pageContainer) &&
+			!_pageContainer.IsQueuedForDeletion();
 	}
 
 	private void AddSectionHeader(string text)

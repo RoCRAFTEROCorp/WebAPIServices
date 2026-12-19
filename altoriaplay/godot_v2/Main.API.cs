@@ -218,32 +218,79 @@ public partial class Main
 		catch (Exception ex) { return Fail(ex.Message); }
 	}
 
+	private string? ResolveAssetUrl(string? value)
+	{
+		if (string.IsNullOrWhiteSpace(value)) return null;
+		var candidate = value.Trim();
+		if (Uri.TryCreate(candidate, UriKind.Absolute, out var absolute))
+			return absolute.Scheme is "http" or "https" ? absolute.ToString() : null;
+
+		if (!Uri.TryCreate(ApiBase.TrimEnd('/') + "/", UriKind.Absolute, out var baseUri) ||
+			(baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
+			return null;
+		if (!Uri.TryCreate(baseUri, candidate, out var resolved)) return null;
+		return resolved.Scheme is "http" or "https" ? resolved.ToString() : null;
+	}
+
 	private async Task<Texture2D?> DownloadTextureAsync(string url, bool authenticated = true)
 	{
 		try
 		{
-			using var request = new HttpRequestMessage(HttpMethod.Get, url);
+			if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+				(uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+				return null;
+
+			using var request = new HttpRequestMessage(HttpMethod.Get, uri);
 			if (authenticated && !string.IsNullOrEmpty(Token))
 				request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Token);
 
-			using var response = await _http.SendAsync(request);
+			using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
 			if (!response.IsSuccessStatusCode) return null;
 
 			var bytes = await response.Content.ReadAsByteArrayAsync();
 			if (bytes.Length == 0) return null;
 
-			var image = new Image();
-			var ext = url.Split('?')[0].Split('.').LastOrDefault()?.ToLowerInvariant() ?? "";
-			Error err = ext switch
+			// Prefer the server's content type, then the URL extension. This also
+			// handles signed CDN URLs whose query string contains dots or suffixes.
+			var contentType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+			var extension = Path.GetExtension(uri.AbsolutePath).ToLowerInvariant();
+			// A recognized HTTP Content-Type is authoritative. Only fall back to the
+			// URL suffix for storage/CDN responses that use a generic MIME type.
+			var format = contentType switch
 			{
-				"jpg" or "jpeg" => image.LoadJpgFromBuffer(bytes),
+				"image/jpeg" or "image/jpg" => "jpeg",
+				"image/webp" => "webp",
+				"image/png" => "png",
+				_ => extension switch
+				{
+					".jpg" or ".jpeg" => "jpeg",
+					".webp" => "webp",
+					_ => "png"
+				}
+			};
+			var image = new Image();
+			var decodeError = format switch
+			{
+				"jpeg" => image.LoadJpgFromBuffer(bytes),
 				"webp" => image.LoadWebpFromBuffer(bytes),
 				_ => image.LoadPngFromBuffer(bytes)
 			};
-			if (err != Error.Ok) return null;
+
+			if (decodeError != Error.Ok) return null;
 			return ImageTexture.CreateFromImage(image);
 		}
-		catch { return null; }
+		catch (ObjectDisposedException)
+		{
+			// The application or HTTP client may be shutting down while a download
+			// is in flight. A stale image is simply ignored, never surfaced to UI.
+			return null;
+		}
+		catch (OperationCanceledException) { return null; }
+		catch (Exception ex)
+		{
+			GD.PushWarning($"[AltoriaPlay] Image download failed: {ex.Message}");
+			return null;
+		}
 	}
 
 	private async Task<TextureRect> CreateImageBoxAsync(string? url, int size = 80)
@@ -255,14 +302,23 @@ public partial class Main
 			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered
 		};
 
-		if (!string.IsNullOrEmpty(url))
-		{
-			var fullUrl = url.StartsWith("http") ? url : ApiBase.TrimEnd('/') + url;
-			var tex = await DownloadTextureAsync(fullUrl, false);
-			if (tex != null) rect.Texture = tex;
-		}
-
+		var fullUrl = ResolveAssetUrl(url);
+		if (fullUrl != null)
+			rect.Texture = await DownloadTextureAsync(fullUrl, false);
 		return rect;
+	}
+
+	private async Task AddImageBoxAsync(Control parent, string? url, int size, long pageGeneration, bool expandHorizontal = false)
+	{
+		var imageBox = await CreateImageBoxAsync(url, size);
+		if (!IsPageGenerationCurrent(pageGeneration) ||
+			!GodotObject.IsInstanceValid(parent) || parent.IsQueuedForDeletion())
+		{
+			if (GodotObject.IsInstanceValid(imageBox)) imageBox.QueueFree();
+			return;
+		}
+		if (expandHorizontal) imageBox.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+		parent.AddChild(imageBox);
 	}
 
 	// =================================================================
@@ -355,48 +411,25 @@ public partial class Main
 
 	public async Task LogoutAsync()
 	{
-		if (!IsAuthenticated())
-			return;
-
-		// End local Studio/Game activity first. The backend logout endpoint is
-		// authoritative: it revokes this token, removes any remaining activity
-		// sessions for it, and recalculates account-wide presence.
+		// End studio/game sessions first, then explicitly set the account Offline.
+		// Offline is 0 and is intentionally not part of presence_codes in config.json.
 		await EndPresenceAsync();
-
-		var logout = await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
-		if (!logout.Ok)
+		if (IsAuthenticated())
 		{
-			NotificationReceived?.Invoke(
-				$"Logout failed (HTTP {logout.StatusCode}): {logout.Error}");
-			return; // Preserve the local token so the user can retry.
-		}
-
-		var data = logout.Data;
-		if (data.ValueKind != JsonValueKind.Object ||
-			!data.TryGetProperty("logged_out", out var loggedOut) ||
-			loggedOut.ValueKind != JsonValueKind.True)
-		{
-			NotificationReceived?.Invoke(
-				"Logout response did not confirm logged_out=true. The local session was kept.");
-			return;
-		}
-
-		// Presence is account-wide. Another device may keep it Online/Studio/Game.
-		var serverPresence = Int(data, "presence", 0);
-		if (serverPresence < 0 || serverPresence > 3)
-		{
-			NotificationReceived?.Invoke(
-				$"Logout completed, but the server returned an invalid presence value ({serverPresence}).");
-			serverPresence = 0;
+			var offline = await SetPresenceAsync(0);
+			if (!offline.Ok)
+				NotificationReceived?.Invoke("Could not set presence Offline before logout: " + offline.Error);
+			await PostJsonAsync($"{ApiRoot}/auth/logout", new { });
 		}
 
 		Token = "";
 		User = default;
 		SaveSettings();
-		PresenceStatus = serverPresence;
-		PresenceChanged?.Invoke(PresenceStatus);
+		PresenceStatus = 0;
+		PresenceChanged?.Invoke(0);
 		AuthChanged?.Invoke(false);
 	}
+
 	public Task<ApiResult> GetMeAsync() => GetAsync($"{ApiRoot}/auth/me");
 
 	private void CacheAuthenticatedUser(JsonElement data)
