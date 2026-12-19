@@ -295,11 +295,9 @@ public partial class Main
 	private async Task BuildFriendsPage()
 	{
 		ClearPage();
-		var pageGeneration = _pageGeneration;
 		AddSectionHeader("Amigos");
 
 		var result = await ListFriendsAsync();
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!result.Ok)
 		{
 			AddError("No se pudieron cargar los amigos: " + result.Error);
@@ -327,12 +325,19 @@ public partial class Main
 				};
 
 				AddCard(username, statusText,
-					("Ver perfil", async () => await ShowPublicProfileAsync(userId)),
-					("💬 Enviar DM", async () =>
+					("Ver perfil", async () =>
 					{
-						var dm = await OpenDirectMessageAsync(userId);
-						if (dm.Ok) Toast("Chat DM abierto");
-						else Toast("Error: " + dm.Error, true);
+						var r = await GetUserProfileAsync(userId);
+						if (!r.Ok) { Toast("Error: " + r.Error, true); return; }
+						await RenderProfileDetailsAsync(r.Data, false);
+						AddCard("Contacto", "Inicia una conversación privada con este amigo.",
+							("💬 Enviar DM", async () =>
+							{
+								var dm = await OpenDirectMessageAsync(userId);
+								if (dm.Ok) Toast("Chat DM abierto");
+								else Toast("Error: " + dm.Error, true);
+							}));
+						AddBackButton();
 					}),
 					("Eliminar amigo", async () =>
 					{
@@ -350,7 +355,6 @@ public partial class Main
 
 		AddSectionHeader("Solicitudes de amistad");
 		var requestsResult = await GetFriendRequestsAsync();
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!requestsResult.Ok)
 		{
 			AddError("No se pudieron cargar las solicitudes: " + requestsResult.Error);
@@ -765,17 +769,20 @@ public partial class Main
 	private async Task BuildInventoryPageFiltered(string categoryFilter)
 	{
 		ClearPage();
-		var pageGeneration = _pageGeneration;
 		AddSectionHeader("Inventario");
 		AddInfoRow("Tu inventario", "Consulta y administra tus artículos. También puedes abrir el inventario público de otro usuario si su privacidad lo permite.");
-		var otherUserInput = new LineEdit { PlaceholderText = "Nombre de usuario o ID de otro usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
-		_pageContainer?.AddChild(otherUserInput);
+		var otherUserIdInput = new LineEdit { PlaceholderText = "ID de otro usuario", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+		_pageContainer?.AddChild(otherUserIdInput);
 		var otherInventoryButton = new Button { Text = "Ver inventario de otro usuario" };
-		otherInventoryButton.Pressed += async () => await OpenUserInventoryLookupAsync(otherUserInput.Text.Trim());
+		otherInventoryButton.Pressed += async () =>
+		{
+			if (!long.TryParse(otherUserIdInput.Text.Trim(), out var targetId) || targetId <= 0)
+			{ Toast("Introduce un ID de usuario válido.", true); return; }
+			await BuildUserInventoryPage(targetId, "Usuario " + targetId);
+		};
 		_pageContainer?.AddChild(otherInventoryButton);
 
 		var categoriesResult = await GetInventoryCategoriesAsync();
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (categoriesResult.Ok)
 		{
 			AddSectionHeader("Categorías de inventario");
@@ -797,13 +804,11 @@ public partial class Main
 		if (userId == 0)
 		{
 			var me = await GetMeAsync();
-			if (!IsPageGenerationCurrent(pageGeneration)) return;
 			if (me.Ok) userId = Long(me.Data, "id", Long(me.Data, "user_id", 0));
 		}
 		if (userId == 0) { AddError("No se pudo determinar el ID del usuario."); return; }
 
 		var result = await GetUserInventoryAsync(userId, categoryFilter);
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!result.Ok)
 		{
 			AddError("No se pudo cargar el inventario: " + result.Error);
@@ -1087,11 +1092,9 @@ public partial class Main
 	private async Task ShowGroupDetailAsync(long groupId)
 	{
 		ClearPage();
-		var pageGeneration = _pageGeneration;
 		AddSectionHeader("Ficha del grupo");
 
 		var resp = await GetGroupAsync(groupId);
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!resp.Ok) { AddError("No se pudo cargar el grupo: " + resp.Error); return; }
 
 		var g = resp.Data;
@@ -1111,8 +1114,7 @@ public partial class Main
 		header.AddThemeConstantOverride("separation", 16);
 		_pageContainer.AddChild(header);
 
-		await AddImageBoxAsync(header, iconUrl, 100, pageGeneration);
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
+		header.AddChild(await CreateImageBoxAsync(iconUrl, 100));
 
 		var headerText = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
 		headerText.AddThemeConstantOverride("separation", 4);
@@ -1133,8 +1135,9 @@ public partial class Main
 		// Cover (si existe)
 		if (!string.IsNullOrEmpty(coverUrl))
 		{
-			await AddImageBoxAsync(_pageContainer, coverUrl, 160, pageGeneration, expandHorizontal: true);
-			if (!IsPageGenerationCurrent(pageGeneration)) return;
+			var coverBox = await CreateImageBoxAsync(coverUrl, 160);
+			coverBox.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+			_pageContainer.AddChild(coverBox);
 		}
 
 		if (!string.IsNullOrEmpty(desc))
@@ -1187,82 +1190,6 @@ public partial class Main
 		parent.AddChild(btn);
 	}
 
-	private long CurrentChatUserId() => Long(User, "id", Long(User, "user_id", 0));
-
-	private string CurrentChatUsername()
-	{
-		var username = Str(User, "username", "").Trim();
-		return string.IsNullOrWhiteSpace(username) ? "Tú" : username;
-	}
-
-	private static string ChatMemberUsername(JsonElement member)
-	{
-		return Str(member, "username", Str(member, "user_name", "")).Trim();
-	}
-
-	private string ResolveChatTitle(JsonElement chat, long chatId)
-	{
-		var kind = Str(chat, "kind", Str(chat, "type", "")).Trim().ToLowerInvariant();
-		var configuredName = Str(chat, "name", Str(chat, "title", "")).Trim();
-		if (kind is "dm" or "direct" or "direct_message")
-		{
-			var members = FindArray(chat, "members", "participants", "users");
-			if (members.ValueKind == JsonValueKind.Array)
-			{
-				var currentUserId = CurrentChatUserId();
-				foreach (var member in members.EnumerateArray())
-				{
-					var memberId = Long(member, "user_id", Long(member, "id", 0));
-					if (memberId > 0 && memberId != currentUserId)
-					{
-						var username = ChatMemberUsername(member);
-						if (!string.IsNullOrWhiteSpace(username)) return username;
-					}
-				}
-			}
-			return string.IsNullOrWhiteSpace(configuredName) ? $"Chat directo #{chatId}" : configuredName;
-		}
-
-		if (!string.IsNullOrWhiteSpace(configuredName)) return configuredName;
-		return kind == "group" ? $"Chat grupal #{chatId}" : $"Chat #{chatId}";
-	}
-
-	private string ResolveChatMessageSender(JsonElement message, JsonElement chat)
-	{
-		var username = Str(message, "sender_username",
-			Str(message, "sender_name", Str(message, "username", ""))).Trim();
-		if (!string.IsNullOrWhiteSpace(username)) return username;
-
-		if (message.TryGetProperty("sender", out var senderObject) && senderObject.ValueKind == JsonValueKind.Object)
-		{
-			username = Str(senderObject, "username", Str(senderObject, "name", "")).Trim();
-			if (!string.IsNullOrWhiteSpace(username)) return username;
-		}
-		var legacySender = Str(message, "sender", Str(message, "from", "")).Trim();
-		if (!string.IsNullOrWhiteSpace(legacySender) && legacySender != "?") return legacySender;
-
-		var senderId = Long(message, "sender_id", Long(message, "user_id", Long(message, "from_user_id", 0)));
-		if (senderId > 0)
-		{
-			if (senderId == CurrentChatUserId()) return CurrentChatUsername();
-			var members = FindArray(chat, "members", "participants", "users");
-			if (members.ValueKind == JsonValueKind.Array)
-			{
-				foreach (var member in members.EnumerateArray())
-				{
-					var memberId = Long(member, "user_id", Long(member, "id", 0));
-					if (memberId == senderId)
-					{
-						username = ChatMemberUsername(member);
-						if (!string.IsNullOrWhiteSpace(username)) return username;
-					}
-				}
-			}
-			return $"Usuario #{senderId}";
-		}
-		return "Usuario desconocido";
-	}
-
 	private async Task BuildChatsPage()
 	{
 		ClearPage();
@@ -1277,10 +1204,9 @@ public partial class Main
 				foreach (var chat in arr.EnumerateArray())
 				{
 					var id = Long(chat, "id", 0);
-					var name = ResolveChatTitle(chat, id);
-					var kind = Str(chat, "kind", Str(chat, "type", "chat")).Trim().ToLowerInvariant();
-					var kindLabel = kind is "dm" or "direct" or "direct_message" ? "DM" : kind == "group" ? "Grupal" : kind;
-					AddCard($"{name} ({kindLabel})", null,
+					var name = Str(chat, "name", Str(chat, "title", "Chat #" + id));
+					var kind = Str(chat, "type", Str(chat, "kind", "?"));
+					AddCard($"{name} ({kind})", null,
 						("Abrir", async () =>
 						{
 							var r = await GetChatMessagesAsync(id);
@@ -1293,7 +1219,7 @@ public partial class Main
 								foreach (var msg in msgs.EnumerateArray())
 								{
 									var body = Str(msg, "body", Str(msg, "message", ""));
-									var sender = ResolveChatMessageSender(msg, chat);
+									var sender = Str(msg, "sender", Str(msg, "from", "?"));
 									AddCard(sender, body);
 								}
 							}
@@ -1305,14 +1231,9 @@ public partial class Main
 							var sendBtn = new Button { Text = "Enviar" };
 							sendBtn.Pressed += async () =>
 							{
-								var text = msgInput.Text.Trim();
-								if (string.IsNullOrWhiteSpace(text)) return;
-								var sr = await SendChatMessageAsync(id, text);
-								if (sr.Ok)
-								{
-									msgInput.Text = "";
-									Toast("Mensaje enviado");
-								}
+								if (string.IsNullOrWhiteSpace(msgInput.Text)) return;
+								var sr = await SendChatMessageAsync(id, msgInput.Text);
+								if (sr.Ok) Toast("Mensaje enviado");
 								else Toast("Error: " + sr.Error, true);
 							};
 							_pageContainer.AddChild(sendBtn);
@@ -1823,11 +1744,9 @@ public partial class Main
 	private async Task BuildGroupSettingsPage(long groupId)
 	{
 		ClearPage();
-		var pageGeneration = _pageGeneration;
 		AddSectionHeader("⚙️ Configuración del grupo");
 
 		var groupResp = await GetGroupAsync(groupId);
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
 		if (!groupResp.Ok)
 		{
 			AddError("No se pudo cargar el grupo: " + groupResp.Error);
@@ -1848,10 +1767,8 @@ public partial class Main
 		previewRow.AddThemeConstantOverride("separation", 16);
 		_pageContainer.AddChild(previewRow);
 
-		await AddImageBoxAsync(previewRow, currentIconUrl, 80, pageGeneration);
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
-		await AddImageBoxAsync(previewRow, currentCoverUrl, 80, pageGeneration);
-		if (!IsPageGenerationCurrent(pageGeneration)) return;
+		previewRow.AddChild(await CreateImageBoxAsync(currentIconUrl, 80));
+		previewRow.AddChild(await CreateImageBoxAsync(currentCoverUrl, 80));
 
 		_pageContainer.AddChild(new Label { Text = "Nombre:" });
 		var nameInput = new LineEdit { Text = currentName, SizeFlagsHorizontal = SizeFlags.ExpandFill };
