@@ -249,6 +249,16 @@ func validateBinaryAssets(doc *ATDocument, tail []byte) error {
 				expectedStride = 24
 			case "P3N3UV2F32":
 				expectedStride = 32
+			case "P3UV2F32":
+				expectedStride = 20
+			case "P3C4F32":
+				expectedStride = 28
+			case "P3N3C4F32":
+				expectedStride = 40
+			case "P3UV2C4F32":
+				expectedStride = 36
+			case "P3N3UV2C4F32":
+				expectedStride = 48
 			}
 			indexSize := uint64(0)
 			if asset.IndexFormat == "U16" {
@@ -376,7 +386,199 @@ func validateModelDocument(doc *ATDocument, formatName string) error {
 	if err := validateAssetManifest(doc.Assets, nil, formatName); err != nil {
 		return err
 	}
-	return validateBinaryAssets(doc, nil)
+	if err := validateBinaryAssets(doc, nil); err != nil {
+		return err
+	}
+	if err := validateEmbeddedMeshAssets(doc.Assets, formatName); err != nil {
+		return err
+	}
+	return validateEmbeddedMeshReferences(doc.Instances, doc.Assets, formatName)
+}
+
+// validateEmbeddedMeshReferences ensures mesh_asset_ids in the scene graph
+// resolve to an actual embedded mesh asset. Without this cross-reference check
+// a model could pass API validation and then fail during Godot scene building.
+func validateEmbeddedMeshReferences(instances []Instance, assets []Asset, formatName string) error {
+	meshIDs := make(map[string]struct{}, len(assets))
+	for _, asset := range assets {
+		if strings.EqualFold(asset.Kind, "mesh") && strings.TrimSpace(asset.ID) != "" {
+			meshIDs[asset.ID] = struct{}{}
+		}
+	}
+	for _, instance := range instances {
+		if len(instance.Properties) == 0 {
+			continue
+		}
+		var references []string
+		if raw, ok := instance.Properties["mesh_asset_ids"]; ok {
+			switch values := raw.(type) {
+			case []any:
+				for _, value := range values {
+					if id, ok := value.(string); ok && strings.TrimSpace(id) != "" {
+						references = append(references, id)
+					}
+				}
+			case []string:
+				references = append(references, values...)
+			case string:
+				if strings.TrimSpace(values) != "" {
+					references = append(references, values)
+				}
+			}
+		}
+		for _, key := range []string{"mesh_asset_id", "asset_id"} {
+			if id, ok := instance.Properties[key].(string); ok && strings.TrimSpace(id) != "" {
+				references = append(references, id)
+			}
+		}
+		for _, id := range references {
+			if _, ok := meshIDs[id]; !ok {
+				return fmt.Errorf("%s instance %q references missing mesh asset %q", formatName, instance.Name, id)
+			}
+		}
+	}
+	return nil
+}
+
+type atmsTextureRef struct {
+	MIMEType string `json:"mime_type"`
+	Offset   uint64 `json:"offset"`
+	Length   uint64 `json:"length"`
+}
+
+type atmsMaterial struct {
+	BaseColor   []float64 `json:"base_color"`
+	Emissive    []float64 `json:"emissive"`
+	Metallic    float64   `json:"metallic"`
+	Roughness   float64   `json:"roughness"`
+	NormalScale float64   `json:"normal_scale"`
+	AlphaCutoff float64   `json:"alpha_cutoff"`
+	AlphaMode   string    `json:"alpha_mode"`
+}
+
+type atmsMetadata struct {
+	Format       string                    `json:"format"`
+	Version      uint32                    `json:"version"`
+	VertexFormat string                    `json:"vertex_format"`
+	VertexStride uint32                    `json:"vertex_stride"`
+	VertexCount  uint32                    `json:"vertex_count"`
+	Material     atmsMaterial              `json:"material"`
+	Textures     map[string]atmsTextureRef `json:"textures"`
+}
+
+// validateEmbeddedMeshAssets validates the ATMS v1 payload emitted by the Godot
+// Studio model exporter. This prevents a model from being accepted by the API
+// when its embedded mesh can never be reconstructed by the Player importer.
+func validateEmbeddedMeshAssets(assets []Asset, formatName string) error {
+	for _, asset := range assets {
+		if !strings.EqualFold(asset.Kind, "mesh") || asset.MIMEType != "application/vnd.altoria.mesh" {
+			continue
+		}
+		if asset.DataB64 == "" {
+			return fmt.Errorf("%s embedded mesh %q is missing data_b64", formatName, asset.ID)
+		}
+		data, err := base64.StdEncoding.DecodeString(asset.DataB64)
+		if err != nil {
+			return fmt.Errorf("%s embedded mesh %q contains invalid Base64", formatName, asset.ID)
+		}
+		if err := validateATMS(data); err != nil {
+			return fmt.Errorf("%s embedded mesh %q: %w", formatName, asset.ID, err)
+		}
+	}
+	return nil
+}
+
+func validateATMS(raw []byte) error {
+	const headerSize = 12
+	if len(raw) < headerSize || len(raw) > MaxAssetBytes || string(raw[:4]) != "ATMS" {
+		return errors.New("invalid ATMS signature or size")
+	}
+	if binary.LittleEndian.Uint32(raw[4:8]) != 1 {
+		return errors.New("unsupported ATMS version")
+	}
+	metadataLength := uint64(binary.LittleEndian.Uint32(raw[8:12]))
+	if metadataLength < 2 || metadataLength > uint64(len(raw)-headerSize) {
+		return errors.New("invalid ATMS metadata length")
+	}
+	var metadata atmsMetadata
+	if err := json.Unmarshal(raw[headerSize:headerSize+int(metadataLength)], &metadata); err != nil {
+		return fmt.Errorf("invalid ATMS metadata: %w", err)
+	}
+	if metadata.Format != "ATMS" || metadata.Version != 1 {
+		return errors.New("ATMS metadata format/version mismatch")
+	}
+	expectedStride := uint32(0)
+	switch metadata.VertexFormat {
+	case "P3F32":
+		expectedStride = 12
+	case "P3N3F32":
+		expectedStride = 24
+	case "P3UV2F32":
+		expectedStride = 20
+	case "P3N3UV2F32":
+		expectedStride = 32
+	case "P3C4F32":
+		expectedStride = 28
+	case "P3N3C4F32":
+		expectedStride = 40
+	case "P3UV2C4F32":
+		expectedStride = 36
+	case "P3N3UV2C4F32":
+		expectedStride = 48
+	}
+	if expectedStride == 0 || metadata.VertexStride != expectedStride || metadata.VertexCount < 3 || metadata.VertexCount > 6_000_000 || metadata.VertexCount%3 != 0 {
+		return errors.New("unsupported ATMS vertex layout or count")
+	}
+	tailStart := uint64(headerSize) + metadataLength
+	vertexLength := uint64(metadata.VertexCount) * uint64(metadata.VertexStride)
+	if !rangeWithin(0, vertexLength, uint64(len(raw))-tailStart) {
+		return errors.New("ATMS vertex buffer is truncated")
+	}
+	tail := raw[tailStart:]
+	componentCount := uint32(metadata.VertexStride / 4)
+	for component := uint64(0); component < uint64(metadata.VertexCount)*uint64(componentCount); component++ {
+		offset := component * 4
+		value := math.Float32frombits(binary.LittleEndian.Uint32(tail[offset : offset+4]))
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) || math.Abs(float64(value)) > 1e7 {
+			return errors.New("ATMS contains a non-finite or out-of-range vertex component")
+		}
+	}
+	if len(metadata.Material.BaseColor) != 4 || len(metadata.Material.Emissive) != 3 {
+		return errors.New("ATMS material is missing base_color or emissive channels")
+	}
+	for _, channel := range append(append([]float64{}, metadata.Material.BaseColor...), metadata.Material.Emissive...) {
+		if !finiteRange(channel, 0, 1) {
+			return errors.New("ATMS material channels must be finite and normalized")
+		}
+	}
+	if !finiteRange(metadata.Material.Metallic, 0, 1) || !finiteRange(metadata.Material.Roughness, 0.04, 1) || !finiteRange(metadata.Material.NormalScale, 0, 8) || !finiteRange(metadata.Material.AlphaCutoff, 0, 1) || (metadata.Material.AlphaMode != "OPAQUE" && metadata.Material.AlphaMode != "MASK" && metadata.Material.AlphaMode != "BLEND") {
+		return errors.New("ATMS material has invalid PBR parameters")
+	}
+	if len(metadata.Textures) > 5 {
+		return errors.New("ATMS contains too many texture slots")
+	}
+	for slot, texture := range metadata.Textures {
+		if slot != "baseColor" && slot != "metallicRoughness" && slot != "normal" && slot != "emissive" && slot != "occlusion" {
+			return fmt.Errorf("ATMS contains unsupported texture slot %q", slot)
+		}
+		if texture.Length == 0 || !rangeWithin(texture.Offset, texture.Length, uint64(len(tail))) {
+			return fmt.Errorf("ATMS texture %q has an invalid binary range", slot)
+		}
+		image := tail[texture.Offset : texture.Offset+texture.Length]
+		valid := false
+		switch texture.MIMEType {
+		case "image/png":
+			valid = len(image) >= 8 && bytes.Equal(image[:8], []byte{137, 80, 78, 71, 13, 10, 26, 10})
+		case "image/jpeg":
+			valid = len(image) >= 3 && image[0] == 0xff && image[1] == 0xd8 && image[2] == 0xff
+		case "image/webp":
+			valid = len(image) >= 12 && string(image[:4]) == "RIFF" && string(image[8:12]) == "WEBP"
+		}
+		if !valid {
+			return fmt.Errorf("ATMS texture %q has unsupported MIME or invalid image data", slot)
+		}
+	}
+	return nil
 }
 
 func validateAssetManifest(assets []Asset, binaryTail []byte, formatName string) error {

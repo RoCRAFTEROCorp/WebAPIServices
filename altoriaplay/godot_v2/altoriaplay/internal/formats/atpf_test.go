@@ -1,9 +1,11 @@
 package formats
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -219,5 +221,149 @@ func TestATPMAndATXMValidationRejectMalformedInstanceData(t *testing.T) {
 	}
 	if err := ValidateATXM(atxm); err == nil {
 		t.Fatal("ATXM validator accepted an invalid transform")
+	}
+}
+
+func TestValidateATPFRejectsOutOfRangeBinaryAsset(t *testing.T) {
+	doc := &ATDocument{Name: "asset manifest", Instances: []Instance{}, Assets: []Asset{{Kind: "texture", ID: "texture-1", Offset: 3, Length: 4}}}
+	raw, err := EncodeATPF(doc, []byte{1, 2, 3, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(raw); err == nil {
+		t.Fatal("ATPF accepted an asset range outside its binary tail")
+	}
+}
+
+func TestATPFValidatesStudioBinaryMeshManifest(t *testing.T) {
+	identity := []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+	tail := make([]byte, 42) // 3 P3F32 vertices followed by 3 U16 indices.
+	tail[36], tail[38], tail[40] = 0, 1, 2
+	doc := &ATDocument{
+		Name: "binary mesh place", EngineVersion: "altoria-1.0",
+		Instances:    []Instance{{ID: "meshpart-1", Class: "MeshPart", Name: "Triangle", Transform: identity}},
+		BinaryAssets: []BinaryAssetRef{{ID: "mesh-1", Kind: "mesh", InstanceID: "meshpart-1", VertexFormat: "P3F32", IndexFormat: "U16", VertexOffset: 0, VertexLength: 36, IndexOffset: 36, IndexLength: 6, VertexCount: 3, VertexStride: 12, IndexCount: 3, BaseColor: [4]float64{1, 1, 1, 1}, AttachmentRotation: [4]float64{0, 0, 0, 1}, AttachmentScale: [3]float64{1, 1, 1}, Roughness: 1, AlphaCutoff: 0.5, NormalScale: 1, OcclusionStrength: 1, AlphaMode: "OPAQUE"}},
+	}
+	raw, err := EncodeATPF(doc, tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(raw); err != nil {
+		t.Fatalf("valid binary mesh manifest rejected: %v", err)
+	}
+
+	badTail := append([]byte(nil), tail...)
+	badTail[40] = 3
+	bad, err := EncodeATPF(doc, badTail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(bad); err == nil {
+		t.Fatal("ATPF accepted an index outside the mesh vertex range")
+	}
+}
+
+func TestATPFAllowsOmittedIdentityTransform(t *testing.T) {
+	raw := []byte(`{"name":"identity default","engine_version":"altoria-1.0","instances":[{"id":"root","class":"Folder","name":"Root"}]}`)
+	var payload bytes.Buffer
+	payload.WriteString(MagicATPF)
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(FormatVer))
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(len(raw)))
+	payload.Write(raw)
+	if err := ValidateATPF(payload.Bytes()); err != nil {
+		t.Fatalf("ATPF should default an omitted transform to identity: %v", err)
+	}
+}
+
+func TestATPFValidatesExtendedVertexLayouts(t *testing.T) {
+	identity := []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+	cases := []struct {
+		format string
+		stride uint32
+	}{
+		{"P3F32", 12}, {"P3N3F32", 24}, {"P3N3UV2F32", 32}, {"P3UV2F32", 20},
+		{"P3C4F32", 28}, {"P3N3C4F32", 40}, {"P3UV2C4F32", 36}, {"P3N3UV2C4F32", 48},
+	}
+	for _, tc := range cases {
+		t.Run(tc.format, func(t *testing.T) {
+			vertexLength := uint64(3 * tc.stride)
+			tail := make([]byte, vertexLength+6)
+			binary.LittleEndian.PutUint16(tail[vertexLength:], 0)
+			binary.LittleEndian.PutUint16(tail[vertexLength+2:], 1)
+			binary.LittleEndian.PutUint16(tail[vertexLength+4:], 2)
+			doc := &ATDocument{
+				Name: "extended mesh", EngineVersion: "altoria-1.0",
+				Instances:    []Instance{{ID: "meshpart-1", Class: "MeshPart", Name: "Triangle", Transform: identity}},
+				BinaryAssets: []BinaryAssetRef{{ID: "mesh-1", Kind: "mesh", InstanceID: "meshpart-1", VertexFormat: tc.format, IndexFormat: "U16", VertexOffset: 0, VertexLength: vertexLength, IndexOffset: vertexLength, IndexLength: 6, VertexCount: 3, VertexStride: tc.stride, IndexCount: 3, BaseColor: [4]float64{1, 1, 1, 1}, AttachmentRotation: [4]float64{0, 0, 0, 1}, AttachmentScale: [3]float64{1, 1, 1}, Roughness: 1, AlphaCutoff: 0.5, NormalScale: 1, OcclusionStrength: 1, AlphaMode: "OPAQUE"}},
+			}
+			raw, err := EncodeATPF(doc, tail)
+			if err != nil {
+				t.Fatalf("EncodeATPF: %v", err)
+			}
+			if err := ValidateATPF(raw); err != nil {
+				t.Fatalf("valid %s mesh rejected: %v", tc.format, err)
+			}
+		})
+	}
+}
+
+func TestATPMValidatesEmbeddedATMSMeshAssets(t *testing.T) {
+	metadata := []byte(`{"format":"ATMS","version":1,"vertex_format":"P3F32","vertex_stride":12,"vertex_count":3,"material":{"base_color":[1,1,1,1],"emissive":[0,0,0],"metallic":0,"roughness":0.78,"normal_scale":1,"alpha_cutoff":0.5,"alpha_mode":"OPAQUE"},"textures":{}}`)
+	tail := make([]byte, 36)
+	for i, value := range []float32{0, 0, 0, 1, 0, 0, 0, 1, 0} {
+		binary.LittleEndian.PutUint32(tail[i*4:], math.Float32bits(value))
+	}
+	mesh := make([]byte, 12+len(metadata)+len(tail))
+	copy(mesh[:4], "ATMS")
+	binary.LittleEndian.PutUint32(mesh[4:8], 1)
+	binary.LittleEndian.PutUint32(mesh[8:12], uint32(len(metadata)))
+	copy(mesh[12:], metadata)
+	copy(mesh[12+len(metadata):], tail)
+
+	doc := &ATDocument{
+		Name: "embedded model", EngineVersion: "4.8",
+		Instances: []Instance{{ID: "meshpart-1", Class: "MeshPart", Name: "Triangle", Transform: []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}},
+		Assets:    []Asset{{Kind: "mesh", ID: "mesh-1", MIMEType: "application/vnd.altoria.mesh", DataB64: base64.StdEncoding.EncodeToString(mesh)}},
+	}
+	raw, err := EncodeATPM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPM(raw); err != nil {
+		t.Fatalf("valid embedded ATMS mesh rejected: %v", err)
+	}
+
+	badMesh := append([]byte(nil), mesh...)
+	badMetadata := []byte(`{"format":"ATMS","version":1,"vertex_format":"P3F32","vertex_stride":12,"vertex_count":6,"material":{"base_color":[1,1,1,1],"emissive":[0,0,0],"metallic":0,"roughness":0.78,"normal_scale":1,"alpha_cutoff":0.5,"alpha_mode":"OPAQUE"},"textures":{}}`)
+	badMesh = make([]byte, 12+len(badMetadata)+len(tail))
+	copy(badMesh[:4], "ATMS")
+	binary.LittleEndian.PutUint32(badMesh[4:8], 1)
+	binary.LittleEndian.PutUint32(badMesh[8:12], uint32(len(badMetadata)))
+	copy(badMesh[12:], badMetadata)
+	copy(badMesh[12+len(badMetadata):], tail)
+	doc.Assets[0].DataB64 = base64.StdEncoding.EncodeToString(badMesh)
+	badRaw, err := EncodeATPM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPM(badRaw); err == nil {
+		t.Fatal("ATPM accepted an embedded ATMS payload with a truncated vertex buffer")
+	}
+}
+
+func TestATPMRejectsMissingEmbeddedMeshReference(t *testing.T) {
+	doc := &ATDocument{
+		Name: "dangling mesh reference", EngineVersion: "4.8",
+		Instances: []Instance{{
+			ID: "part-1", Class: "MeshPart", Name: "BrokenPart",
+			Properties: map[string]any{"mesh_asset_ids": []any{"not-present"}},
+		}},
+	}
+	raw, err := EncodeATPM(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPM(raw); err == nil {
+		t.Fatal("ATPM accepted an instance referencing a missing mesh asset")
 	}
 }
