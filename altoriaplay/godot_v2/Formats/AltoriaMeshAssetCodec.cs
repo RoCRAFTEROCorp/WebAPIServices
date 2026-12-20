@@ -18,21 +18,13 @@ public static class AltoriaMeshAssetCodec
     private const int HeaderSize = 12;
     private const int MaxAssetBytes = AltoriaFormatDecoder.MaxModelBytes;
 
-    /// <summary>
-    /// Checks the primitive type using the API available on the concrete Godot mesh type.
-    /// SurfaceGetPrimitiveType is exposed by ArrayMesh, not by the Mesh base class.
-    /// Godot's built-in PrimitiveMesh resources generate triangle surfaces, except PointMesh.
-    /// Unknown custom Mesh implementations are rejected rather than guessed.
-    /// </summary>
     public static bool IsTriangleSurface(Mesh mesh, int surfaceIndex)
     {
         if (mesh == null) throw new ArgumentNullException(nameof(mesh));
         if (surfaceIndex < 0 || surfaceIndex >= mesh.GetSurfaceCount())
             throw new ArgumentOutOfRangeException(nameof(surfaceIndex));
-
         if (mesh is ArrayMesh arrayMesh)
             return arrayMesh.SurfaceGetPrimitiveType(surfaceIndex) == Mesh.PrimitiveType.Triangles;
-
         if (mesh is PointMesh) return false;
         return mesh is PrimitiveMesh;
     }
@@ -112,7 +104,7 @@ public static class AltoriaMeshAssetCodec
         AddTexture("metallicRoughness", material.MetallicTexture ?? material.RoughnessTexture, textures, writer, tail);
         AddTexture("normal", material.NormalTexture, textures, writer, tail);
         AddTexture("emissive", material.EmissionTexture, textures, writer, tail);
-        AddTexture("occlusion", material.AOTexture, textures, writer, tail);
+        AddTexture("occlusion", material.Get("ao_texture").AsGodotObject() as Texture2D, textures, writer, tail);
 
         var metadata = new Dictionary<string, object?>
         {

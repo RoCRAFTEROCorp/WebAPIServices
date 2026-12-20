@@ -7,7 +7,6 @@ using System.Linq;
 using System.Text.Json;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
-using AltoriaPlay.Formats;
 using File = System.IO.File;
 
 namespace AltoriaPlay;
@@ -426,26 +425,6 @@ public partial class Main
 		_pageContainer.AddChild(upload);
 	}
 
-	private static bool GltfHasExternalDependencies(byte[] raw)
-	{
-		try
-		{
-			using var document = JsonDocument.Parse(raw);
-			foreach (var section in new[] { "buffers", "images" })
-			{
-				if (!document.RootElement.TryGetProperty(section, out var items) || items.ValueKind != JsonValueKind.Array) continue;
-				foreach (var item in items.EnumerateArray())
-				{
-					if (!item.TryGetProperty("uri", out var uriElement) || uriElement.ValueKind != JsonValueKind.String) continue;
-					var uri = uriElement.GetString() ?? string.Empty;
-					if (!uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return true;
-				}
-			}
-		}
-		catch { return true; }
-		return false;
-	}
-
 	private async Task<ApiResult> UploadDevelopmentAssetInChunksAsync(
 		string filePath, string name, string description, string assetType, string format,
 		string visibility, long existingAssetId = 0, Action<string>? reportProgress = null)
@@ -458,36 +437,6 @@ public partial class Main
 			if (bytes.Length == 0) return new ApiResult { Ok = false, Error = "El archivo está vacío." };
 			if (bytes.Length > 50 * 1024 * 1024)
 				return new ApiResult { Ok = false, Error = "El backend limita el tamaño máximo documentado a 50 MiB para assets." };
-
-			// Validate 3D uploads through the same importer used by Player, avatar previews and the 3D editor.
-			// A standalone .gltf may reference sibling .bin / image files, while the platform stores one blob
-			// per uploaded asset. Pack it to a self-contained GLB before upload so Player can resolve it later.
-			if (format == "gltf" && existingAssetId == 0)
-			{
-				var validationScene = AltoriaAssetImportService.ImportFile(filePath);
-				var cache = new AltoriaAssetResolver();
-				var packedPath = cache.CreateCachePath("studio-upload.glb");
-				try
-				{
-					AltoriaGLBImporter.ExportFile(validationScene, packedPath);
-					bytes = await File.ReadAllBytesAsync(packedPath);
-					format = "glb";
-					if (bytes.Length == 0 || bytes.Length > 50 * 1024 * 1024)
-						return new ApiResult { Ok = false, Error = "El glTF empaquetado como GLB supera el límite de 50 MiB o está vacío." };
-				}
-				finally
-				{
-					validationScene.Free();
-					try { File.Delete(packedPath); } catch { }
-				}
-			}
-			else if (format is "glb" or "gltf" or "atpf" or "atpm" or "atml" or "atxm")
-			{
-				if (format == "gltf" && existingAssetId > 0 && GltfHasExternalDependencies(bytes))
-					return new ApiResult { Ok = false, Error = "Este asset ya tiene formato glTF y sus versiones no pueden cambiar de formato. Para publicar un glTF con buffers o imágenes externos, crea un asset nuevo: Studio lo empaquetará como GLB." };
-				var validationScene = AltoriaAssetImportService.ImportFile(filePath);
-				validationScene.Free();
-			}
 
 			if (string.Equals(format, "atpf", StringComparison.OrdinalIgnoreCase))
 				assetType = "game"; // The backend routes this type through ValidateATPF.
@@ -730,9 +679,7 @@ private async Task BuildStudioUploadPage()
 			Access = FileDialog.AccessEnum.Filesystem,
 			Filters = new[]
 			{
-				"*.atpf ; Altoria Place Files",
-				"*.atpm, *.atml, *.atxm ; Altoria Models",
-				"*.glb, *.gltf ; glTF 2.0 models",
+				"*.atpf ; Archivos ATPF",
 				"*.png, *.jpg, *.jpeg, *.gif, *.webp ; Imágenes",
 				"*.* ; Todos los archivos"
 			}
@@ -755,29 +702,6 @@ private async Task BuildStudioUploadPage()
 		return tcs.Task;
 	}
 
-	private Task<string> PickAssetFileAsync(string title)
-	{
-		var tcs = new TaskCompletionSource<string>();
-		var dialog = new FileDialog
-		{
-			Title = title,
-			FileMode = FileDialog.FileModeEnum.OpenFile,
-			Access = FileDialog.AccessEnum.Filesystem,
-			Filters = new[]
-			{
-				"*.glb, *.gltf ; glTF 2.0",
-				"*.atpm, *.atml, *.atxm ; Altoria model formats",
-				"*.atpf ; Altoria place files",
-				"*.* ; Todos los archivos"
-			}
-		};
-		dialog.FileSelected += path => { tcs.TrySetResult(path); dialog.QueueFree(); };
-		dialog.Canceled += () => { tcs.TrySetResult(""); dialog.QueueFree(); };
-		AddChild(dialog);
-		dialog.PopupCentered(new Vector2I(760, 540));
-		return tcs.Task;
-	}
-
 	private Task<string> PickSaveFileAsync(string title, string defaultName)
 	{
 		var tcs = new TaskCompletionSource<string>();
@@ -788,13 +712,7 @@ private async Task BuildStudioUploadPage()
 			FileMode = FileDialog.FileModeEnum.SaveFile,
 			Access = FileDialog.AccessEnum.Filesystem,
 			CurrentFile = defaultName,
-			Filters = new[]
-			{
-				"*.atpf ; Altoria Place Files",
-				"*.atpm, *.atml, *.atxm ; Altoria Model Files",
-				"*.glb, *.gltf ; glTF 2.0",
-				"*.* ; Todos los archivos"
-			}
+			Filters = new[] { "*.atpf ; Archivos ATPF" }
 		};
 
 		dialog.FileSelected += path =>
