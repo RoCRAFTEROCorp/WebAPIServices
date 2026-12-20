@@ -375,7 +375,6 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			}
 			return
 		}
-		var inventoryID int64
 		if err := tx.QueryRow(`SELECT id FROM user_inventory WHERE user_id=? AND catalog_item_id=?`, uid, id).Scan(&inventoryID); err != nil {
 			errJSON(w, 500, "purchased item could not be verified in inventory")
 			return
