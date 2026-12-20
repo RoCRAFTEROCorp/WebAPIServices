@@ -321,8 +321,8 @@ public partial class Main
 				var statusText = status switch
 				{
 					1 => "🟢 En línea",
-					2 => "🟡 Ausente",
-					3 => "🔴 Ocupado",
+					2 => "🛠️ En Studio",
+					3 => "🎮 En Juego",
 					_ => "⚫ Desconectado"
 				};
 
@@ -1678,55 +1678,61 @@ public partial class Main
 		AddSectionHeader("Estado de presencia");
 		AddInfoRow("Estado actual", PresenceStatus switch
 		{
-			0 => "Desconectado", 1 => "En línea", 2 => "Ausente", 3 => "Ocupado", _ => "Desconocido"
+			0 => "⚫ Offline",
+			1 => "🟢 Online",
+			2 => "🛠️ En Studio",
+			3 => "🎮 En Juego",
+			_ => "Desconocido"
 		});
-		AddInfoRow("Sesiones activas", _presenceSessions.Count.ToString());
+		AddInfoRow("Sesiones con heartbeat", _presenceSessions.Count.ToString());
+		AddInfoRow("Valores", "0 = Offline · 1 = Online · 2 = En Studio · 3 = En Juego");
 
 		AddSectionHeader("Cambiar estado");
 		if (_pageContainer == null) return;
-		var row = new HBoxContainer();
-		row.AddThemeConstantOverride("separation", 8);
-		_pageContainer.AddChild(row);
-
-		var statuses = new (string label, int value)[]
+		var onlineBtn = new Button { Text = "🟢  Volver a Online" };
+		onlineBtn.Pressed += async () =>
 		{
-			("En línea", 1), ("Ausente", 2), ("Ocupado", 3)
+			var result = await StartPresenceAsync("online");
+			if (result.Ok) { Toast("Presencia actualizada: Online"); await BuildPresencePage(); }
+			else Toast("No se pudo actualizar la presencia: " + result.Error, true);
 		};
-		foreach (var (label, value) in statuses)
-		{
-			var btn = new Button { Text = label };
-			var v = value;
-			btn.Pressed += async () =>
-			{
-				var r = await SetPresenceAsync(v);
-				if (r.Ok) { PresenceStatus = v; Toast($"Estado: {label}"); await BuildPresencePage(); }
-				else Toast("Error: " + r.Error, true);
-			};
-			row.AddChild(btn);
-		}
+		_pageContainer.AddChild(onlineBtn);
 
-		AddSectionHeader("Sesiones");
-		if (_pageContainer == null) return;
-		var studioBtn = new Button { Text = "🟢  Iniciar sesión de Studio" };
+		var studioBtn = new Button { Text = "🛠️  Iniciar sesión de Studio" };
 		studioBtn.Pressed += async () =>
 		{
-			var r = await StartPresenceAsync("studio");
-			if (r.Ok) { Toast("Sesión iniciada"); await BuildPresencePage(); }
-			else Toast("Error: " + r.Error, true);
+			var result = await StartPresenceAsync("studio");
+			if (result.Ok) { Toast("Presencia actualizada: En Studio"); await BuildPresencePage(); }
+			else Toast("No se pudo iniciar Studio: " + result.Error, true);
 		};
 		_pageContainer.AddChild(studioBtn);
 
-		var endBtn = new Button { Text = "🔴  Terminar todas las sesiones" };
-		endBtn.Pressed += async () =>
+		var endActivitiesBtn = new Button { Text = "⏹️  Finalizar sesiones de Studio y Juego" };
+		endActivitiesBtn.Pressed += async () =>
 		{
-			await EndPresenceAsync();
-			Toast("Sesiones terminadas");
+			await EndPresenceAsync("studio");
+			await EndPresenceAsync("game");
+			Toast("Actividad finalizada. La presencia base sigue Online.");
 			await BuildPresencePage();
 		};
-		_pageContainer.AddChild(endBtn);
+		_pageContainer.AddChild(endActivitiesBtn);
+
+		var logoutBtn = new Button { Text = "⚫  Cerrar sesión y pasar a Offline" };
+		logoutBtn.Pressed += async () =>
+		{
+			var logout = await LogoutAsync();
+			if (logout.Ok)
+			{
+				Toast("Sesión cerrada. La presencia será Offline si no hay otros dispositivos activos.");
+				ShowLoginScreen();
+			}
+			else Toast("No se pudo cerrar sesión: " + logout.Error, true);
+		};
+		_pageContainer.AddChild(logoutBtn);
+		await Task.CompletedTask;
 	}
 
-		private async Task BuildAdminPage()
+	private async Task BuildAdminPage()
 	{
 		ClearPage();
 		AddSectionHeader("Administración");

@@ -46,7 +46,26 @@ public partial class Main
         await RenderProfileDetailsAsync(result.Data, true, account, generation);
     }
 
-    private Task BuildPublicProfilesNavPage() => BuildPublicProfilesPage(_publicProfilesLastQuery);
+    // The top-level directory entry must always open its home page, not replay
+    // a previously searched numeric ID and reopen the same public profile.
+    private Task BuildPublicProfilesNavPage()
+    {
+        _publicProfilesLastQuery = string.Empty;
+        return BuildPublicProfilesPage(string.Empty);
+    }
+
+    private void AddPublicProfilesBackButton()
+    {
+        if (_pageContainer == null) return;
+        var button = new Button { Text = "←  Volver a perfiles públicos" };
+        button.Pressed += async () =>
+        {
+            _publicProfilesLastQuery = string.Empty;
+            try { await NavigateTo("public_profiles", BuildPublicProfilesNavPage); }
+            catch (Exception ex) { Toast("No se pudo volver al directorio de perfiles: " + ex.Message, true); }
+        };
+        _pageContainer.AddChild(button);
+    }
 
     private async Task BuildPublicProfilesPage(string query)
     {
@@ -58,7 +77,7 @@ public partial class Main
 
         _pageContainer.AddChild(new Label
         {
-            Text = "Busca por nombre de usuario o introduce directamente un ID. Al abrir una ficha, el cliente consulta GET /users/{id}/profile.",
+            Text = "Busca por nombre de usuario o introduce directamente un ID. La búsqueda respeta la visibilidad de descubrimiento y la ficha consulta GET /users/{id}/profile.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         });
         var search = new LineEdit
@@ -71,7 +90,7 @@ public partial class Main
         var searchButton = new Button { Text = "🔎 Buscar perfil" };
         searchButton.Pressed += async () => await BuildPublicProfilesPage(search.Text.Trim());
         _pageContainer.AddChild(searchButton);
-        AddInfoRow("Compatibilidad API", "El backend Go no incluye /users/search. Para nombres se filtra GET /presence en el cliente; para IDs se consulta el perfil directamente. Importante: /presence no aplica profile_search_visibility por usuario, por lo que esa preferencia no puede garantizarse en el descubrimiento sin un filtro del lado Go.");
+        AddInfoRow("Búsqueda", "Los nombres se consultan en /users/search y los IDs directamente en /users/{id}/profile.");
 
         var normalized = (query ?? string.Empty).Trim().TrimStart('@');
         if (normalized.Length == 0)
@@ -79,13 +98,18 @@ public partial class Main
             AddEmpty("Escribe un nombre de usuario o un ID para buscar.");
             return;
         }
-        if (long.TryParse(normalized, out var directId) && directId > 0)
+        if (long.TryParse(normalized, out var directId))
         {
+            if (directId <= 0)
+            {
+                AddError("El ID de usuario debe ser un número entero positivo.");
+                return;
+            }
             await ShowPublicProfileAsync(directId);
             return;
         }
 
-        var directory = await GetPublicProfileDirectoryAsync();
+        var directory = await GetPublicProfileDirectoryAsync(normalized);
         if (!IsPageGenerationCurrent(generation)) return;
         if (!directory.Ok)
         {
@@ -124,6 +148,7 @@ public partial class Main
         if (userId <= 0)
         {
             AddError("El ID de usuario no es válido.");
+            AddPublicProfilesBackButton();
             return;
         }
 
@@ -137,21 +162,21 @@ public partial class Main
         if (!result.Ok)
         {
             AddError(result.StatusCode == 404
-                ? "No existe ningún usuario registrado con ese ID."
-                : "No se pudo cargar el perfil público: " + result.Error);
-            AddBackButton();
+                ? $"No existe ningún usuario con el ID {userId}. Comprueba el número e inténtalo de nuevo."
+                : $"No se pudo cargar el perfil del ID {userId} (HTTP {result.StatusCode}): {result.Error}");
+            AddPublicProfilesBackButton();
             return;
         }
         if (result.Data.ValueKind != JsonValueKind.Object ||
-            Long(result.Data, "id", Long(result.Data, "user_id", 0)) <= 0)
+            Long(result.Data, "id", Long(result.Data, "user_id", 0)) != userId)
         {
-            AddError("El servidor devolvió un perfil no válido o incompleto.");
-            AddBackButton();
+            AddError("El servidor no confirmó que el perfil corresponda al ID solicitado.");
+            AddPublicProfilesBackButton();
             return;
         }
 
         await RenderProfileDetailsAsync(result.Data, false, default, generation);
-        if (IsPageGenerationCurrent(generation)) AddBackButton();
+        if (IsPageGenerationCurrent(generation)) AddPublicProfilesBackButton();
     }
 
     private async Task RenderProfileDetailsAsync(JsonElement data, bool isOwnProfile, JsonElement account = default, long pageGeneration = -1)
@@ -497,7 +522,7 @@ public partial class Main
         AddSectionHeader("Buscar inventario público");
         AddEmpty("Buscando la cuenta en el directorio de usuarios...");
 
-        var directory = await GetPublicProfileDirectoryAsync();
+        var directory = await GetPublicProfileDirectoryAsync(normalized);
         if (!IsPageGenerationCurrent(generation)) return;
         if (!directory.Ok)
         {
@@ -646,8 +671,8 @@ public partial class Main
     {
         0 => "Desconectado",
         1 => "En línea",
-        2 => "Ausente",
-        3 => "Ocupado",
+        2 => "En Studio",
+        3 => "En Juego",
         _ => "Desconocido"
     };
 }

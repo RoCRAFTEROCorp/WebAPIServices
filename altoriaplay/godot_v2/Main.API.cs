@@ -352,8 +352,33 @@ public partial class Main
 	// Autenticación
 	// =================================================================
 
-	public Task<ApiResult> RegisterAsync(string username, string password, string email = "", string displayName = "") =>
-		PostJsonAsync($"{ApiRoot}/auth/register", new { username, password, email, display_name = displayName }, auth: false);
+	public async Task<ApiResult> RegisterAsync(string username, string password, string email = "", string displayName = "")
+	{
+		var result = await PostJsonAsync($"{ApiRoot}/auth/register", new { username, password, email, display_name = displayName }, auth: false);
+		if (!result.Ok) return result;
+
+		var data = result.Data;
+		var token = Str(data, "token");
+		if (string.IsNullOrWhiteSpace(token))
+			return Fail("La cuenta se creó, pero el servidor no devolvió el token de sesión.");
+
+		_heartbeatTimer?.Stop();
+		_presenceSessions.Clear();
+		Token = token;
+		var me = await GetMeAsync();
+		if (me.Ok) CacheAuthenticatedUser(me.Data);
+		AdoptPresenceSession("online", data);
+		if (!_presenceSessions.ContainsKey("online"))
+		{
+			var online = await StartPresenceAsync("online");
+			if (!online.Ok)
+				NotificationReceived?.Invoke("La cuenta se creó, pero no se pudo iniciar el heartbeat Online: " + online.Error);
+		}
+		SaveSettings();
+		PresenceChanged?.Invoke(PresenceStatus);
+		AuthChanged?.Invoke(true);
+		return result;
+	}
 
 	public async Task<ApiResult> LoginAsync(string username, string password)
 	{
@@ -363,22 +388,27 @@ public partial class Main
 		var data = result.Data;
 		var token = Str(data, "token");
 		if (string.IsNullOrEmpty(token)) token = Str(data, "access_token");
+		if (string.IsNullOrWhiteSpace(token)) return Fail("El servidor no devolvió un token de sesión.");
+
+		_heartbeatTimer?.Stop();
+		_presenceSessions.Clear();
 		Token = token;
 
-		// El backend actual devuelve token/user_id/presence en Login, pero el
-		// perfil completo (incluido is_admin) se obtiene mediante /auth/me.
+		// /auth/login already creates the Online lease. Cache the full account
+		// and adopt that lease instead of trying to write an arbitrary status.
 		var me = await GetMeAsync();
 		if (me.Ok)
 			CacheAuthenticatedUser(me.Data);
 		else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("user", out var loginUser))
 			User = loginUser.Clone();
 
-		// A successful authentication always establishes the base Online state.
-		// Presence codes are defined by config.json: online=1, studio=2, game=3.
-		var online = await SetPresenceAsync(1);
-		PresenceStatus = online.Ok ? Int(online.Data, "presence", 1) : 1;
-		if (!online.Ok)
-			NotificationReceived?.Invoke("Login succeeded, but Online presence could not be updated: " + online.Error);
+		AdoptPresenceSession("online", data);
+		if (!_presenceSessions.ContainsKey("online"))
+		{
+			var online = await StartPresenceAsync("online");
+			if (!online.Ok)
+				NotificationReceived?.Invoke("Login succeeded, but Online presence could not be renewed: " + online.Error);
+		}
 		SaveSettings();
 		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(true);
@@ -393,17 +423,22 @@ public partial class Main
 		if (!result.Ok)
 		{
 			Token = "";
+			_presenceSessions.Clear();
+			_heartbeatTimer?.Stop();
+			PresenceStatus = 0;
 			SaveSettings();
+			PresenceChanged?.Invoke(PresenceStatus);
 			AuthChanged?.Invoke(false);
 			return result;
 		}
 		var data = result.Data;
 		CacheAuthenticatedUser(data);
-		// Restored sessions must also refresh the server-side presence to Online.
-		var online = await SetPresenceAsync(1);
-		PresenceStatus = online.Ok ? Int(online.Data, "presence", 1) : 1;
+		// On process restart the old lease may have expired. Start a fresh Online
+		// lease; the server clears this token's abandoned Studio/Game leases.
+		_presenceSessions.Clear();
+		var online = await StartPresenceAsync("online");
 		if (!online.Ok)
-			NotificationReceived?.Invoke("Session restored, but Online presence could not be updated: " + online.Error);
+			NotificationReceived?.Invoke("Session restored, but Online presence could not be renewed: " + online.Error);
 		PresenceChanged?.Invoke(PresenceStatus);
 		AuthChanged?.Invoke(true);
 		return result;
@@ -532,36 +567,57 @@ public partial class Main
 	public Task<ApiResult> RemoveAvatarItemAsync(long itemId) => DeleteAsync($"{ApiRoot}/users/me/avatar/items/{itemId}");
 
 	public Task<ApiResult> GetPresenceAsync() => GetAsync($"{ApiRoot}/presence");
-	// The current Go API has no dedicated /users/search route. The presence
-	// listing returns user IDs and usernames, which the client can filter locally.
-	public Task<ApiResult> GetPublicProfileDirectoryAsync() => GetAsync($"{ApiRoot}/presence");
-	public Task<ApiResult> SetPresenceAsync(int status, string codes = "") => PutJsonAsync($"{ApiRoot}/presence", new { presence = status, codes });
+	// Search usernames on the server so the full account directory is queried
+	// and profile_search_visibility is consistently respected.
+	public Task<ApiResult> GetPublicProfileDirectoryAsync(string query) =>
+		GetAsync($"{ApiRoot}/users/search", new Dictionary<string, string> { ["query"] = query });
+	// Legacy endpoint payload uses { status }, not { presence }. New client
+	// flows use renewable Online/Studio/Game leases instead of manual overrides.
+	public Task<ApiResult> SetPresenceAsync(int status, string codes = "") => PutJsonAsync($"{ApiRoot}/presence", new { status, codes });
+
+	private void AdoptPresenceSession(string kind, JsonElement data)
+	{
+		var sessionId = Str(data, "session_id");
+		if (!string.IsNullOrWhiteSpace(sessionId))
+			_presenceSessions[kind] = sessionId;
+		if (data.ValueKind == JsonValueKind.Object &&
+			data.TryGetProperty("heartbeat_interval_seconds", out var heartbeat) &&
+			heartbeat.TryGetDouble(out var seconds))
+			HeartbeatInterval = Math.Max(5.0, seconds);
+		else HeartbeatInterval = HeartbeatFallback;
+		PresenceStatus = Int(data, "presence", PresenceStatus);
+		if (_heartbeatTimer != null)
+		{
+			_heartbeatTimer.WaitTime = HeartbeatInterval;
+			if (_presenceSessions.Count > 0)
+			{
+				if (!_heartbeatTimer.IsStopped()) _heartbeatTimer.Stop();
+				_heartbeatTimer.Start();
+			}
+		}
+		PresenceChanged?.Invoke(PresenceStatus);
+	}
 
 	public async Task<ApiResult> StartPresenceAsync(string kind, long gameId = 0)
 	{
 		if (!IsAuthenticated()) return Fail("Not authenticated");
-		var path = kind == "game"
-			? $"{ApiRoot}/presence/sessions/games/{gameId}/start"
-			: $"{ApiRoot}/presence/sessions/studio/start";
+		string path = kind switch
+		{
+			"online" => $"{ApiRoot}/presence/sessions/online/start",
+			"studio" => $"{ApiRoot}/presence/sessions/studio/start",
+			"game" when gameId > 0 => $"{ApiRoot}/presence/sessions/games/{gameId}/start",
+			"game" => "",
+			_ => ""
+		};
+		if (string.IsNullOrEmpty(path)) return Fail("Unknown presence session type or invalid game ID");
+
+		if (kind != "online" && _presenceSessions.ContainsKey(kind))
+			await EndPresenceAsync(kind);
 
 		var result = await PostJsonAsync(path, new { });
 		if (!result.Ok) return result;
-
-		var data = result.Data;
-		var sessionId = Str(data, "session_id");
-		_presenceSessions[kind] = sessionId;
-
-		if (data.ValueKind == JsonValueKind.Object &&
-			data.TryGetProperty("heartbeat_interval_seconds", out var hb) &&
-			hb.TryGetDouble(out var secs))
-			HeartbeatInterval = Math.Max(5.0, secs);
-		else HeartbeatInterval = HeartbeatFallback;
-
-		PresenceStatus = Int(data, "presence", PresenceStatus);
-		_heartbeatTimer.WaitTime = HeartbeatInterval;
-		if (!_heartbeatTimer.IsStopped()) _heartbeatTimer.Stop();
-		_heartbeatTimer.Start();
-		PresenceChanged?.Invoke(PresenceStatus);
+		if (kind == "online") _presenceSessions.Clear(); // Online start resets this token's old activity on the server.
+		AdoptPresenceSession(kind, result.Data);
 		return result;
 	}
 
@@ -581,7 +637,28 @@ public partial class Main
 			{
 				if (!_presenceSessions.TryGetValue(key, out var sid) || string.IsNullOrEmpty(sid)) continue;
 				var r = await PostJsonAsync($"{ApiRoot}/presence/sessions/{Uri.EscapeDataString(sid)}/heartbeat", new { });
-				if (!r.Ok) NotificationReceived?.Invoke($"Heartbeat failed ({key}): {r.Error}");
+				if (r.Ok)
+				{
+					PresenceStatus = Int(r.Data, "presence", PresenceStatus);
+					PresenceChanged?.Invoke(PresenceStatus);
+					continue;
+				}
+				NotificationReceived?.Invoke($"Heartbeat failed ({key}): {r.Error}");
+				if (r.StatusCode == 404 && IsAuthenticated())
+				{
+					// A paused client may miss the 60-second lease. Recreate it instead
+					// of silently remaining Offline after the application resumes.
+					_presenceSessions.Remove(key);
+					var restart = await StartPresenceAsync(key, key == "game" ? _activePlayerGameId : 0);
+					if (!restart.Ok) NotificationReceived?.Invoke($"Could not restart {key} presence: {restart.Error}");
+				}
+				else if (r.StatusCode == 401)
+				{
+					_presenceSessions.Clear();
+					_heartbeatTimer.Stop();
+					NotificationReceived?.Invoke("La sesión de autenticación ha caducado. Vuelve a iniciar sesión.");
+					break;
+				}
 			}
 		}
 		finally { _httpBusy = false; }

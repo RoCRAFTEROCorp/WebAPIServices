@@ -320,11 +320,15 @@ public partial class Main : Control
 	private Timer _heartbeatTimer = null!;
 	private bool _httpBusy;
 	private bool _ready;
+	private bool _closeInProgress;
 
 	// UI
 	private Control? _loginScreen;
 	private Control? _mainScreen;
 	private VBoxContainer? _pageContainer;
+	// Monotonically increasing token used to reject asynchronous UI work
+	// that belongs to a page which has already been replaced.
+	private long _pageGeneration;
 	private Label? _pageTitle;
 	private Label? _sidebarUser;
 	private PanelContainer? _toastPanel;
@@ -366,6 +370,8 @@ public partial class Main : Control
 
 	public override void _ExitTree()
 	{
+		// Invalidate outstanding page continuations before disposing the HTTP client.
+		_pageGeneration++;
 		if (_heartbeatTimer != null)
 		{
 			_heartbeatTimer.Timeout -= OnHeartbeatTimeout;
@@ -376,17 +382,44 @@ public partial class Main : Control
 		_http.Dispose();
 	}
 
-	private void OnCloseRequested() => _ = CloseGracefullyAsync();
+	private void OnCloseRequested()
+	{
+		if (_closeInProgress) return;
+		_closeInProgress = true;
+		_ = CloseGracefullyAsync();
+	}
 
 	private async Task CloseGracefullyAsync()
 	{
-		try
+		// Revoke the auth token first. The backend logout atomically removes every
+		// Online/Studio/Game lease for this device, so a slow game-server leave
+		// cannot keep account presence stuck at 1, 2, or 3.
+		if (IsAuthenticated())
 		{
-			if (_playerTcpClient != null) await LeavePlayerGameAsync();
-			// LogoutAsync ends this token's activity and lets the backend recalculate account-wide presence.
-			if (IsAuthenticated()) await LogoutAsync();
+			try
+			{
+				var logout = await LogoutAsync();
+				if (!logout.Ok)
+					NotificationReceived?.Invoke("Graceful logout failed; presence will clear when the server-side lease expires: " + logout.Error);
+			}
+			catch (Exception ex)
+			{
+				NotificationReceived?.Invoke("Graceful logout failed; presence will clear when the server-side lease expires: " + ex.Message);
+			}
 		}
-		catch { }
+
+		// Closing the TCP game connection is best-effort and happens after the
+		// authoritative presence logout. Even if this step fails, the account
+		// presence has already been recalculated by /auth/logout.
+		if (_playerTcpClient != null)
+		{
+			try { await LeavePlayerGameAsync(); }
+			catch (Exception ex)
+			{
+				NotificationReceived?.Invoke("Could not leave game cleanly: " + ex.Message);
+			}
+		}
+
 		CallDeferred(nameof(QuitGame));
 	}
 
@@ -488,7 +521,11 @@ public partial class Main : Control
 			try
 			{
 				var r = await RegisterAsync(userInput.Text.Trim(), passInput.Text, emailInput.Text.Trim(), displayInput.Text.Trim());
-				if (r.Ok) Toast("Cuenta creada. Ahora pulsa Entrar.");
+				if (r.Ok)
+				{
+					Toast("Cuenta creada. Sesión iniciada y presencia Online activada.");
+					ShowMainScreen();
+				}
 				else Toast("Error: " + r.Error, true);
 			}
 			catch (Exception ex) { Toast("Error: " + ex.Message, true); }
@@ -625,7 +662,12 @@ public partial class Main : Control
 		{
 			try
 			{
-				await LogoutAsync();
+				var logout = await LogoutAsync();
+				if (!logout.Ok)
+				{
+					Toast("No se pudo cerrar la sesión: " + logout.Error, true);
+					return;
+				}
 				ShowLoginScreen();
 				Toast("Sesión cerrada.");
 			}
@@ -745,6 +787,8 @@ public partial class Main : Control
 
 	private async Task NavigateTo(string pageId, Func<Task> builder)
 	{
+		// Invalidate old asynchronous page work before the new builder starts.
+		_pageGeneration++;
 		_pageBuilder = builder;
 		if (_pageTitle != null)
 		{
@@ -796,9 +840,28 @@ public partial class Main : Control
 
 	private void ClearPage()
 	{
-		if (_pageContainer == null) return;
+		// QueueFree is deferred by Godot. Incrementing the generation makes every
+		// continuation from the previous page stale immediately, before children
+		// are actually freed at the end of the frame.
+		_pageGeneration++;
+		ClearPageContents();
+	}
+
+	private void ClearPageContents()
+	{
+		if (_pageContainer == null || !GodotObject.IsInstanceValid(_pageContainer)) return;
 		foreach (Node child in _pageContainer.GetChildren())
-			child.QueueFree();
+		{
+			if (GodotObject.IsInstanceValid(child) && !child.IsQueuedForDeletion())
+				child.QueueFree();
+		}
+	}
+
+	private bool IsPageGenerationCurrent(long generation)
+	{
+		return generation == _pageGeneration && IsInsideTree() &&
+			_pageContainer != null && GodotObject.IsInstanceValid(_pageContainer) &&
+			!_pageContainer.IsQueuedForDeletion();
 	}
 
 	private void AddSectionHeader(string text)
