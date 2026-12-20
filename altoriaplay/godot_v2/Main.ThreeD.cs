@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
+using AltoriaPlay.Formats;
 using File = System.IO.File;
 
 namespace AltoriaPlay;
@@ -34,9 +35,9 @@ public partial class Main
     private Camera3D? _studio3DEditorCamera;
     private readonly List<MeshInstance3D> _studio3DEditorObjects = new();
     private OptionButton? _studio3DEditorSelector;
-    private ItemList? _studio3DHierarchy;
+    private Tree? _studio3DHierarchy;
     private LineEdit? _studio3DHierarchyFilter;
-    private readonly List<int> _studio3DHierarchyIndices = new();
+    private readonly List<Node3D> _studio3DHierarchyNodes = new();
     private LineEdit? _studio3DEditorName;
     private SpinBox? _studio3DPositionX;
     private SpinBox? _studio3DPositionY;
@@ -49,8 +50,18 @@ public partial class Main
     private SpinBox? _studio3DScaleZ;
     private ColorPickerButton? _studio3DMaterialColor;
     private MeshInstance3D? _studio3DSelectedObject;
+    private Node3D? _studio3DSelectedNode;
     private byte[] _studio3DEditorBinaryTail = Array.Empty<byte>();
+    private readonly List<Node3D> _studio3DEditorImportedRoots = new();
+    private SpinBox? _studio3DMetallic;
+    private SpinBox? _studio3DRoughness;
+    private CheckButton? _studio3DTransparent;
     private bool _studio3DUpdatingInspector;
+    private bool _studio3DEditorOrbitDragging;
+    private Vector3 _studio3DEditorOrbitTarget = Vector3.Zero;
+    private float _studio3DEditorOrbitDistance = 12f;
+    private float _studio3DEditorOrbitYaw = 0.66f;
+    private float _studio3DEditorOrbitPitch = 0.42f;
 
     private Node3D? _studio3DClientContent;
     private Camera3D? _studio3DClientCamera;
@@ -64,9 +75,11 @@ public partial class Main
 
         _studio3DEditorObjects.Clear();
         _studio3DSelectedObject = null;
+        _studio3DSelectedNode = null;
         _studio3DEditorBinaryTail = Array.Empty<byte>();
         _studio3DEditorRoot = null;
         _studio3DEditorCamera = null;
+        _studio3DEditorImportedRoots.Clear();
 
         var toolbar = new HBoxContainer();
         toolbar.AddThemeConstantOverride("separation", 6);
@@ -79,9 +92,14 @@ public partial class Main
         Add3DToolbarButton(toolbar, "＋ Cápsula", () => AddStudio3DPrimitive("capsule"));
         Add3DToolbarButton(toolbar, "＋ Cono", () => AddStudio3DPrimitive("cone"));
         Add3DToolbarButton(toolbar, "＋ Toro", () => AddStudio3DPrimitive("torus"));
+        Add3DToolbarButton(toolbar, "Importar modelo", async () => await ImportStudio3DAssetAsync());
+        Add3DToolbarButton(toolbar, "＋ Grupo", AddStudio3DGroup);
+        Add3DToolbarButton(toolbar, "＋ Luz", AddStudio3DLight);
+        Add3DToolbarButton(toolbar, "＋ Cámara", AddStudio3DCamera);
         Add3DToolbarButton(toolbar, "Duplicar", DuplicateSelectedStudio3DObject);
-        Add3DToolbarButton(toolbar, "Abrir .atpf", async () => await LoadStudio3DEditorSceneAsync());
-        Add3DToolbarButton(toolbar, "Guardar .atpf", async () => await SaveStudio3DEditorSceneAsync());
+        Add3DToolbarButton(toolbar, "Eliminar", RemoveSelectedStudio3DObject);
+        Add3DToolbarButton(toolbar, "Abrir", async () => await LoadStudio3DEditorSceneAsync());
+        Add3DToolbarButton(toolbar, "Guardar como…", async () => await SaveStudio3DEditorSceneAsync());
 
         var layout = new HBoxContainer
         {
@@ -101,15 +119,19 @@ public partial class Main
         _studio3DHierarchyFilter = new LineEdit { PlaceholderText = "Buscar objetos…" };
         _studio3DHierarchyFilter.TextChanged += _ => RefreshStudio3DHierarchy();
         hierarchyLayout.AddChild(_studio3DHierarchyFilter);
-        _studio3DHierarchy = new ItemList
+        _studio3DHierarchy = new Tree
         {
             SizeFlagsVertical = SizeFlags.ExpandFill,
-            SelectMode = ItemList.SelectModeEnum.Single
+            HideRoot = true,
+            Columns = 1,
+            SelectMode = Tree.SelectModeEnum.Single
         };
-        _studio3DHierarchy.ItemSelected += index =>
+        _studio3DHierarchy.ItemSelected += () =>
         {
-            if (index >= 0 && index < _studio3DHierarchyIndices.Count)
-                SelectStudio3DEditorObject(_studio3DHierarchyIndices[(int)index]);
+            var item = _studio3DHierarchy.GetSelected();
+            if (item == null) return;
+            var index = item.GetMetadata(0).AsInt32();
+            SelectStudio3DHierarchyNode(index);
         };
         hierarchyLayout.AddChild(_studio3DHierarchy);
 
@@ -117,6 +139,12 @@ public partial class Main
             "Studio3DEditor", out _, out var worldRoot, out var camera, new Vector3(7, 6, 9));
         _studio3DEditorRoot = worldRoot;
         _studio3DEditorCamera = camera;
+        _studio3DEditorOrbitTarget = new Vector3(0, 0.5f, 0);
+        var initialOffset = camera.Position - _studio3DEditorOrbitTarget;
+        _studio3DEditorOrbitDistance = Math.Max(2f, initialOffset.Length());
+        _studio3DEditorOrbitYaw = Mathf.Atan2(initialOffset.X, initialOffset.Z);
+        _studio3DEditorOrbitPitch = Mathf.Asin(Mathf.Clamp(initialOffset.Y / _studio3DEditorOrbitDistance, -0.95f, 0.95f));
+        viewportContainer.GuiInput += HandleStudio3DEditorViewportInput;
         layout.AddChild(viewportContainer);
 
         var inspectorPanel = new PanelContainer { CustomMinimumSize = new Vector2(280, 0) };
@@ -125,11 +153,7 @@ public partial class Main
         inspector.AddThemeConstantOverride("separation", 6);
         inspectorPanel.AddChild(inspector);
 
-        inspector.AddChild(new Label { Text = "Inspector de objeto" });
-        _studio3DEditorSelector = new OptionButton { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        _studio3DEditorSelector.ItemSelected += index => SelectStudio3DEditorObject((int)index);
-        inspector.AddChild(_studio3DEditorSelector);
-
+        inspector.AddChild(new Label { Text = "Inspector de escena / instancia" });
         inspector.AddChild(new Label { Text = "Nombre" });
         _studio3DEditorName = new LineEdit { PlaceholderText = "Nombre del objeto" };
         inspector.AddChild(_studio3DEditorName);
@@ -155,10 +179,15 @@ public partial class Main
         _studio3DMaterialColor.ColorChanged += color =>
         {
             if (_studio3DUpdatingInspector || _studio3DSelectedObject == null) return;
-            if (_studio3DSelectedObject.MaterialOverride is StandardMaterial3D material)
-                material.AlbedoColor = color;
+            GetOrCreateSelectedStudio3DMaterial().AlbedoColor = color;
         };
         inspector.AddChild(_studio3DMaterialColor);
+        inspector.AddChild(new Label { Text = "Metallic" });
+        _studio3DMetallic = AddStudio3DSpinRow(inspector, "M", 0, 0, 1);
+        inspector.AddChild(new Label { Text = "Roughness" });
+        _studio3DRoughness = AddStudio3DSpinRow(inspector, "R", 0.78, 0.04, 1);
+        _studio3DTransparent = new CheckButton { Text = "Transparencia alfa" };
+        inspector.AddChild(_studio3DTransparent);
 
         var applyButton = new Button { Text = "Aplicar transformaciones" };
         applyButton.Pressed += ApplySelectedStudio3DTransform;
@@ -186,14 +215,14 @@ public partial class Main
         var snapButton = new Button { Text = "Ajustar posición" };
         snapButton.Pressed += () =>
         {
-            if (_studio3DSelectedObject == null) return;
+            if (_studio3DSelectedNode == null) return;
             var step = float.Parse(snapStep.GetItemText(snapStep.Selected), System.Globalization.CultureInfo.InvariantCulture);
-            var pos = _studio3DSelectedObject.Position;
-            _studio3DSelectedObject.Position = new Vector3(
+            var pos = _studio3DSelectedNode.Position;
+            _studio3DSelectedNode.Position = new Vector3(
                 (float)(Math.Round(pos.X / step) * step),
                 (float)(Math.Round(pos.Y / step) * step),
                 (float)(Math.Round(pos.Z / step) * step));
-            SelectStudio3DEditorObject(_studio3DEditorObjects.IndexOf(_studio3DSelectedObject));
+            SelectStudio3DHierarchyNode(_studio3DHierarchyNodes.IndexOf(_studio3DSelectedNode));
             Toast($"Posición ajustada a una cuadrícula de {step}.");
         };
         snapRow.AddChild(snapButton);
@@ -202,7 +231,7 @@ public partial class Main
         inspector.AddChild(new HSeparator());
         inspector.AddChild(new Label
         {
-            Text = "Selecciona un objeto en la lista, ajusta sus transformaciones y guarda la escena como .atpf.",
+            Text = "Editor de escena: jerarquía, transformación, materiales PBR, primitivas, grupos, luces, cámaras e importación / exportación. En el viewport: botón derecho + arrastre para orbitar y rueda para acercar / alejar.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         });
 
@@ -210,8 +239,8 @@ public partial class Main
         cameraBar.AddThemeConstantOverride("separation", 6);
         _pageContainer.AddChild(cameraBar);
         Add3DToolbarButton(cameraBar, "Centrar cámara", ResetStudio3DEditorCamera);
-        Add3DToolbarButton(cameraBar, "Zoom +", () => ZoomStudio3DCamera(_studio3DEditorCamera, 0.9f));
-        Add3DToolbarButton(cameraBar, "Zoom −", () => ZoomStudio3DCamera(_studio3DEditorCamera, 1.1f));
+        Add3DToolbarButton(cameraBar, "Zoom +", () => ZoomStudio3DEditorCamera(0.9f));
+        Add3DToolbarButton(cameraBar, "Zoom −", () => ZoomStudio3DEditorCamera(1.1f));
 
         AddStudio3DPrimitive("box");
         return Task.CompletedTask;
@@ -221,14 +250,14 @@ public partial class Main
     {
         ClearPage();
         AddStudioNavigation();
-        AddSectionHeader("▶ Cliente 3D — ejecución local de escenas ATPF");
+        AddSectionHeader("▶ Cliente 3D — previsualización de archivos y escenas");
         if (_pageContainer == null) return Task.CompletedTask;
 
         var toolbar = new HBoxContainer();
         toolbar.AddThemeConstantOverride("separation", 6);
         _pageContainer.AddChild(toolbar);
 
-        var loadButton = new Button { Text = "Abrir mundo .atpf" };
+        var loadButton = new Button { Text = "Abrir GLB / ATPM / ATXM / ATPF" };
         loadButton.Pressed += async () => await LoadStudio3DClientSceneAsync();
         toolbar.AddChild(loadButton);
 
@@ -282,7 +311,8 @@ public partial class Main
             CustomMinimumSize = new Vector2(620, 440),
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill,
-            Stretch = true
+            Stretch = true,
+            MouseFilter = Control.MouseFilterEnum.Stop
         };
 
         viewport = new SubViewport
@@ -325,8 +355,14 @@ public partial class Main
             Fov = 65
         };
         worldRoot.AddChild(camera);
+        // Initialize the camera orientation from the explicit local position.
+        // LookAt() reads the global transform, which may not be fully propagated
+        // while this SubViewport is still being assembled outside the scene tree.
+        var lookTarget = new Vector3(0, 0.5f, 0);
+        if (!cameraPosition.IsFinite() || cameraPosition.DistanceSquaredTo(lookTarget) < 0.0001f)
+            cameraPosition = new Vector3(7, 6, 9);
         camera.Position = cameraPosition;
-        camera.LookAt(new Vector3(0, 0.5f, 0), Vector3.Up);
+        camera.LookAtFromPosition(cameraPosition, lookTarget, Vector3.Up);
 
         return container;
     }
@@ -354,7 +390,7 @@ public partial class Main
         if (_studio3DEditorRoot == null) return;
         var index = _studio3DEditorObjects.Count + 1;
         var node = CreateStudio3DPrimitiveNode(
-            _studio3DEditorRoot,
+            GetStudio3DInsertParent(),
             type,
             type switch
             {
@@ -366,8 +402,25 @@ public partial class Main
             new Vector3((index - 1) * 1.25f, type == "plane" ? 0.02f : 0.55f, 0),
             Vector3.Zero,
             Vector3.One);
-        _studio3DEditorObjects.Add(node);
         RefreshStudio3DEditorSelector(node);
+    }
+
+    private Node3D GetStudio3DInsertParent()
+    {
+        if (_studio3DSelectedNode is MeshInstance3D)
+            return _studio3DSelectedNode.GetParent() as Node3D ?? _studio3DEditorRoot!;
+        return _studio3DSelectedNode ?? _studio3DEditorRoot!;
+    }
+
+    private void AddStudio3DGroup()
+    {
+        if (_studio3DEditorRoot == null) return;
+        var group = new Node3D { Name = "Model_" + (_studio3DEditorRoot.GetChildCount() + 1) };
+        GetStudio3DInsertParent().AddChild(group);
+        RefreshStudio3DEditorSelector();
+        var index = _studio3DHierarchyNodes.IndexOf(group);
+        if (index >= 0) SelectStudio3DHierarchyNode(index);
+        Toast("Grupo de escena creado. Puedes arrastrar conceptualmente nuevas instancias creándolas mientras el grupo está seleccionado.");
     }
 
     private static MeshInstance3D CreateStudio3DPrimitiveNode(
@@ -428,58 +481,123 @@ public partial class Main
     private static string GetStudio3DPrimitiveType(MeshInstance3D node)
     {
         if (node.Mesh is SphereMesh) return "sphere";
-        if (node.Mesh is CylinderMesh cylinder) return Mathf.IsZeroApprox(cylinder.TopRadius) ? "cone" : "cylinder";
+        if (node.Mesh is CylinderMesh cylinder)
+            return cylinder.TopRadius <= 0.0001f ? "cone" : "cylinder";
         if (node.Mesh is CapsuleMesh) return "capsule";
-                if (node.Mesh is TorusMesh) return "torus";
+        if (node.Mesh is TorusMesh) return "torus";
         if (node.Mesh is BoxMesh box && box.Size.Y < 0.1f) return "plane";
         return "box";
     }
 
     private void RefreshStudio3DEditorSelector(MeshInstance3D? select = null)
     {
-        if (_studio3DEditorSelector == null) return;
-        _studio3DEditorSelector.Clear();
-        for (var i = 0; i < _studio3DEditorObjects.Count; i++)
-            _studio3DEditorSelector.AddItem(_studio3DEditorObjects[i].Name);
-
-        if (_studio3DEditorObjects.Count == 0)
-        {
-            _studio3DSelectedObject = null;
-            RefreshStudio3DHierarchy();
-            return;
-        }
-
-        var selectedIndex = select != null ? _studio3DEditorObjects.IndexOf(select) : 0;
-        if (selectedIndex < 0) selectedIndex = 0;
-        _studio3DEditorSelector.Select(selectedIndex);
+        _studio3DEditorObjects.Clear();
+        if (_studio3DEditorRoot != null) CollectStudio3DMeshes(_studio3DEditorRoot, _studio3DEditorObjects);
         RefreshStudio3DHierarchy();
-        SelectStudio3DEditorObject(selectedIndex);
+        var target = select ?? _studio3DSelectedNode as MeshInstance3D;
+        if (target == null && _studio3DSelectedNode == null && _studio3DEditorObjects.Count > 0)
+            target = _studio3DEditorObjects[0];
+        if (target != null)
+        {
+            var index = _studio3DHierarchyNodes.IndexOf(target);
+            if (index >= 0) SelectStudio3DHierarchyNode(index);
+        }
+        else if (_studio3DEditorObjects.Count == 0)
+        {
+            _studio3DSelectedNode = null;
+            _studio3DSelectedObject = null;
+        }
     }
 
     private void RefreshStudio3DHierarchy()
     {
         if (_studio3DHierarchy == null) return;
         _studio3DHierarchy.Clear();
-        _studio3DHierarchyIndices.Clear();
+        _studio3DHierarchyNodes.Clear();
+        var rootItem = _studio3DHierarchy.CreateItem();
         var filter = _studio3DHierarchyFilter?.Text?.Trim() ?? "";
-        for (var i = 0; i < _studio3DEditorObjects.Count; i++)
+        if (_studio3DEditorRoot != null)
         {
-            var node = _studio3DEditorObjects[i];
-            if (!string.IsNullOrEmpty(filter) &&
-                !node.Name.ToString().Contains(filter, StringComparison.OrdinalIgnoreCase))
-                continue;
-            _studio3DHierarchy.AddItem("◇  " + node.Name);
-            _studio3DHierarchyIndices.Add(i);
-            if (node == _studio3DSelectedObject)
-                _studio3DHierarchy.Select(_studio3DHierarchyIndices.Count - 1);
+            foreach (Node child in _studio3DEditorRoot.GetChildren())
+                AddStudio3DHierarchyItem(child, rootItem, filter);
+        }
+
+        if (_studio3DSelectedNode != null)
+        {
+            var selectedIndex = _studio3DHierarchyNodes.IndexOf(_studio3DSelectedNode);
+            if (selectedIndex >= 0)
+            {
+                foreach (var item in EnumerateTreeItems(rootItem))
+                {
+                    if (item.GetMetadata(0).AsInt32() == selectedIndex)
+                    {
+                        item.Select(0);
+                        break;
+                    }
+                }
+            }
         }
     }
+
+    private void AddStudio3DHierarchyItem(Node node, TreeItem parent, string filter)
+    {
+        if (node is not Node3D node3D) return;
+        var name = node3D.Name.ToString();
+        if (name is "Ground" or "KeyLight" or "Studio3DEditorCamera" or "Studio3DClientCamera") return;
+        if (!string.IsNullOrEmpty(filter))
+        {
+            if (name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                var item = _studio3DHierarchy!.CreateItem(parent);
+                var index = _studio3DHierarchyNodes.Count;
+                _studio3DHierarchyNodes.Add(node3D);
+                item.SetText(0, $"{GetStudio3DNodeGlyph(node3D)} {name}");
+                item.SetMetadata(0, index);
+                item.SetTooltipText(0, node3D.GetClass());
+            }
+            foreach (Node child in node3D.GetChildren()) AddStudio3DHierarchyItem(child, parent, filter);
+            return;
+        }
+
+        var treeItem = _studio3DHierarchy!.CreateItem(parent);
+        var nodeIndex = _studio3DHierarchyNodes.Count;
+        _studio3DHierarchyNodes.Add(node3D);
+        treeItem.SetText(0, $"{GetStudio3DNodeGlyph(node3D)} {name}");
+        treeItem.SetMetadata(0, nodeIndex);
+        treeItem.SetTooltipText(0, node3D.GetClass());
+        foreach (Node child in node3D.GetChildren()) AddStudio3DHierarchyItem(child, treeItem, filter);
+    }
+
+    private static System.Collections.Generic.IEnumerable<TreeItem> EnumerateTreeItems(TreeItem parent)
+    {
+        for (var child = parent.GetFirstChild(); child != null; child = child.GetNext())
+        {
+            yield return child;
+            foreach (var descendant in EnumerateTreeItems(child)) yield return descendant;
+        }
+    }
+
+    private static string GetStudio3DNodeGlyph(Node3D node) => node switch
+    {
+        MeshInstance3D => "◇",
+        OmniLight3D or DirectionalLight3D or SpotLight3D => "☼",
+        Camera3D => "▣",
+        _ => "▸"
+    };
 
     private void SelectStudio3DEditorObject(int index)
     {
         if (index < 0 || index >= _studio3DEditorObjects.Count) return;
-        var node = _studio3DEditorObjects[index];
-        _studio3DSelectedObject = node;
+        var nodeIndex = _studio3DHierarchyNodes.IndexOf(_studio3DEditorObjects[index]);
+        if (nodeIndex >= 0) SelectStudio3DHierarchyNode(nodeIndex);
+    }
+
+    private void SelectStudio3DHierarchyNode(int index)
+    {
+        if (index < 0 || index >= _studio3DHierarchyNodes.Count) return;
+        var node = _studio3DHierarchyNodes[index];
+        _studio3DSelectedNode = node;
+        _studio3DSelectedObject = node as MeshInstance3D;
         _studio3DUpdatingInspector = true;
         if (_studio3DEditorName != null) _studio3DEditorName.Text = node.Name;
         SetSpin(_studio3DPositionX, node.Position.X);
@@ -491,8 +609,18 @@ public partial class Main
         SetSpin(_studio3DScaleX, node.Scale.X);
         SetSpin(_studio3DScaleY, node.Scale.Y);
         SetSpin(_studio3DScaleZ, node.Scale.Z);
-        if (_studio3DMaterialColor != null && node.MaterialOverride is StandardMaterial3D material)
-            _studio3DMaterialColor.Color = material.AlbedoColor;
+        var material = GetSelectedStudio3DMaterial();
+        if (_studio3DMaterialColor != null)
+        {
+            _studio3DMaterialColor.Disabled = material == null;
+            if (material != null) _studio3DMaterialColor.Color = material.AlbedoColor;
+        }
+        if (_studio3DMetallic != null) _studio3DMetallic.Editable = material != null;
+        if (_studio3DRoughness != null) _studio3DRoughness.Editable = material != null;
+        if (_studio3DTransparent != null) _studio3DTransparent.Disabled = material == null;
+        SetSpin(_studio3DMetallic, material?.Metallic ?? 0f);
+        SetSpin(_studio3DRoughness, material?.Roughness ?? 0.78f);
+        if (_studio3DTransparent != null) _studio3DTransparent.ButtonPressed = material?.Transparency == BaseMaterial3D.TransparencyEnum.Alpha;
         _studio3DUpdatingInspector = false;
         RefreshStudio3DHierarchy();
     }
@@ -504,12 +632,10 @@ public partial class Main
 
     private void ApplySelectedStudio3DTransform()
     {
-        var node = _studio3DSelectedObject;
+        var node = _studio3DSelectedNode;
         if (_studio3DUpdatingInspector || node == null) return;
-
         if (_studio3DEditorName != null && !string.IsNullOrWhiteSpace(_studio3DEditorName.Text))
             node.Name = _studio3DEditorName.Text.Trim();
-
         node.Position = new Vector3(
             (float)(_studio3DPositionX?.Value ?? node.Position.X),
             (float)(_studio3DPositionY?.Value ?? node.Position.Y),
@@ -522,183 +648,296 @@ public partial class Main
             (float)(_studio3DScaleX?.Value ?? node.Scale.X),
             (float)(_studio3DScaleY?.Value ?? node.Scale.Y),
             (float)(_studio3DScaleZ?.Value ?? node.Scale.Z));
-        RefreshStudio3DEditorSelector(node);
-        Toast("Transformación aplicada");
+
+        if (_studio3DSelectedObject != null)
+        {
+            var material = GetOrCreateSelectedStudio3DMaterial();
+            material.Metallic = (float)(_studio3DMetallic?.Value ?? material.Metallic);
+            material.Roughness = (float)(_studio3DRoughness?.Value ?? material.Roughness);
+            if (_studio3DTransparent?.ButtonPressed == true)
+                material.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+            else if (material.Transparency == BaseMaterial3D.TransparencyEnum.Alpha)
+                material.Transparency = BaseMaterial3D.TransparencyEnum.Disabled;
+        }
+        RefreshStudio3DEditorSelector(_studio3DSelectedObject);
+        Toast("Propiedades de la instancia aplicadas.");
     }
 
     private void DuplicateSelectedStudio3DObject()
     {
-        var original = _studio3DSelectedObject;
-        if (original == null || _studio3DEditorRoot == null) return;
-        var materialColor = original.MaterialOverride is StandardMaterial3D material
-            ? material.AlbedoColor
-            : new Color(0.68f, 0.48f, 0.88f);
-        var duplicate = CreateStudio3DPrimitiveNode(
-            _studio3DEditorRoot,
-            GetStudio3DPrimitiveType(original),
-            original.Name + "_Copy",
-            original.Position + new Vector3(1, 0, 0),
-            original.RotationDegrees,
-            original.Scale,
-            materialColor);
-        _studio3DEditorObjects.Add(duplicate);
-        RefreshStudio3DEditorSelector(duplicate);
-        Toast("Objeto duplicado");
+        var original = _studio3DSelectedNode;
+        if (original == null) return;
+        var duplicate = original.Duplicate() as Node3D;
+        if (duplicate == null) { Toast("No se pudo duplicar la instancia seleccionada.", true); return; }
+        duplicate.Name = original.Name + "_Copy";
+        original.GetParent()?.AddChild(duplicate);
+        duplicate.Position += new Vector3(1, 0, 0);
+        RefreshStudio3DEditorSelector();
+        var index = _studio3DHierarchyNodes.IndexOf(duplicate);
+        if (index >= 0) SelectStudio3DHierarchyNode(index);
+        Toast("Instancia duplicada con su jerarquía y recursos.");
     }
 
     private void RemoveSelectedStudio3DObject()
     {
-        var node = _studio3DSelectedObject;
-        if (node == null) return;
-        _studio3DEditorObjects.Remove(node);
+        var node = _studio3DSelectedNode;
+        if (node == null || node == _studio3DEditorRoot) return;
+        node.GetParent()?.RemoveChild(node);
         node.QueueFree();
+        _studio3DSelectedNode = null;
         _studio3DSelectedObject = null;
         RefreshStudio3DEditorSelector();
+        Toast("Instancia eliminada de la escena.");
     }
 
     private void FocusSelectedStudio3DObject()
     {
-        if (_studio3DEditorCamera == null || _studio3DSelectedObject == null) return;
-        var target = _studio3DSelectedObject.GlobalPosition;
-        var offset = _studio3DEditorCamera.GlobalPosition - target;
-        if (offset.Length() < 0.5f) offset = new Vector3(7, 6, 9);
-        _studio3DEditorCamera.GlobalPosition = target + offset.Normalized() * Math.Clamp(offset.Length(), 4f, 30f);
-        _studio3DEditorCamera.LookAt(target, Vector3.Up);
+        if (_studio3DEditorCamera == null || _studio3DSelectedNode == null) return;
+        _studio3DEditorOrbitTarget = _studio3DSelectedNode is MeshInstance3D mesh && mesh.Mesh != null
+            ? mesh.GlobalPosition + mesh.Mesh.GetAabb().GetCenter()
+            : _studio3DSelectedNode.GlobalPosition;
+        _studio3DEditorOrbitDistance = Math.Clamp(_studio3DEditorOrbitDistance, 3f, 40f);
+        UpdateStudio3DEditorOrbitCamera();
+    }
+
+    private void HandleStudio3DEditorViewportInput(InputEvent input)
+    {
+        if (_studio3DEditorCamera == null) return;
+        if (input is InputEventMouseButton mouseButton)
+        {
+            if (mouseButton.ButtonIndex == MouseButton.Right)
+            {
+                _studio3DEditorOrbitDragging = mouseButton.Pressed;
+                if (_studio3DEditorOrbitDragging) GetViewport().SetInputAsHandled();
+                return;
+            }
+            if (mouseButton.Pressed && mouseButton.ButtonIndex is MouseButton.WheelUp or MouseButton.WheelDown)
+            {
+                _studio3DEditorOrbitDistance = Mathf.Clamp(
+                    _studio3DEditorOrbitDistance * (mouseButton.ButtonIndex == MouseButton.WheelUp ? 0.88f : 1.14f), 1.5f, 250f);
+                UpdateStudio3DEditorOrbitCamera();
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+        }
+        else if (input is InputEventMouseMotion motion && _studio3DEditorOrbitDragging)
+        {
+            _studio3DEditorOrbitYaw -= motion.Relative.X * 0.008f;
+            _studio3DEditorOrbitPitch = Mathf.Clamp(_studio3DEditorOrbitPitch - motion.Relative.Y * 0.008f, -1.45f, 1.45f);
+            UpdateStudio3DEditorOrbitCamera();
+            GetViewport().SetInputAsHandled();
+        }
+    }
+
+    private void UpdateStudio3DEditorOrbitCamera()
+    {
+        if (_studio3DEditorCamera == null) return;
+        var horizontal = Mathf.Cos(_studio3DEditorOrbitPitch) * _studio3DEditorOrbitDistance;
+        var offset = new Vector3(
+            Mathf.Sin(_studio3DEditorOrbitYaw) * horizontal,
+            Mathf.Sin(_studio3DEditorOrbitPitch) * _studio3DEditorOrbitDistance,
+            Mathf.Cos(_studio3DEditorOrbitYaw) * horizontal);
+        _studio3DEditorCamera.GlobalPosition = _studio3DEditorOrbitTarget + offset;
+        _studio3DEditorCamera.LookAt(_studio3DEditorOrbitTarget, Vector3.Up);
     }
 
     private void ResetSelectedStudio3DTransform()
     {
-        if (_studio3DSelectedObject == null) return;
-        _studio3DSelectedObject.Position = Vector3.Zero;
-        _studio3DSelectedObject.RotationDegrees = Vector3.Zero;
-        _studio3DSelectedObject.Scale = Vector3.One;
-        SelectStudio3DEditorObject(_studio3DEditorObjects.IndexOf(_studio3DSelectedObject));
+        if (_studio3DSelectedNode == null) return;
+        _studio3DSelectedNode.Position = Vector3.Zero;
+        _studio3DSelectedNode.RotationDegrees = Vector3.Zero;
+        _studio3DSelectedNode.Scale = Vector3.One;
+        RefreshStudio3DEditorSelector(_studio3DSelectedObject);
         Toast("Transformación restablecida.");
     }
 
     private void ResetStudio3DEditorCamera()
     {
         if (_studio3DEditorCamera == null) return;
-        _studio3DEditorCamera.Position = new Vector3(7, 6, 9);
-        _studio3DEditorCamera.LookAt(new Vector3(0, 0.5f, 0), Vector3.Up);
+        _studio3DEditorOrbitTarget = new Vector3(0, 0.5f, 0);
+        _studio3DEditorOrbitDistance = 12f;
+        _studio3DEditorOrbitYaw = 0.66f;
+        _studio3DEditorOrbitPitch = 0.42f;
+        UpdateStudio3DEditorOrbitCamera();
     }
 
-    private static void ZoomStudio3DCamera(Camera3D? camera, float factor)
+    private void ZoomStudio3DEditorCamera(float factor)
     {
-        if (camera == null) return;
-        camera.Position *= factor;
-        camera.LookAt(new Vector3(0, 0.5f, 0), Vector3.Up);
+        _studio3DEditorOrbitDistance = Mathf.Clamp(_studio3DEditorOrbitDistance * factor, 1.5f, 250f);
+        UpdateStudio3DEditorOrbitCamera();
     }
 
     private async Task SaveStudio3DEditorSceneAsync()
     {
         try
         {
-            var path = await PickSaveFileAsync("Guardar escena 3D", "escena_3d.atpf");
+            if (_studio3DEditorRoot == null) throw new InvalidOperationException("El editor 3D no está inicializado.");
+            var path = await PickSaveFileAsync("Exportar escena o modelo", "escena.atpf");
             if (string.IsNullOrWhiteSpace(path)) return;
-
-            var document = new Atpf3DDocument { name = Path.GetFileNameWithoutExtension(path) };
-            foreach (var node in _studio3DEditorObjects)
+            var documentName = Path.GetFileNameWithoutExtension(path);
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            byte[] bytes;
+            switch (extension)
             {
-                document.instances.Add(new Atpf3DInstance
-                {
-                    name = node.Name,
-                    type = GetStudio3DPrimitiveType(node),
-                    position = new[] { node.Position.X, node.Position.Y, node.Position.Z },
-                    rotation = new[] { node.RotationDegrees.X, node.RotationDegrees.Y, node.RotationDegrees.Z },
-                    scale = new[] { node.Scale.X, node.Scale.Y, node.Scale.Z },
-                    color = node.MaterialOverride is StandardMaterial3D material
-                        ? new[] { material.AlbedoColor.R, material.AlbedoColor.G, material.AlbedoColor.B, material.AlbedoColor.A }
-                        : new[] { 0.68f, 0.48f, 0.88f, 1f }
-                });
+                case ".atpf":
+                    bytes = AltoriaPlaceImporter.Export(_studio3DEditorRoot, documentName);
+                    var normalized = AtpfCodec.NormalizeForPublishing(bytes, documentName);
+                    if (!normalized.ok) throw new InvalidDataException(normalized.error);
+                    bytes = normalized.bytes;
+                    break;
+                case ".atpm": bytes = AltoriaModelExporter.Export(_studio3DEditorRoot, documentName, "ATPM"); break;
+                case ".atml": bytes = AltoriaModelExporter.Export(_studio3DEditorRoot, documentName, "ATML"); break;
+                case ".atxm": bytes = AltoriaModelExporter.Export(_studio3DEditorRoot, documentName, "ATXM"); break;
+                case ".glb":
+                case ".gltf":
+                    AltoriaGLBImporter.ExportFile(_studio3DEditorRoot, path);
+                    Toast($"Escena exportada: {Path.GetFileName(path)}");
+                    return;
+                default: throw new InvalidDataException("Formato de salida no compatible. Usa ATPF, ATPM, ATML, ATXM, GLB o glTF.");
             }
+            await File.WriteAllBytesAsync(path, bytes);
+            Toast($"Escena exportada: {Path.GetFileName(path)} · {bytes.Length / 1024} KiB");
+        }
+        catch (Exception ex) { Toast("No se pudo guardar la escena: " + ex.Message, true); }
+    }
 
-            var payload = new Dictionary<string, object?>
-            {
-                ["name"] = document.name,
-                ["engine_version"] = document.engine_version,
-                ["instances"] = document.instances,
-                ["assets"] = document.assets
-            };
-            var bytes = AtpfCodec.Encode(payload, _studio3DEditorBinaryTail, AtpfCodec.MaxPlaceBytes);
-            var normalized = AtpfCodec.NormalizeForPublishing(bytes, document.name);
-            if (!normalized.ok) throw new InvalidDataException(normalized.error);
-            File.WriteAllBytes(path, normalized.bytes);
-            Toast($"Escena 3D guardada: {Path.GetFileName(path)}");
-        }
-        catch (Exception ex)
+    private async Task ImportStudio3DAssetAsync()
+    {
+        try
         {
-            Toast("No se pudo guardar la escena 3D: " + ex.Message, true);
+            if (_studio3DEditorRoot == null) throw new InvalidOperationException("El editor 3D no está inicializado.");
+            var path = await PickAssetFileAsync("Importar modelo o escena Altoria");
+            if (string.IsNullOrWhiteSpace(path)) return;
+            var imported = AltoriaAssetImportService.ImportFile(path);
+            imported.Name = Path.GetFileNameWithoutExtension(path);
+            _studio3DEditorRoot.AddChild(imported);
+            _studio3DEditorImportedRoots.Add(imported);
+            CollectStudio3DMeshes(imported, _studio3DEditorObjects);
+            RefreshStudio3DEditorSelector(_studio3DEditorObjects.Count > 0 ? _studio3DEditorObjects[^1] : null);
+            Toast($"Importado {Path.GetFileName(path)} · {_studio3DEditorObjects.Count} mallas en escena.");
         }
+        catch (Exception ex) { Toast("No se pudo importar el recurso: " + ex.Message, true); }
+    }
+
+    private static void CollectStudio3DMeshes(Node node, List<MeshInstance3D> output)
+    {
+        var name = node.Name.ToString();
+        if (name is "Ground" or "KeyLight" or "Studio3DEditorCamera" or "Studio3DClientCamera") return;
+        if (node is MeshInstance3D mesh && mesh.Mesh != null) output.Add(mesh);
+        foreach (Node child in node.GetChildren()) CollectStudio3DMeshes(child, output);
+    }
+
+    private void ClearStudio3DEditorContents()
+    {
+        if (_studio3DEditorRoot == null) return;
+        foreach (Node child in _studio3DEditorRoot.GetChildren())
+        {
+            var name = child.Name.ToString();
+            if (name is "Ground" or "KeyLight" or "Studio3DEditorCamera") continue;
+            _studio3DEditorRoot.RemoveChild(child);
+            child.QueueFree();
+        }
+        _studio3DEditorObjects.Clear();
+        _studio3DEditorImportedRoots.Clear();
+        _studio3DSelectedObject = null;
+        _studio3DSelectedNode = null;
     }
 
     private async Task LoadStudio3DEditorSceneAsync()
     {
         try
         {
-            var path = await PickFileAsync("Abrir escena ATPF 3D");
-            if (string.IsNullOrWhiteSpace(path)) return;
-            var loaded = ReadAtpf3DDocument(path);
-            var instances = loaded.Instances;
             if (_studio3DEditorRoot == null) return;
-
-            foreach (var oldNode in _studio3DEditorObjects) oldNode.QueueFree();
-            _studio3DEditorObjects.Clear();
-            _studio3DSelectedObject = null;
-
-            foreach (var instance in instances)
-            {
-                var node = CreateStudio3DPrimitiveNode(
-                    _studio3DEditorRoot, instance.type, instance.name,
-                    ToVector3(instance.position, Vector3.Zero),
-                    ToVector3(instance.rotation, Vector3.Zero),
-                    ToVector3(instance.scale, Vector3.One),
-                    ToColor(instance.color));
-                _studio3DEditorObjects.Add(node);
-            }
-
-            _studio3DEditorBinaryTail = loaded.BinaryTail;
+            var path = await PickAssetFileAsync("Abrir escena o modelo");
+            if (string.IsNullOrWhiteSpace(path)) return;
+            var imported = AltoriaAssetImportService.ImportFile(path);
+            ClearStudio3DEditorContents();
+            imported.Name = Path.GetFileNameWithoutExtension(path);
+            _studio3DEditorRoot.AddChild(imported);
+            _studio3DEditorImportedRoots.Add(imported);
+            CollectStudio3DMeshes(imported, _studio3DEditorObjects);
             RefreshStudio3DEditorSelector(_studio3DEditorObjects.Count > 0 ? _studio3DEditorObjects[0] : null);
-            Toast($"Escena cargada: {_studio3DEditorObjects.Count} objetos");
+            Toast($"Escena cargada: {_studio3DEditorObjects.Count} mallas · {Path.GetFileName(path)}");
         }
-        catch (Exception ex)
-        {
-            Toast("No se pudo abrir la escena ATPF: " + ex.Message, true);
-        }
+        catch (Exception ex) { Toast("No se pudo abrir la escena: " + ex.Message, true); }
     }
 
     private async Task LoadStudio3DClientSceneAsync()
     {
         try
         {
-            var path = await PickFileAsync("Abrir mundo ATPF 3D");
+            var path = await PickAssetFileAsync("Abrir archivo para previsualizar");
             if (string.IsNullOrWhiteSpace(path)) return;
-            var loaded = ReadAtpf3DDocument(path);
-            var instances = loaded.Instances;
             if (_studio3DClientContent == null) return;
-
             foreach (var child in _studio3DClientContent.GetChildren())
             {
                 _studio3DClientContent.RemoveChild(child);
                 child.QueueFree();
             }
-
-            foreach (var instance in instances)
-            {
-                CreateStudio3DPrimitiveNode(
-                    _studio3DClientContent, instance.type, instance.name,
-                    ToVector3(instance.position, Vector3.Zero),
-                    ToVector3(instance.rotation, Vector3.Zero),
-                    ToVector3(instance.scale, Vector3.One),
-                    ToColor(instance.color));
-            }
-
-            Toast($"Cliente 3D: mundo cargado con {instances.Count} objetos");
+            var imported = AltoriaAssetImportService.ImportFile(path);
+            _studio3DClientContent.AddChild(imported);
+            Toast($"Preview cargada: {Path.GetFileName(path)}");
         }
-        catch (Exception ex)
+        catch (Exception ex) { Toast("No se pudo cargar la previsualización: " + ex.Message, true); }
+    }
+
+    private void AddStudio3DLight()
+    {
+        if (_studio3DEditorRoot == null) return;
+        var selectedPosition = _studio3DSelectedNode?.Position ?? Vector3.Zero;
+        var light = new OmniLight3D
         {
-            Toast("No se pudo cargar el mundo 3D: " + ex.Message, true);
+            Name = "PointLight_" + (_studio3DEditorRoot.GetChildCount() + 1),
+            Position = selectedPosition + new Vector3(0, 3, 0),
+            OmniRange = 12f,
+            LightEnergy = 1.5f,
+            ShadowEnabled = true
+        };
+        GetStudio3DInsertParent().AddChild(light);
+        RefreshStudio3DEditorSelector();
+        var index = _studio3DHierarchyNodes.IndexOf(light);
+        if (index >= 0) SelectStudio3DHierarchyNode(index);
+        Toast("Luz puntual añadida a la escena.");
+    }
+
+    private void AddStudio3DCamera()
+    {
+        if (_studio3DEditorRoot == null) return;
+        var camera = new Camera3D
+        {
+            Name = "Camera_" + (_studio3DEditorRoot.GetChildCount() + 1),
+            Position = (_studio3DSelectedNode?.Position ?? Vector3.Zero) + new Vector3(0, 2, 6),
+            Fov = 70
+        };
+        camera.LookAt(_studio3DSelectedNode?.GlobalPosition ?? Vector3.Zero, Vector3.Up);
+        GetStudio3DInsertParent().AddChild(camera);
+        RefreshStudio3DEditorSelector();
+        var index = _studio3DHierarchyNodes.IndexOf(camera);
+        if (index >= 0) SelectStudio3DHierarchyNode(index);
+        Toast("Cámara añadida a la escena.");
+    }
+
+    private StandardMaterial3D? GetSelectedStudio3DMaterial()
+    {
+        var node = _studio3DSelectedObject;
+        if (node == null) return null;
+        if (node.MaterialOverride is StandardMaterial3D overrideMaterial) return overrideMaterial;
+        if (node.Mesh != null && node.Mesh.GetSurfaceCount() > 0)
+        {
+            var active = node.GetActiveMaterial(0) as StandardMaterial3D;
+            return active;
         }
+        return null;
+    }
+
+    private StandardMaterial3D GetOrCreateSelectedStudio3DMaterial()
+    {
+        var node = _studio3DSelectedObject ?? throw new InvalidOperationException("No hay una malla seleccionada.");
+        if (node.MaterialOverride is StandardMaterial3D overrideMaterial) return overrideMaterial;
+        var active = GetSelectedStudio3DMaterial();
+        var copy = active != null ? (StandardMaterial3D)active.Duplicate() : new StandardMaterial3D();
+        node.MaterialOverride = copy;
+        return copy;
     }
 
     private static (List<Atpf3DInstance> Instances, byte[] BinaryTail) ReadAtpf3DDocument(string path)
