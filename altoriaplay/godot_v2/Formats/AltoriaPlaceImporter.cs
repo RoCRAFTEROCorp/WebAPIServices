@@ -116,8 +116,8 @@ public static class AltoriaPlaceImporter
         if (mesh == null) return;
         for (var surfaceIndex = 0; surfaceIndex < mesh.GetSurfaceCount(); surfaceIndex++)
         {
-            if (mesh.SurfaceGetPrimitiveType(surfaceIndex) != Mesh.PrimitiveType.Triangles)
-                throw new InvalidDataException("ATPF can only export triangle mesh surfaces. Convert line/point surfaces to triangles first.");
+            if (!AltoriaMeshAssetCodec.IsTriangleSurface(mesh, surfaceIndex))
+                throw new InvalidDataException("ATPF can only export triangle mesh surfaces. Convert line/point/custom surfaces to triangles first.");
             var arrays = mesh.SurfaceGetArrays(surfaceIndex);
             if (arrays.Count <= (int)Mesh.ArrayType.Vertex) continue;
             var vertices = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array();
@@ -214,7 +214,7 @@ public static class AltoriaPlaceImporter
             ExportTexture(material.MetallicTexture, meshAssetId, "metallicRoughness", writer, tail, manifest);
             ExportTexture(material.NormalTexture, meshAssetId, "normal", writer, tail, manifest);
             ExportTexture(material.EmissionTexture, meshAssetId, "emissive", writer, tail, manifest);
-            ExportTexture(material.AoTexture, meshAssetId, "occlusion", writer, tail, manifest);
+            ExportTexture(material.AOTexture, meshAssetId, "occlusion", writer, tail, manifest);
         }
     }
 

@@ -26,6 +26,15 @@ public partial class Main
     private JsonElement _activePlayerBuildDocument;
     private byte[] _activePlayerBuildBinaryTail = Array.Empty<byte>();
 
+    // Shared by the Player viewport controls. Kept in this partial file so the
+    // Player does not depend on editor-only/nested Studio project sources.
+    private static void ZoomStudio3DCamera(Camera3D? camera, float factor)
+    {
+        if (camera == null || !float.IsFinite(factor) || factor <= 0f) return;
+        camera.Position *= factor;
+        camera.LookAt(new Vector3(0f, 0.5f, 0f), Vector3.Up);
+    }
+
     private async Task BuildPlayerPage()
     {
         ClearPage();
