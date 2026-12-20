@@ -65,6 +65,7 @@
       "allowed_asset_types": [
         "model",
         "mesh",
+        "glb",
         "xml",
         "game",
         "atpf",

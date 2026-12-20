@@ -553,6 +553,12 @@ public partial class Main
 		if (!string.IsNullOrEmpty(category)) q["category"] = category;
 		return GetAsync($"{ApiRoot}/users/{userId}/inventory", q);
 	}
+	public Task<ApiResult> GetMyInventoryAsync(string category = "")
+	{
+		var q = new Dictionary<string, string>();
+		if (!string.IsNullOrEmpty(category)) q["category"] = category;
+		return GetAsync($"{ApiRoot}/users/me/inventory", q);
+	}
 
 	public Task<ApiResult> GetInventoryCategoriesAsync() => GetAsync($"{ApiRoot}/inventory/categories");
 

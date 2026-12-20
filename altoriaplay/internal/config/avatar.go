@@ -110,7 +110,7 @@ func DefaultBodyColors() map[string]string {
 // equipped on a character.
 func IsWearableAssetType(assetType string) bool {
 	switch strings.ToLower(strings.TrimSpace(assetType)) {
-	case "decal", "dynamichead", "faces", "bodyparts", "hat", "faceaccessory",
+	case "decal", "dynamichead", "faces", "bodyparts", "bundle", "accessories", "classicclothing", "tops", "bottoms", "shoes", "hat", "faceaccessory",
 		"neckaccessory", "shoulderaccessory", "frontaccessory", "backaccessory",
 		"waistaccessory", "gear", "tshirt", "shirt", "pants", "hairaccessory",
 		"tshirtaccessory", "shirtaccessory", "sweateraccessory", "jacketaccessory",
@@ -124,7 +124,7 @@ func IsWearableAssetType(assetType string) bool {
 
 func IsSupportedCatalogAssetType(assetType string) bool {
 	switch strings.ToLower(strings.TrimSpace(assetType)) {
-	case "model", "mesh", "xml", "game", "atpf", "atpm", "atml", "atxm", "decal", "modelasset", "plugin",
+	case "model", "mesh", "glb", "xml", "game", "atpf", "atpm", "atml", "atxm", "decal", "modelasset", "plugin",
 		"animation", "audio", "meshpart", "dynamichead", "video", "bundle",
 		"accessories", "classicclothing", "tops", "bottoms", "shoes", "place",
 		"badge", "gamepass", "faces":
@@ -136,7 +136,7 @@ func IsSupportedCatalogAssetType(assetType string) bool {
 
 func DefaultCatalogAssetTypes() []string {
 	return []string{
-		"model", "mesh", "xml", "game", "atpf", "atpm", "atml", "atxm", "Decal", "Plugin", "Animation",
+		"model", "mesh", "glb", "xml", "game", "atpf", "atpm", "atml", "atxm", "Decal", "Plugin", "Animation",
 		"Audio", "MeshPart", "DynamicHead", "Video", "Bundle", "Accessories",
 		"Hat", "FaceAccessory", "NeckAccessory", "ShoulderAccessory", "FrontAccessory",
 		"BackAccessory", "WaistAccessory", "Gear", "ClassicClothing", "TShirt", "Shirt",

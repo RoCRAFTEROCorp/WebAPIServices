@@ -55,3 +55,56 @@ func TestValidateGLBRejectsBadLengthAndVersion(t *testing.T) {
 		t.Fatal("GLB 1.0 container was accepted")
 	}
 }
+
+func buildGLBForJSON(t *testing.T, jsonText string, binaryChunk []byte) []byte {
+	t.Helper()
+	jsonChunk := []byte(jsonText)
+	for len(jsonChunk)%4 != 0 {
+		jsonChunk = append(jsonChunk, ' ')
+	}
+	for len(binaryChunk)%4 != 0 {
+		binaryChunk = append(binaryChunk, 0)
+	}
+	total := 12 + 8 + len(jsonChunk)
+	if binaryChunk != nil {
+		total += 8 + len(binaryChunk)
+	}
+	out := make([]byte, 12, total)
+	binary.LittleEndian.PutUint32(out[0:4], glbMagic)
+	binary.LittleEndian.PutUint32(out[4:8], 2)
+	binary.LittleEndian.PutUint32(out[8:12], uint32(total))
+	header := make([]byte, 8)
+	binary.LittleEndian.PutUint32(header[0:4], uint32(len(jsonChunk)))
+	binary.LittleEndian.PutUint32(header[4:8], glbJSONChunk)
+	out = append(out, header...)
+	out = append(out, jsonChunk...)
+	if binaryChunk != nil {
+		binary.LittleEndian.PutUint32(header[0:4], uint32(len(binaryChunk)))
+		binary.LittleEndian.PutUint32(header[4:8], glbBINChunk)
+		out = append(out, header...)
+		out = append(out, binaryChunk...)
+	}
+	return out
+}
+
+func TestValidateGLBChecksMeshAccessorAndNodeReferences(t *testing.T) {
+	valid := `{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}`
+	if err := ValidateGLB(buildGLBForJSON(t, valid, make([]byte, 36))); err != nil {
+		t.Fatalf("valid mesh GLB rejected: %v", err)
+	}
+	badAccessor := `{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"bufferViews":[{"buffer":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}]}`
+	if err := ValidateGLB(buildGLBForJSON(t, badAccessor, make([]byte, 12))); err == nil {
+		t.Fatal("GLB accessor extending beyond its bufferView was accepted")
+	}
+	badNode := `{"asset":{"version":"2.0"},"nodes":[{"children":[1]},{"children":[0]}]}`
+	if err := ValidateGLB(buildGLBForJSON(t, badNode, nil)); err == nil {
+		t.Fatal("cyclic GLB node hierarchy was accepted")
+	}
+}
+
+func TestValidateGLBRejectsDuplicateJSONKeys(t *testing.T) {
+	duplicate := `{"asset":{"version":"2.0","version":"1.0"}}`
+	if err := ValidateGLB(buildGLBForJSON(t, duplicate, nil)); err == nil {
+		t.Fatal("GLB with duplicate JSON keys was accepted")
+	}
+}

@@ -276,3 +276,11 @@ func TestValidateAllowsGlobalBodyCapBelowGroupUploadBudget(t *testing.T) {
 		t.Fatalf("server.max_body_bytes = %d, want %d", cfg.Server.MaxBodyBytes, 10<<20)
 	}
 }
+
+func TestCompositeAvatarCatalogTypesAreWearable(t *testing.T) {
+	for _, kind := range []string{"Accessories", "ClassicClothing", "Tops", "Bottoms", "Shoes", "Bundle"} {
+		if !IsWearableAssetType(kind) {
+			t.Errorf("%q should be accepted as an avatar-compatible catalog type", kind)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package formats
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -219,5 +220,56 @@ func TestATPMAndATXMValidationRejectMalformedInstanceData(t *testing.T) {
 	}
 	if err := ValidateATXM(atxm); err == nil {
 		t.Fatal("ATXM validator accepted an invalid transform")
+	}
+}
+
+func TestValidateATPFRejectsOutOfRangeBinaryAsset(t *testing.T) {
+	doc := &ATDocument{Name: "asset manifest", Instances: []Instance{}, Assets: []Asset{{Kind: "texture", ID: "texture-1", Offset: 3, Length: 4}}}
+	raw, err := EncodeATPF(doc, []byte{1, 2, 3, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(raw); err == nil {
+		t.Fatal("ATPF accepted an asset range outside its binary tail")
+	}
+}
+
+func TestATPFValidatesStudioBinaryMeshManifest(t *testing.T) {
+	identity := []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+	tail := make([]byte, 42) // 3 P3F32 vertices followed by 3 U16 indices.
+	tail[36], tail[38], tail[40] = 0, 1, 2
+	doc := &ATDocument{
+		Name: "binary mesh place", EngineVersion: "altoria-1.0",
+		Instances:    []Instance{{ID: "meshpart-1", Class: "MeshPart", Name: "Triangle", Transform: identity}},
+		BinaryAssets: []BinaryAssetRef{{ID: "mesh-1", Kind: "mesh", InstanceID: "meshpart-1", VertexFormat: "P3F32", IndexFormat: "U16", VertexOffset: 0, VertexLength: 36, IndexOffset: 36, IndexLength: 6, VertexCount: 3, VertexStride: 12, IndexCount: 3, BaseColor: [4]float64{1, 1, 1, 1}, AttachmentRotation: [4]float64{0, 0, 0, 1}, AttachmentScale: [3]float64{1, 1, 1}, Roughness: 1, AlphaCutoff: 0.5, NormalScale: 1, OcclusionStrength: 1, AlphaMode: "OPAQUE"}},
+	}
+	raw, err := EncodeATPF(doc, tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(raw); err != nil {
+		t.Fatalf("valid binary mesh manifest rejected: %v", err)
+	}
+
+	badTail := append([]byte(nil), tail...)
+	badTail[40] = 3
+	bad, err := EncodeATPF(doc, badTail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateATPF(bad); err == nil {
+		t.Fatal("ATPF accepted an index outside the mesh vertex range")
+	}
+}
+
+func TestATPFAllowsOmittedIdentityTransform(t *testing.T) {
+	raw := []byte(`{"name":"identity default","engine_version":"altoria-1.0","instances":[{"id":"root","class":"Folder","name":"Root"}]}`)
+	var payload bytes.Buffer
+	payload.WriteString(MagicATPF)
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(FormatVer))
+	_ = binary.Write(&payload, binary.LittleEndian, uint32(len(raw)))
+	payload.Write(raw)
+	if err := ValidateATPF(payload.Bytes()); err != nil {
+		t.Fatalf("ATPF should default an omitted transform to identity: %v", err)
 	}
 }

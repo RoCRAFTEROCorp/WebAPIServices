@@ -137,8 +137,20 @@ func TestPurchaseCatalogItemCannotChargeTwice(t *testing.T) {
 	}
 
 	second := purchase()
-	if second.Code != http.StatusConflict {
-		t.Fatalf("second purchase should be rejected with 409, got %d: %s", second.Code, second.Body.String())
+	if second.Code != http.StatusOK {
+		t.Fatalf("repeat purchase should be an idempotent success, got %d: %s", second.Code, second.Body.String())
+	}
+	var repeatResponse struct {
+		Data struct {
+			AlreadyOwned bool  `json:"already_owned"`
+			Charged      int64 `json:"charged"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(second.Body.Bytes(), &repeatResponse); err != nil {
+		t.Fatalf("decode repeat purchase response: %v", err)
+	}
+	if !repeatResponse.Data.AlreadyOwned || repeatResponse.Data.Charged != 0 {
+		t.Fatalf("repeat purchase must report existing ownership without charging: %#v", repeatResponse.Data)
 	}
 
 	var buyerBalance, creatorBalance int64
@@ -164,5 +176,69 @@ func TestPurchaseCatalogItemCannotChargeTwice(t *testing.T) {
 	}
 	if inventoryCount != 1 || purchaseTransactionCount != 1 {
 		t.Fatalf("purchase duplicated: inventory rows=%d, purchase transactions=%d", inventoryCount, purchaseTransactionCount)
+	}
+}
+
+func TestPurchaseCatalogItemRecoversLegacyLedgerWithoutChargingAgain(t *testing.T) {
+	st, err := store.OpenWithConfig(store.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "catalog-recovery.db"), MaxOpenConns: 1})
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer st.Close()
+	now := time.Now().Unix()
+	for _, user := range []struct{ username, email string }{{"legacy-buyer", "legacy-buyer@example.test"}, {"legacy-creator", "legacy-creator@example.test"}} {
+		if _, err := st.DB.Exec(`INSERT INTO users(username,email,password_hash,presence,created_at) VALUES(?,?,?,?,?)`, user.username, user.email, "unused", 0, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.DB.Exec(`INSERT INTO wallets(user_id,bricks) VALUES(1,40)`); err != nil {
+		t.Fatal(err)
+	}
+	itemResult, err := st.DB.Exec(`INSERT INTO catalog_items(name,description,price_bricks,asset_type,asset_blob,creator_id,published,created_at) VALUES(?,?,?,?,?,?,1,?)`, "Legacy Cap", "Previously charged", 10, "Hat", []byte("asset"), 2, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemID, err := itemResult.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the old bug: the debit/ledger was committed but inventory was not.
+	if _, err := st.DB.Exec(`INSERT INTO transactions(user_id,amount,kind,description,created_at) VALUES(?,?,?,?,?)`, 1, -10, "purchase", "Catalog purchase #"+itoa(itemID), now); err != nil {
+		t.Fatal(err)
+	}
+	manager := auth.New(time.Hour)
+	token, err := manager.Issue(st, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/catalog/"+strconv.FormatInt(itemID, 10)+"/purchase", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.SetPathValue("id", strconv.FormatInt(itemID, 10))
+	rec := httptest.NewRecorder()
+	PurchaseCatalogItem(st, manager).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy purchase recovery returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Recovered bool  `json:"inventory_recovered"`
+			Charged   int64 `json:"charged"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Data.Recovered || response.Data.Charged != 0 {
+		t.Fatalf("unexpected recovery response: %#v", response.Data)
+	}
+	var count, balance int64
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM user_inventory WHERE user_id=1 AND catalog_item_id=?`, itemID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.QueryRow(`SELECT bricks FROM wallets WHERE user_id=1`).Scan(&balance); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || balance != 40 {
+		t.Fatalf("recovery should restore one inventory row without another debit: rows=%d balance=%d", count, balance)
 	}
 }

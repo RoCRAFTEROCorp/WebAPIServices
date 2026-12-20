@@ -116,7 +116,7 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 	}
 	allowed := make(map[string]bool, len(allowedTypes))
 	if len(allowedTypes) == 0 {
-		allowedTypes = []string{"model", "mesh", "xml", "game", "atpf", "atpm", "atml", "atxm"}
+		allowedTypes = []string{"model", "mesh", "glb", "xml", "game", "atpf", "atpm", "atml", "atxm"}
 	}
 	for _, kind := range allowedTypes {
 		allowed[strings.ToLower(strings.TrimSpace(kind))] = true
@@ -148,6 +148,8 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 			body.AssetType = "atml"
 		case "mesh":
 			body.AssetType = "mesh"
+		case "glb":
+			body.AssetType = "glb"
 		case "xml":
 			body.AssetType = "xml"
 		case "atxm":
@@ -263,20 +265,50 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			errJSON(w, 500, "could not load item")
 			return
 		}
-		if !published {
-			errJSON(w, 404, "item not available")
-			return
-		}
-		// Ownership is authoritative on the server. A second request for the
-		// same item must never debit the wallet or create another inventory row.
-		var alreadyOwned int
-		ownershipErr := tx.QueryRow(`SELECT 1 FROM user_inventory WHERE user_id=? AND catalog_item_id=? LIMIT 1`, uid, id).Scan(&alreadyOwned)
+		// Treat ownership as an idempotent success, not as a failed purchase.
+		// This also repairs legacy installations where the purchase ledger was
+		// committed by an older release but its inventory row was not written.
+		var inventoryID int64
+		ownershipErr := tx.QueryRow(`SELECT id FROM user_inventory WHERE user_id=? AND catalog_item_id=? LIMIT 1`, uid, id).Scan(&inventoryID)
 		if ownershipErr == nil {
-			errJSON(w, http.StatusConflict, "item already owned")
+			if err := tx.Commit(); err != nil {
+				errJSON(w, 500, "could not confirm existing item ownership")
+				return
+			}
+			ok(w, map[string]any{"purchased": id, "catalog_item_id": id, "inventory_id": inventoryID, "already_owned": true, "charged": 0, "creator_earned": 0})
 			return
 		}
 		if ownershipErr != sql.ErrNoRows {
 			errJSON(w, 500, "could not verify item ownership")
+			return
+		}
+		// A previous version could have recorded the debit without creating the
+		// inventory row. Recover from that durable ledger record without charging
+		// the buyer again. The exact description is the canonical purchase key.
+		var priorPurchase int
+		ledgerErr := tx.QueryRow(`SELECT 1 FROM transactions WHERE user_id=? AND kind='purchase' AND description=? LIMIT 1`, uid, "Catalog purchase #"+itoa(id)).Scan(&priorPurchase)
+		if ledgerErr == nil {
+			if _, err := tx.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`, uid, id, time.Now().Unix()); err != nil {
+				errJSON(w, 500, "could not restore purchased item to inventory")
+				return
+			}
+			if err := tx.QueryRow(`SELECT id FROM user_inventory WHERE user_id=? AND catalog_item_id=?`, uid, id).Scan(&inventoryID); err != nil {
+				errJSON(w, 500, "restored item could not be verified in inventory")
+				return
+			}
+			if err := tx.Commit(); err != nil {
+				errJSON(w, 500, "could not commit inventory recovery")
+				return
+			}
+			ok(w, map[string]any{"purchased": id, "catalog_item_id": id, "inventory_id": inventoryID, "already_owned": true, "inventory_recovered": true, "charged": 0, "creator_earned": 0})
+			return
+		}
+		if ledgerErr != sql.ErrNoRows {
+			errJSON(w, 500, "could not verify purchase history")
+			return
+		}
+		if !published {
+			errJSON(w, 404, "item not available")
 			return
 		}
 		if price < 0 {
@@ -381,7 +413,7 @@ func PurchaseCatalogItem(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			return
 		}
 		ok(w, map[string]any{
-			"purchased": id, "catalog_item_id": id, "inventory_id": inventoryID,
+			"purchased": id, "catalog_item_id": id, "inventory_id": inventoryID, "already_owned": false,
 			"charged": price, "creator_earned": (price/100)*sharePct + ((price%100)*sharePct)/100,
 		})
 	}

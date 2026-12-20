@@ -109,6 +109,20 @@ int main() {
         std::cerr << "ATPF parser accepted a transform outside float range\n";
         ok = false;
     }
+    if (!write_raw_atpf(dir / "identity-transform.atpf",
+            "{\"name\":\"identity\",\"engine_version\":\"1\",\"instances\":[{\"class\":\"Part\",\"name\":\"DefaultTransform\"}]}")) {
+        ok = false;
+    } else {
+        ATDocument identityDoc;
+        std::string identityError;
+        if (!read_atpf((dir / "identity-transform.atpf").string(), identityDoc, identityError) ||
+            identityDoc.instances.size() != 1 || identityDoc.instances[0].transform[0] != 1.0f ||
+            identityDoc.instances[0].transform[15] != 1.0f) {
+            std::cerr << "ATPF parser failed to apply the identity transform default: " << identityError << '\n';
+            ok = false;
+        }
+    }
+
     const std::string unicodeJson = "{\"name\":\"Rocket \\ud83d\\ude80\",\"engine_version\":\"1\",\"instances\":[]}";
     if (!write_raw_atpf(dir / "unicode.atpf", unicodeJson)) {
         ok = false;

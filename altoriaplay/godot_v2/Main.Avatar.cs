@@ -33,7 +33,7 @@ public partial class Main
         var avatarResult = await GetMyAvatarAsync();
         if (!avatarResult.Ok) { AddError("No se pudo cargar el avatar: " + avatarResult.Error); return; }
 
-        var userId = Long(User, "id", Long(User, "user_id", 0));
+        var userId = Long(avatarResult.Data, "user_id", Long(User, "id", Long(User, "user_id", 0)));
         if (userId <= 0)
         {
             var me = await GetMeAsync();
@@ -176,7 +176,7 @@ public partial class Main
             async Task LoadInventory(string category)
             {
                 foreach (Node child in inventoryList.GetChildren()) { inventoryList.RemoveChild(child); child.QueueFree(); }
-                var inv = await GetUserInventoryAsync(userId, category);
+                var inv = await GetMyInventoryAsync(category);
                 if (!inv.Ok) { inventoryList.AddChild(new Label { Text = "Error: " + inv.Error }); return; }
                 var items = FindArray(inv.Data, "items", "inventory");
                 if (items.ValueKind == System.Text.Json.JsonValueKind.Array)
@@ -254,13 +254,14 @@ public partial class Main
                     detail += $" · {catalogType} · {price} Bricks";
                     var currentUserId = userId > 0 ? userId : Long(User, "id", Long(User, "user_id", 0));
                     var ownItem = creatorId > 0 && creatorId == currentUserId;
-                    if (ownItem)
+                    if (ownedCatalogItemIds.Contains(catalogItemId))
                     {
-                        AddCard(catalogName, detail + " · Es tu artículo", ("Gestionar en Catálogo", async () => await BuildCatalogPage()));
+                        var ownershipLabel = ownItem ? " · Ya está en tu inventario · Creado por ti" : " · Ya está en tu inventario";
+                        AddCard(catalogName, detail + ownershipLabel, ("Ver inventario", async () => await BuildAvatarEditorPage()));
                     }
-                    else if (ownedCatalogItemIds.Contains(catalogItemId))
+                    else if (ownItem)
                     {
-                        AddCard(catalogName, detail + " · Ya está en tu inventario", ("Ver inventario", async () => await BuildAvatarEditorPage()));
+                        AddCard(catalogName, detail + " · Creado por ti (no está en tu inventario)", ("Gestionar en Catálogo", async () => await BuildCatalogPage()));
                     }
                     else
                     {
@@ -275,7 +276,10 @@ public partial class Main
                                     var purchase = await PurchaseCatalogItemAsync(catalogItemId);
                                     if (purchase.Ok)
                                     {
-                                        Toast("Artículo comprado. Ya está disponible en tu inventario.");
+                                        var alreadyOwned = GetJsonProperty(purchase.Data, "already_owned").ValueKind == System.Text.Json.JsonValueKind.True;
+                                        Toast(alreadyOwned
+                                            ? "Este artículo ya estaba en tu inventario. No se realizó ningún cobro."
+                                            : "Artículo comprado. Ya está disponible en tu inventario.");
                                         await BuildAvatarEditorPage();
                                     }
                                     else if (purchase.StatusCode == 409)
