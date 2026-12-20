@@ -47,7 +47,7 @@ public static class AltoriaMaterialImporter
                     case "metallicRoughness": material.MetallicTexture = pair.Value; material.RoughnessTexture = pair.Value; break;
                     case "normal": material.NormalEnabled = true; material.NormalTexture = pair.Value; material.NormalScale = Mathf.Clamp(AltoriaFormatJson.Number(source, "normal_scale", 1f), 0f, 8f); break;
                     case "emissive": material.EmissionEnabled = true; material.EmissionTexture = pair.Value; break;
-                    case "occlusion": material.AOEnabled = true; material.AOTexture = pair.Value; break;
+                    case "occlusion": material.AoEnabled = true; material.AoTexture = pair.Value; break;
                 }
             }
         }

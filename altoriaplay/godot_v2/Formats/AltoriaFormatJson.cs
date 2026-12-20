@@ -56,8 +56,8 @@ internal static class AltoriaFormatJson
             return new Color(Read(value[0], fallback.R), Read(value[1], fallback.G), Read(value[2], fallback.B), value.GetArrayLength() >= 4 ? Read(value[3], fallback.A) : fallback.A);
         if (value.ValueKind == JsonValueKind.Object)
             return new Color(Read(Get(value, "r"), fallback.R), Read(Get(value, "g"), fallback.G), Read(Get(value, "b"), fallback.B), Read(Get(value, "a"), fallback.A));
-        if (value.ValueKind == JsonValueKind.String && Godot.Color.HtmlIsValid(value.GetString()))
-            return Godot.Color.FromHtml(value.GetString());
+        if (value.ValueKind == JsonValueKind.String && Color.HtmlIsValid(value.GetString()))
+            return Color.FromHtml(value.GetString());
         return fallback;
     }
 

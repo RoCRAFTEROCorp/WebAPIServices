@@ -8,7 +8,5 @@
     <Compile Remove="DedicatedServer/**/*.cs" />
     <!-- This nested folder is a separate duplicate Godot project. -->
     <Compile Remove="godot_v2/**/*.cs" />
-    <!-- The backend repository contains separate, nested Godot projects and a legacy client. -->
-    <Compile Remove="altoriaplay/**/*.cs" />
   </ItemGroup>
 </Project>
