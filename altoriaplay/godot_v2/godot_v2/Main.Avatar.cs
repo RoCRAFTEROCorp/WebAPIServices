@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
+using System.Text;
+using AltoriaPlay.Formats;
 
 namespace AltoriaPlay;
 
@@ -33,7 +35,7 @@ public partial class Main
         var avatarResult = await GetMyAvatarAsync();
         if (!avatarResult.Ok) { AddError("No se pudo cargar el avatar: " + avatarResult.Error); return; }
 
-        var userId = Long(User, "id", Long(User, "user_id", 0));
+        var userId = Long(avatarResult.Data, "user_id", Long(User, "id", Long(User, "user_id", 0)));
         if (userId <= 0)
         {
             var me = await GetMeAsync();
@@ -123,7 +125,7 @@ public partial class Main
         tools.AddChild(new Label { Text = "Ropa y accesorios del inventario" });
         tools.AddChild(new Label
         {
-            Text = "Compra y equipa artículos compatibles. Los modelos GLB/glTF se importan en la vista previa; ATPM/ATXM y ropa basada en texturas necesitan importadores/renderizadores adicionales.",
+            Text = "Compra y equipa artículos compatibles. GLB/glTF, ATPM, ATXM, ATML y ATPF se importan mediante el sistema compartido de recursos 3D.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         });
 
@@ -176,7 +178,7 @@ public partial class Main
             async Task LoadInventory(string category)
             {
                 foreach (Node child in inventoryList.GetChildren()) { inventoryList.RemoveChild(child); child.QueueFree(); }
-                var inv = await GetUserInventoryAsync(userId, category);
+                var inv = await GetMyInventoryAsync(category);
                 if (!inv.Ok) { inventoryList.AddChild(new Label { Text = "Error: " + inv.Error }); return; }
                 var items = FindArray(inv.Data, "items", "inventory");
                 if (items.ValueKind == System.Text.Json.JsonValueKind.Array)
@@ -254,13 +256,14 @@ public partial class Main
                     detail += $" · {catalogType} · {price} Bricks";
                     var currentUserId = userId > 0 ? userId : Long(User, "id", Long(User, "user_id", 0));
                     var ownItem = creatorId > 0 && creatorId == currentUserId;
-                    if (ownItem)
+                    if (ownedCatalogItemIds.Contains(catalogItemId))
                     {
-                        AddCard(catalogName, detail + " · Es tu artículo", ("Gestionar en Catálogo", async () => await BuildCatalogPage()));
+                        var ownershipLabel = ownItem ? " · Ya está en tu inventario · Creado por ti" : " · Ya está en tu inventario";
+                        AddCard(catalogName, detail + ownershipLabel, ("Ver inventario", async () => await BuildAvatarEditorPage()));
                     }
-                    else if (ownedCatalogItemIds.Contains(catalogItemId))
+                    else if (ownItem)
                     {
-                        AddCard(catalogName, detail + " · Ya está en tu inventario", ("Ver inventario", async () => await BuildAvatarEditorPage()));
+                        AddCard(catalogName, detail + " · Creado por ti (no está en tu inventario)", ("Gestionar en Catálogo", async () => await BuildCatalogPage()));
                     }
                     else
                     {
@@ -275,7 +278,10 @@ public partial class Main
                                     var purchase = await PurchaseCatalogItemAsync(catalogItemId);
                                     if (purchase.Ok)
                                     {
-                                        Toast("Artículo comprado. Ya está disponible en tu inventario.");
+                                        var alreadyOwned = GetJsonProperty(purchase.Data, "already_owned").ValueKind == System.Text.Json.JsonValueKind.True;
+                                        Toast(alreadyOwned
+                                            ? "Este artículo ya estaba en tu inventario. No se realizó ningún cobro."
+                                            : "Artículo comprado. Ya está disponible en tu inventario.");
                                         await BuildAvatarEditorPage();
                                     }
                                     else if (purchase.StatusCode == 409)
@@ -333,44 +339,10 @@ public partial class Main
                 if (!downloaded.Ok) { unsupported++; continue; }
     
                 var bytes = await File.ReadAllBytesAsync(target);
-                string extension;
-                if (bytes.Length >= 4 && System.Text.Encoding.ASCII.GetString(bytes, 0, 4) == "glTF")
-                    extension = ".glb";
-                else
-                {
-                    var first = Array.FindIndex(bytes, b => !char.IsWhiteSpace((char)b));
-                    var looksLikeJson = first >= 0 && bytes[first] == (byte)'{';
-                    if (looksLikeJson)
-                    {
-                        try
-                        {
-                            using var json = JsonDocument.Parse(bytes);
-                            extension = json.RootElement.TryGetProperty("asset", out _) ? ".gltf" : "";
-                        }
-                        catch { extension = ""; }
-                    }
-                    else extension = "";
-                }
-    
-                if (extension.Length == 0)
-                {
-                    unsupported++;
-                    continue;
-                }
-    
+                var extension = DetectAvatarAssetExtension(bytes);
                 var modelPath = Path.Combine(directory, $"avatar_{itemId}{extension}");
                 await File.WriteAllBytesAsync(modelPath, bytes);
-                var gltf = new GltfDocument();
-                var state = new GltfState();
-                var error = gltf.AppendFromFile(modelPath, state);
-                if (error != Error.Ok)
-                {
-                    unsupported++;
-                    continue;
-                }
-    
-                var scene = gltf.GenerateScene(state);
-                if (scene == null) { unsupported++; continue; }
+                var scene = AltoriaAssetImportService.ImportFile(modelPath);
                 scene.Name = "CatalogItem_" + itemId;
                 previewRoot.AddChild(scene);
                 rendered++;
@@ -379,7 +351,31 @@ public partial class Main
         }
         statusLabel.Text = rendered > 0
             ? $"Modelos 3D renderizados: {rendered}. Artículos sin importador compatible: {unsupported}."
-            : $"Cuerpo base mostrado. No se pudieron importar los blobs de los artículos ({unsupported}); este visor importa GLB/glTF. ATPM/ATXM y formatos de ropa 2D necesitan sus importadores específicos.";
+            : $"Cuerpo base mostrado. No se pudieron importar los blobs de los artículos ({unsupported}). Formatos 3D compatibles: GLB/glTF, ATPM, ATXM, ATML y ATPF.";
+    }
+
+    private static string DetectAvatarAssetExtension(byte[] bytes)
+    {
+        if (bytes.Length >= 4)
+        {
+            var magic = Encoding.ASCII.GetString(bytes, 0, 4);
+            if (magic == "glTF") return ".glb";
+            if (magic == "ATPM") return ".atpm";
+            if (magic == "ATML") return ".atml";
+            if (magic == "ATPF") return ".atpf";
+        }
+        var first = Array.FindIndex(bytes, value => value > 0x20);
+        if (first >= 0 && bytes[first] == (byte)'<') return ".atxm";
+        if (first >= 0 && bytes[first] == (byte)'{')
+        {
+            try
+            {
+                using var json = JsonDocument.Parse(bytes);
+                return json.RootElement.TryGetProperty("asset", out _) ? ".gltf" : ".json";
+            }
+            catch { }
+        }
+        return ".asset";
     }
 
     private void BuildAvatarBlockout(Node3D root)

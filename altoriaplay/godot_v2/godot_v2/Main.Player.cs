@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using AltoriaPlay.Formats;
 
 namespace AltoriaPlay;
 
@@ -23,6 +24,16 @@ public partial class Main
     private Button? _playerLeaveButton;
     private Label? _playerConnectionStatus;
     private JsonElement _activePlayerBuildDocument;
+    private byte[] _activePlayerBuildBinaryTail = Array.Empty<byte>();
+
+    // Shared by the Player viewport controls. Kept in this partial file so the
+    // Player does not depend on editor-only/nested Studio project sources.
+    private static void ZoomStudio3DCamera(Camera3D? camera, float factor)
+    {
+        if (camera == null || !float.IsFinite(factor) || factor <= 0f) return;
+        camera.Position *= factor;
+        camera.LookAt(new Vector3(0f, 0.5f, 0f), Vector3.Up);
+    }
 
     private async Task BuildPlayerPage()
     {
@@ -88,7 +99,7 @@ public partial class Main
             ? $"Conectado · {_activePlayerGameName}"
             : "Player listo · sin conexión");
         if (_playerTcpClient?.Connected == true && _activePlayerBuildDocument.ValueKind == JsonValueKind.Object)
-            DisplayPlayerAtpfScene(_activePlayerBuildDocument);
+            DisplayPlayerAtpfScene(_activePlayerBuildDocument, _activePlayerBuildBinaryTail);
 
         var movement = new Timer { WaitTime = 0.016, Autostart = true };
         movement.Timeout += () =>
@@ -198,7 +209,8 @@ public partial class Main
 
             // Render de primitivas ATPF compatible con el editor C# actual.
             _activePlayerBuildDocument = decoded.document;
-            DisplayPlayerAtpfScene(_activePlayerBuildDocument);
+            _activePlayerBuildBinaryTail = decoded.tail;
+            DisplayPlayerAtpfScene(_activePlayerBuildDocument, _activePlayerBuildBinaryTail);
             _playerConnectionStatus?.SetDeferred("text", $"Conectado a {gameName} (ID {gameId}) · {host}:{port}");
             if (_playerLeaveButton != null) _playerLeaveButton.Disabled = false;
 
@@ -228,41 +240,25 @@ public partial class Main
         _playerCamera.LookAt(new Vector3(0, 0.8f, 0), Vector3.Up);
     }
 
-    private void DisplayPlayerAtpfScene(JsonElement document)
+    private void DisplayPlayerAtpfScene(JsonElement document, byte[] binaryTail)
     {
         if (_playerWorldRoot == null) return;
         foreach (Node child in _playerWorldRoot.GetChildren())
         {
-            // Godot Node.Name es StringName. Convertir a string evita usar
-            // patrones constantes sobre StringName, que no compilan en C#.
             var childName = child.Name.ToString();
-            if (childName is "Ground" or "KeyLight" or "AltoriaPlayerCamera")
-                continue;
-
+            if (childName is "Ground" or "KeyLight" or "AltoriaPlayerCamera") continue;
             _playerWorldRoot.RemoveChild(child);
             child.QueueFree();
         }
 
-        var instances = FindArray(document, "instances", "objects", "nodes");
-        if (instances.ValueKind == JsonValueKind.Array)
+        var imported = AltoriaAssetImportService.ImportDecoded(new AltoriaDecodedDocument
         {
-            var index = 0;
-            foreach (var item in instances.EnumerateArray())
-            {
-                var name = Str(item, "name", $"Objeto_{++index}");
-                var type = NormalizeStudio3DType(Str(item, "type", Str(item, "class", "box")));
-                var position = ReadStudio3DVector(item, "position", Vector3.Zero);
-                var rotation = ReadStudio3DVector(item, "rotation", Vector3.Zero);
-                var scale = ReadStudio3DVector(item, "scale", Vector3.One);
-                if (AtpfCodec.TryReadTransform(item, out var matrixPosition, out var matrixRotation, out var matrixScale))
-                {
-                    if (!item.TryGetProperty("position", out _)) position = matrixPosition;
-                    if (!item.TryGetProperty("rotation", out _)) rotation = matrixRotation;
-                    if (!item.TryGetProperty("scale", out _)) scale = matrixScale;
-                }
-                CreateStudio3DPrimitiveNode(_playerWorldRoot, type, name, position, rotation, scale);
-            }
-        }
+            Document = document,
+            BinaryTail = binaryTail,
+            Format = "ATPF"
+        }, _activePlayerGameName.Length > 0 ? _activePlayerGameName : "AltoriaPlace");
+        imported.Name = "PublishedPlace";
+        _playerWorldRoot.AddChild(imported);
         _playerCamera?.LookAt(new Vector3(0, 0.8f, 0), Vector3.Up);
     }
 
@@ -286,6 +282,7 @@ public partial class Main
         _activePlayerGameId = 0;
         _activePlayerGameName = "";
         _activePlayerBuildDocument = default;
+        _activePlayerBuildBinaryTail = Array.Empty<byte>();
         if (_playerLeaveButton != null) _playerLeaveButton.Disabled = true;
         _playerConnectionStatus?.SetDeferred("text", "Sin juego activo");
         _playerCoreGui?.SetStatus("Desconectado");

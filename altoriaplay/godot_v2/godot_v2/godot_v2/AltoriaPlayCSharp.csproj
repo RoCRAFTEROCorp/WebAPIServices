@@ -1,0 +1,12 @@
+<Project Sdk="Godot.NET.Sdk/4.8.0">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- El servidor dedicado es un proyecto .NET separado y no debe compilarse dentro de Godot. -->
+    <Compile Remove="DedicatedServer/**/*.cs" />
+    <!-- This nested folder is a separate duplicate Godot project. -->
+    <Compile Remove="godot_v2/**/*.cs" />
+  </ItemGroup>
+</Project>

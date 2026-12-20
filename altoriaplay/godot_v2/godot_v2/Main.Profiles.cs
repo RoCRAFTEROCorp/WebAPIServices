@@ -88,7 +88,7 @@ public partial class Main
         };
         _pageContainer.AddChild(search);
         var searchButton = new Button { Text = "🔎 Buscar perfil" };
-        searchButton.Pressed += async () => await BuildPublicProfilesPage(search.Text.Trim());
+        searchButton.Pressed += async () => await BuildPublicProfilesPage((search.Text ?? string.Empty).Trim());
         _pageContainer.AddChild(searchButton);
         AddInfoRow("Búsqueda", "Los nombres se consultan en /users/search y los IDs directamente en /users/{id}/profile.");
 
