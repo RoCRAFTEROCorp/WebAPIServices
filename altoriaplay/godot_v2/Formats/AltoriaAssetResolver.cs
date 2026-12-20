@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Net.Http;
+using NetHttpClient = System.Net.Http.HttpClient;
 using System.Threading;
 using System.Threading.Tasks;
 using Godot;
@@ -12,7 +13,7 @@ namespace AltoriaPlay.Formats;
 public sealed class AltoriaAssetResolver
 {
     public const int DefaultMaxBytes = 50 * 1024 * 1024;
-    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private static readonly NetHttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(60) };
     private readonly string _rootDirectory;
     private readonly int _maxBytes;
 
