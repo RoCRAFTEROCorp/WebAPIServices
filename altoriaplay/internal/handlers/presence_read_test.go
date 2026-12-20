@@ -96,9 +96,9 @@ func TestPresenceReadEndpointsReconcileStateAndUseConfiguredCodes(t *testing.T) 
 	}
 
 	// Reading presence must not wait for the background janitor to notice an
-	// expired activity lease. The authenticated account session remains active,
-	// so all read endpoints should immediately expose online (code 11).
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1`, time.Now().Add(-time.Second).Unix()); err != nil {
+	// expired Game lease. The separate Online lease remains active, so read
+	// endpoints immediately expose Online (code 11).
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='game'`, time.Now().Add(-time.Second).Unix()); err != nil {
 		t.Fatalf("expire game activity lease: %v", err)
 	}
 	if got := responseData(t, servePresencePath(getUser, http.MethodGet, "/users/1", "", "id", "1"))["presence"]; got != float64(11) {
@@ -307,7 +307,7 @@ func TestAuthMeReconcilesPresenceWithConfiguredCodes(t *testing.T) {
 	if got := readMe(); got != codes["in_game"] {
 		t.Fatalf("GET /auth/me should expose configured in_game code %d, got %d", codes["in_game"], got)
 	}
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1`, time.Now().Add(-time.Second).Unix()); err != nil {
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='game'`, time.Now().Add(-time.Second).Unix()); err != nil {
 		t.Fatalf("expire game activity lease: %v", err)
 	}
 	if got := readMe(); got != codes["online"] {
@@ -338,6 +338,9 @@ func TestFriendsListReconcilesPresenceAndRespectsFriendPrivacy(t *testing.T) {
 	friendToken, err := am.Issue(st, 2)
 	if err != nil {
 		t.Fatalf("issue friend token: %v", err)
+	}
+	if _, _, err := createOnlinePresenceSession(st, 2, friendToken); err != nil {
+		t.Fatalf("create friend Online lease: %v", err)
 	}
 
 	startGame := StartGamePresenceSession(st, am, codes)
@@ -381,7 +384,7 @@ func TestFriendsListReconcilesPresenceAndRespectsFriendPrivacy(t *testing.T) {
 	if got, exists := readFriendPresence(); !exists || got != codes["in_game"] {
 		t.Fatalf("friend list should expose configured in_game code %d, got %d (present=%v)", codes["in_game"], got, exists)
 	}
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=2`, time.Now().Add(-time.Second).Unix()); err != nil {
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=2 AND session_type='game'`, time.Now().Add(-time.Second).Unix()); err != nil {
 		t.Fatalf("expire friend's game activity lease: %v", err)
 	}
 	if got, exists := readFriendPresence(); !exists || got != codes["online"] {

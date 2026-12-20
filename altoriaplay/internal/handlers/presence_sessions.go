@@ -28,12 +28,12 @@ func validPresenceStatus(status int, allowed map[int]struct{}) bool {
 	return ok
 }
 
-// refreshPresence derives the public presence field from every active
-// authenticated activity lease. Studio is displayed while any Studio session
-// is active; otherwise a game session produces in_game; otherwise an active
-// account session produces online. The CASE expression performs the derivation
-// and update in one statement so concurrent start/end events cannot overwrite a
-// newer state with a stale read.
+// refreshPresence derives public presence from live client/activity leases.
+// A valid auth token alone is not enough to keep someone Online: every client
+// must renew its online lease. This makes an abruptly closed client go Offline
+// after the short lease expires, even while its auth token remains valid.
+// Studio has priority over Game, then Online. The CASE expression performs
+// derivation and update in one statement to avoid stale concurrent overwrites.
 func presenceStateUpdateSQL(whereClause string) string {
 	return `UPDATE users SET presence = CASE
 		WHEN EXISTS (
@@ -49,14 +49,21 @@ func presenceStateUpdateSQL(whereClause string) string {
 				AND ps.expires_at>? AND s.expires_at>?
 		) THEN ?
 		WHEN EXISTS (
-			SELECT 1 FROM sessions s WHERE s.user_id=users.id AND s.expires_at>?
+			SELECT 1 FROM presence_sessions ps
+			JOIN sessions s ON s.token=ps.auth_token_hash AND s.user_id=ps.user_id
+			WHERE ps.user_id=users.id AND ps.session_type='online'
+				AND ps.expires_at>? AND s.expires_at>?
 		) THEN ?
 		ELSE 0
 	END ` + whereClause
 }
 
 func presenceUpdateArgs(now int64, codes map[string]int) []any {
-	return []any{now, now, codes["in_studio"], now, now, codes["in_game"], now, codes["online"]}
+	return []any{
+		now, now, codes["in_studio"],
+		now, now, codes["in_game"],
+		now, now, codes["online"],
+	}
 }
 
 func refreshPresence(st *store.Store, userID int64, codes map[string]int) (int, error) {
@@ -132,6 +139,28 @@ func newPresenceSessionID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// createOnlinePresenceSession gives a newly authenticated client a lease that
+// can be renewed through the ordinary presence heartbeat endpoint.
+func createOnlinePresenceSession(st *store.Store, userID int64, token string) (string, int64, error) {
+	if st == nil || st.DB == nil || userID <= 0 || token == "" {
+		return "", 0, errors.New("presence store, user id, or auth token is invalid")
+	}
+	sessionID, err := newPresenceSessionID()
+	if err != nil {
+		return "", 0, err
+	}
+	now := time.Now()
+	expiresAt := now.Add(presenceSessionTTL).Unix()
+	_, err = st.DB.Exec(
+		`INSERT INTO presence_sessions(session_id,user_id,auth_token_hash,session_type,game_id,last_seen_at,expires_at,created_at) VALUES(?,?,?,'online',0,?,?,?)`,
+		sessionID, userID, auth.TokenDigest(token), now.Unix(), expiresAt, now.Unix(),
+	)
+	if err != nil {
+		return "", 0, err
+	}
+	return sessionID, expiresAt, nil
+}
+
 func startPresenceSession(st *store.Store, am *auth.Manager, codes map[string]int, sessionType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		userID, authenticated := requireAuth(st, am, w, r)
@@ -165,6 +194,14 @@ func startPresenceSession(st *store.Store, am *auth.Manager, codes map[string]in
 		now := time.Now()
 		expiresAt := now.Add(presenceSessionTTL).Unix()
 		tokenHash := auth.TokenDigest(bearer(r))
+		if sessionType == "online" {
+			// Returning to Online ends stale Studio/Game activity for this client.
+			// Other devices have different token hashes and remain unaffected.
+			if _, err := st.DB.Exec(`DELETE FROM presence_sessions WHERE user_id=? AND auth_token_hash=?`, userID, tokenHash); err != nil {
+				errJSON(w, http.StatusServiceUnavailable, "could not reset this client's previous activity")
+				return
+			}
+		}
 		if _, err := st.DB.Exec(
 			`INSERT INTO presence_sessions(session_id,user_id,auth_token_hash,session_type,game_id,last_seen_at,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)`,
 			sessionID, userID, tokenHash, sessionType, gameID, now.Unix(), expiresAt, now.Unix(),
@@ -252,6 +289,12 @@ func SetPresenceWithCodes(st *store.Store, am *auth.Manager, codes map[string]in
 		}
 		ok(w, map[string]any{"status": status, "lease_expires_at": leaseExpiresAt})
 	}
+}
+
+// StartOnlinePresenceSession renews the authenticated client's base Online
+// lease and clears older Studio/Game leases owned by that same bearer token.
+func StartOnlinePresenceSession(st *store.Store, am *auth.Manager, codes map[string]int) http.HandlerFunc {
+	return startPresenceSession(st, am, codes, "online")
 }
 
 // StartStudioPresenceSession starts an independent Studio session for the
@@ -347,9 +390,9 @@ func EndPresenceSession(st *store.Store, am *auth.Manager, codes map[string]int)
 	}
 }
 
-// RunPresenceSessionJanitor removes abandoned activity sessions. Runtimes
-// should heartbeat every 15 seconds; a 60-second lease makes abrupt process or
-// network loss self-healing without a manual logout request.
+// RunPresenceSessionJanitor removes abandoned Online/Studio/Game leases.
+// Clients heartbeat every 15 seconds; the 60-second lease makes abrupt process
+// or network loss self-healing without a manual logout request.
 func RunPresenceSessionJanitor(ctx context.Context, st *store.Store, codes map[string]int) {
 	if st == nil || st.DB == nil {
 		return

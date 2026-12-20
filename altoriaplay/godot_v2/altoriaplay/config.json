@@ -1,0 +1,639 @@
+{
+  "server": {
+    "listen": ":8080",
+    "read_timeout_seconds": 180,
+    "write_timeout_seconds": 180,
+    "max_body_bytes": 157286400
+  },
+  "database": {
+    "driver": "sqlite",
+    "dsn": "./altoria.db",
+    "max_open_conns": 1
+  },
+  "auth": {
+    "token_ttl_hours": 24,
+    "bcrypt_cost": 12,
+    "mode": "opaque_db"
+  },
+  "altoriaplay": {
+    "features": {
+      "auth": true,
+      "registration": true,
+      "users": true,
+      "inventory": true,
+      "presence": true,
+      "friends": true,
+      "chat": true,
+      "catalog": true,
+      "economy": true,
+      "codes_redemption": true,
+      "games": true,
+      "forums": true,
+      "groups": true,
+      "admin": true,
+      "avatar": true
+    },
+    "admin": {
+      "usernames": [],
+      "user_ids": [],
+      "bootstrap_first_user_as_admin": false,
+      "sync_on_startup": true,
+      "allow_runtime_grants": false
+    },
+    "brand_name": "AltoriaPlay",
+    "registration_open": true,
+    "max_games_per_user": 50,
+    "max_atpf_upload_bytes": 104857600,
+    "presence_codes": {
+      "online": 1,
+      "in_studio": 2,
+      "in_game": 3
+    },
+    "chat": {
+      "dm_requires_friendship": true,
+      "group_invite_requires_friendship": true,
+      "max_messages_per_fetch": 500
+    },
+    "economy": {
+      "currency_name": "Bricks",
+      "enabled": true,
+      "starting_balance": 100,
+      "min_purchase_price": 0,
+      "creator_revenue_share_pct": 70
+    },
+    "catalog": {
+      "allowed_asset_types": [
+        "model",
+        "mesh",
+        "xml",
+        "game",
+        "atpf",
+        "atpm",
+        "atml",
+        "atxm",
+        "Decal",
+        "Plugin",
+        "Animation",
+        "Audio",
+        "MeshPart",
+        "DynamicHead",
+        "Video",
+        "Bundle",
+        "Accessories",
+        "Hat",
+        "FaceAccessory",
+        "NeckAccessory",
+        "ShoulderAccessory",
+        "FrontAccessory",
+        "BackAccessory",
+        "WaistAccessory",
+        "Gear",
+        "ClassicClothing",
+        "TShirt",
+        "Shirt",
+        "Pants",
+        "HairAccessory",
+        "Tops",
+        "TShirtAccessory",
+        "ShirtAccessory",
+        "SweaterAccessory",
+        "JacketAccessory",
+        "Bottoms",
+        "PantsAccessory",
+        "ShortsAccessory",
+        "SkirtsAccessory",
+        "Shoes",
+        "LeftShoeAccessory",
+        "RightShoeAccessory",
+        "EmoteAnimation",
+        "Faces",
+        "Place",
+        "Badge",
+        "GamePass",
+        "AvatarAnimations",
+        "BodyParts"
+      ],
+      "max_asset_bytes": 52428800
+    },
+    "forums": {
+      "default_settings": {
+        "locked": false,
+        "allow_replies": true
+      }
+    },
+    "groups": {
+      "default_config": {
+        "join_policy": "open",
+        "max_members": 500
+      },
+      "max_groups_per_user": 20,
+      "max_members_limit": 10000,
+      "assets": {
+        "storage_dir": "./data/group-assets",
+        "url_prefix": "/altoriaplay-service/media/groups",
+        "max_image_bytes": 20971520
+      }
+    },
+    "formats": {
+      "atpf_version": 1,
+      "atpm_version": 1,
+      "atxm_version": 1
+    },
+    "avatar": {
+      "enabled": true,
+      "max_wear_items": 25,
+      "default_body_colors": {
+        "head": "#F2C9A5",
+        "torso": "#F2C9A5",
+        "left_arm": "#F2C9A5",
+        "right_arm": "#F2C9A5",
+        "left_leg": "#F2C9A5",
+        "right_leg": "#F2C9A5"
+      },
+      "categories": [
+        {
+          "name": "Decals",
+          "displayName": "Decals",
+          "categoryType": "Decal",
+          "items": [
+            {
+              "name": "Decals",
+              "displayName": "Decals",
+              "filter": null,
+              "id": 13,
+              "type": "AssetType",
+              "categoryType": "Decal"
+            }
+          ]
+        },
+        {
+          "name": "Models",
+          "displayName": "Models & Packages",
+          "categoryType": "Model",
+          "items": [
+            {
+              "name": "Models & Packages",
+              "displayName": "Models & Packages",
+              "filter": null,
+              "id": 10,
+              "type": "AssetType",
+              "categoryType": "Model"
+            }
+          ]
+        },
+        {
+          "name": "Plugins",
+          "displayName": "Plugins",
+          "categoryType": "Plugin",
+          "items": [
+            {
+              "name": "Plugins",
+              "displayName": "Plugins",
+              "filter": null,
+              "id": 38,
+              "type": "AssetType",
+              "categoryType": "Plugin"
+            }
+          ]
+        },
+        {
+          "name": "Animations",
+          "displayName": "Animations",
+          "categoryType": "Animation",
+          "items": [
+            {
+              "name": "Animations",
+              "displayName": "Animations",
+              "filter": null,
+              "id": 24,
+              "type": "AssetType",
+              "categoryType": "Animation"
+            }
+          ]
+        },
+        {
+          "name": "Audio",
+          "displayName": "Audio",
+          "categoryType": "Audio",
+          "items": [
+            {
+              "name": "Audio",
+              "displayName": "Audio",
+              "filter": null,
+              "id": 3,
+              "type": "AssetType",
+              "categoryType": "Audio"
+            }
+          ]
+        },
+        {
+          "name": "MeshParts",
+          "displayName": "Meshes",
+          "categoryType": "MeshPart",
+          "items": [
+            {
+              "name": "Meshes",
+              "displayName": "Meshes",
+              "filter": null,
+              "id": 40,
+              "type": "AssetType",
+              "categoryType": "MeshPart"
+            }
+          ]
+        },
+        {
+          "name": "Dynamic Heads",
+          "displayName": "Heads",
+          "categoryType": "DynamicHead",
+          "items": [
+            {
+              "name": "Heads",
+              "displayName": "Faces",
+              "filter": null,
+              "id": 18,
+              "type": "Bundle",
+              "categoryType": "Faces"
+            }
+          ]
+        },
+        {
+          "name": "Video",
+          "displayName": "Video",
+          "categoryType": "Video",
+          "items": [
+            {
+              "name": "Video",
+              "displayName": "Video",
+              "filter": null,
+              "id": 62,
+              "type": "AssetType",
+              "categoryType": "Video"
+            }
+          ]
+        },
+        {
+          "name": "Bundles",
+          "displayName": "Bundles",
+          "categoryType": "Bundle",
+          "items": [
+            {
+              "name": "Body Parts",
+              "displayName": "Body Parts",
+              "filter": null,
+              "id": 1,
+              "type": "Bundle",
+              "categoryType": "BodyParts"
+            }
+          ]
+        },
+        {
+          "name": "Accessories",
+          "displayName": "Accessories",
+          "categoryType": "Accessories",
+          "items": [
+            {
+              "name": "Head",
+              "displayName": "Head",
+              "filter": null,
+              "id": 8,
+              "type": "AssetType",
+              "categoryType": "Hat"
+            },
+            {
+              "name": "Face",
+              "displayName": "Face",
+              "filter": null,
+              "id": 42,
+              "type": "AssetType",
+              "categoryType": "FaceAccessory"
+            },
+            {
+              "name": "Neck",
+              "displayName": "Neck",
+              "filter": null,
+              "id": 43,
+              "type": "AssetType",
+              "categoryType": "NeckAccessory"
+            },
+            {
+              "name": "Shoulder",
+              "displayName": "Shoulder",
+              "filter": null,
+              "id": 44,
+              "type": "AssetType",
+              "categoryType": "ShoulderAccessory"
+            },
+            {
+              "name": "Front",
+              "displayName": "Front",
+              "filter": null,
+              "id": 45,
+              "type": "AssetType",
+              "categoryType": "FrontAccessory"
+            },
+            {
+              "name": "Back",
+              "displayName": "Back",
+              "filter": null,
+              "id": 46,
+              "type": "AssetType",
+              "categoryType": "BackAccessory"
+            },
+            {
+              "name": "Waist",
+              "displayName": "Waist",
+              "filter": null,
+              "id": 47,
+              "type": "AssetType",
+              "categoryType": "WaistAccessory"
+            },
+            {
+              "name": "Gear",
+              "displayName": "Gear",
+              "filter": null,
+              "id": 19,
+              "type": "AssetType",
+              "categoryType": "Gear"
+            }
+          ]
+        },
+        {
+          "name": "Classic Clothing",
+          "displayName": "Classic Clothing",
+          "categoryType": "ClassicClothing",
+          "items": [
+            {
+              "name": "Classic T-shirts",
+              "displayName": "Classic T-shirts",
+              "filter": null,
+              "id": 2,
+              "type": "AssetType",
+              "categoryType": "TShirt"
+            },
+            {
+              "name": "Classic Shirts",
+              "displayName": "Classic Shirts",
+              "filter": null,
+              "id": 11,
+              "type": "AssetType",
+              "categoryType": "Shirt"
+            },
+            {
+              "name": "Classic Pants",
+              "displayName": "Classic Pants",
+              "filter": null,
+              "id": 12,
+              "type": "AssetType",
+              "categoryType": "Pants"
+            }
+          ]
+        },
+        {
+          "name": "Hair Accessories",
+          "displayName": "Hair",
+          "categoryType": "HairAccessory",
+          "items": [
+            {
+              "name": "Hair",
+              "displayName": "Hair",
+              "filter": null,
+              "id": 41,
+              "type": "AssetType",
+              "categoryType": "HairAccessory"
+            }
+          ]
+        },
+        {
+          "name": "Tops",
+          "displayName": "Tops",
+          "categoryType": "Tops",
+          "items": [
+            {
+              "name": "T-shirts",
+              "displayName": "T-shirts",
+              "filter": null,
+              "id": 64,
+              "type": "AssetType",
+              "categoryType": "TShirtAccessory"
+            },
+            {
+              "name": "Shirts",
+              "displayName": "Shirts",
+              "filter": null,
+              "id": 65,
+              "type": "AssetType",
+              "categoryType": "ShirtAccessory"
+            },
+            {
+              "name": "Sweaters",
+              "displayName": "Sweaters",
+              "filter": null,
+              "id": 68,
+              "type": "AssetType",
+              "categoryType": "SweaterAccessory"
+            },
+            {
+              "name": "Jackets",
+              "displayName": "Jackets",
+              "filter": null,
+              "id": 67,
+              "type": "AssetType",
+              "categoryType": "JacketAccessory"
+            }
+          ]
+        },
+        {
+          "name": "Bottoms",
+          "displayName": "Bottoms",
+          "categoryType": "Bottoms",
+          "items": [
+            {
+              "name": "Pants",
+              "displayName": "Pants",
+              "filter": null,
+              "id": 66,
+              "type": "AssetType",
+              "categoryType": "PantsAccessory"
+            },
+            {
+              "name": "Shorts",
+              "displayName": "Shorts",
+              "filter": null,
+              "id": 69,
+              "type": "AssetType",
+              "categoryType": "ShortsAccessory"
+            },
+            {
+              "name": "Skirts",
+              "displayName": "Skirts",
+              "filter": null,
+              "id": 72,
+              "type": "AssetType",
+              "categoryType": "SkirtsAccessory"
+            }
+          ]
+        },
+        {
+          "name": "Shoes",
+          "displayName": "Shoes",
+          "categoryType": "Shoes",
+          "items": [
+            {
+              "name": "Left Shoe",
+              "displayName": "Left Shoe",
+              "filter": null,
+              "id": 70,
+              "type": "AssetType",
+              "categoryType": "LeftShoeAccessory"
+            },
+            {
+              "name": "Right Shoe",
+              "displayName": "Right Shoe",
+              "filter": null,
+              "id": 71,
+              "type": "AssetType",
+              "categoryType": "RightShoeAccessory"
+            }
+          ]
+        },
+        {
+          "name": "Emote Animations",
+          "displayName": "Emotes",
+          "categoryType": "EmoteAnimation",
+          "items": [
+            {
+              "name": "Emotes",
+              "displayName": "Emotes",
+              "filter": null,
+              "id": 61,
+              "type": "AssetType",
+              "categoryType": "EmoteAnimation"
+            }
+          ]
+        },
+        {
+          "name": "Faces",
+          "displayName": "Faces",
+          "filter": null,
+          "id": 18,
+          "type": "AssetType"
+        },
+        {
+          "name": "Places",
+          "displayName": "Places",
+          "categoryType": "Place",
+          "items": [
+            {
+              "name": "Places",
+              "displayName": "Places",
+              "filter": null,
+              "id": 9,
+              "type": "AssetType",
+              "categoryType": "Place"
+            }
+          ]
+        },
+        {
+          "name": "Badges",
+          "displayName": "Badges",
+          "categoryType": "Badge",
+          "items": [
+            {
+              "name": "Badges",
+              "displayName": "Badges",
+              "filter": null,
+              "id": 21,
+              "type": "AssetType",
+              "categoryType": "Badge"
+            }
+          ]
+        },
+        {
+          "name": "Game Passes",
+          "displayName": "Passes",
+          "categoryType": "GamePass",
+          "items": [
+            {
+              "name": "Passes",
+              "displayName": "Passes",
+              "filter": null,
+              "id": 34,
+              "type": "AssetType",
+              "categoryType": "GamePass"
+            }
+          ]
+        },
+        {
+          "name": "Avatar Animations",
+          "displayName": "Avatar Animations",
+          "categoryType": "AvatarAnimations",
+          "items": [
+            {
+              "name": "Run",
+              "displayName": "Run",
+              "filter": null,
+              "id": 53,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            },
+            {
+              "name": "Walk",
+              "displayName": "Walk",
+              "filter": null,
+              "id": 55,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            },
+            {
+              "name": "Fall",
+              "displayName": "Fall",
+              "filter": null,
+              "id": 50,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            },
+            {
+              "name": "Jump",
+              "displayName": "Jump",
+              "filter": null,
+              "id": 52,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            },
+            {
+              "name": "Idle",
+              "displayName": "Idle",
+              "filter": null,
+              "id": 51,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            },
+            {
+              "name": "Swim",
+              "displayName": "Swim",
+              "filter": null,
+              "id": 54,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            },
+            {
+              "name": "Climb",
+              "displayName": "Climb",
+              "filter": null,
+              "id": 48,
+              "type": "AssetType",
+              "categoryType": "AvatarAnimations"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "ai_assistant": {
+    "enabled": true,
+    "brand_name": "RoCRAFTERO AI Assistant",
+    "owner": "RoCRAFTERO Corp",
+    "provider": "stub",
+    "system_prompt": "You are the RoCRAFTERO AI Assistant, the official assistant for our products and services. You are exclusive of our fictional community-run brand and company \"Answer\". Respond clearly, directly, and helpfully based solely on the Product Information provided. Do not hallucinate features. Do not refer to yourself as AltoriaPlay — AltoriaPlay is a separate product."
+  }
+}

@@ -123,15 +123,26 @@ func Register(st *store.Store, am *auth.Manager, bcryptCost, startingBalance int
 			errJSON(w, 500, "account created but session could not be issued; please log in")
 			return
 		}
-		// Account creation includes a real authenticated session. Recompute the
-		// effective state rather than overwriting a possible Studio/game session.
+		// Registration establishes a live Online lease immediately. The client
+		// adopts the returned session_id and renews it until logout/exit.
+		sessionID, expiresAt, err := createOnlinePresenceSession(st, uid, token)
+		if err != nil {
+			_ = am.Revoke(st, token)
+			errJSON(w, 500, "account created but Online presence could not be initialized")
+			return
+		}
 		presence, err := refreshPresence(st, uid, presenceCodes)
 		if err != nil {
+			_, _ = st.DB.Exec(`DELETE FROM presence_sessions WHERE session_id=?`, sessionID)
 			_ = am.Revoke(st, token)
 			errJSON(w, 500, "account created but presence could not be initialized")
 			return
 		}
-		ok(w, map[string]any{"user_id": uid, "token": token, "is_admin": promote, "presence": presence})
+		ok(w, map[string]any{
+			"user_id": uid, "token": token, "is_admin": promote, "presence": presence,
+			"session_id": sessionID, "expires_at": expiresAt,
+			"heartbeat_interval_seconds": presenceHeartbeatSeconds,
+		})
 	}
 }
 
@@ -171,13 +182,24 @@ func Login(st *store.Store, am *auth.Manager, presenceCodes map[string]int) http
 			errJSON(w, 500, "could not create session")
 			return
 		}
+		sessionID, expiresAt, err := createOnlinePresenceSession(st, uid, token)
+		if err != nil {
+			_ = am.Revoke(st, token)
+			errJSON(w, 500, "session created but Online presence could not be initialized")
+			return
+		}
 		presence, err := refreshPresence(st, uid, presenceCodes)
 		if err != nil {
+			_, _ = st.DB.Exec(`DELETE FROM presence_sessions WHERE session_id=?`, sessionID)
 			_ = am.Revoke(st, token)
 			errJSON(w, 500, "session created but presence could not be updated")
 			return
 		}
-		ok(w, map[string]any{"user_id": uid, "token": token, "presence": presence})
+		ok(w, map[string]any{
+			"user_id": uid, "token": token, "presence": presence,
+			"session_id": sessionID, "expires_at": expiresAt,
+			"heartbeat_interval_seconds": presenceHeartbeatSeconds,
+		})
 	}
 }
 
@@ -189,6 +211,15 @@ func Logout(st *store.Store, am *auth.Manager, presenceCodes map[string]int) htt
 			return
 		}
 		uid, _ := am.Resolve(st, token)
+		// Resolve rejects expired tokens, but an explicit logout should still
+		// identify and reconcile the account when its session row is present.
+		// This guarantees the response contract includes a numeric presence.
+		if uid <= 0 {
+			_ = st.DB.QueryRow(`SELECT user_id FROM sessions WHERE token IN (?,?) LIMIT 1`, auth.TokenDigest(token), token).Scan(&uid)
+		}
+		if uid <= 0 {
+			_ = st.DB.QueryRow(`SELECT user_id FROM presence_sessions WHERE auth_token_hash=? LIMIT 1`, auth.TokenDigest(token)).Scan(&uid)
+		}
 		if err := am.Revoke(st, token); err != nil {
 			errJSON(w, 500, "could not end session")
 			return
@@ -208,7 +239,9 @@ func Logout(st *store.Store, am *auth.Manager, presenceCodes map[string]int) htt
 			ok(w, map[string]any{"logged_out": true, "presence": presence})
 			return
 		}
-		ok(w, map[string]any{"logged_out": true})
+		// The token may already have expired and its account row may have been
+		// cleaned up. In that case no valid lease can be renewed; report Offline.
+		ok(w, map[string]any{"logged_out": true, "presence": 0})
 	}
 }
 

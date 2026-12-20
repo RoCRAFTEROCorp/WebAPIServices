@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"altoriaplay/internal/auth"
+	"altoriaplay/internal/config"
 	"altoriaplay/internal/store"
+	"golang.org/x/crypto/bcrypt"
 )
 
 var testPresenceCodes = map[string]int{"online": 1, "in_studio": 2, "in_game": 3}
@@ -44,6 +46,14 @@ func newPresenceTestFixture(t *testing.T) (*store.Store, *auth.Manager, string) 
 	token, err := am.Issue(st, 1)
 	if err != nil {
 		t.Fatalf("issue auth token: %v", err)
+	}
+	// Test fixtures model the state produced by /auth/login: a valid auth
+	// session plus the client's renewable Online heartbeat lease.
+	if _, _, err := createOnlinePresenceSession(st, 1, token); err != nil {
+		t.Fatalf("create Online lease: %v", err)
+	}
+	if _, err := refreshPresence(st, 1, testPresenceCodes); err != nil {
+		t.Fatalf("initialize Online presence: %v", err)
 	}
 	return st, am, token
 }
@@ -154,8 +164,8 @@ func TestExpiredPresenceSessionFallsBackToOnline(t *testing.T) {
 	if got := getStoredPresence(t, st); got != 2 {
 		t.Fatalf("expected Studio presence before expiry, got %d", got)
 	}
-	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1`, time.Now().Add(-time.Second).Unix()); err != nil {
-		t.Fatalf("expire presence session: %v", err)
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='studio'`, time.Now().Add(-time.Second).Unix()); err != nil {
+		t.Fatalf("expire Studio presence session: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -275,5 +285,161 @@ func TestActivitySessionHeartbeatRenewsLease(t *testing.T) {
 	}
 	if response.Data.Presence != 2 || response.Data.Expires <= time.Now().Unix() {
 		t.Fatalf("heartbeat did not preserve/renew Studio lease: %+v", response.Data)
+	}
+}
+
+func TestExpiredOnlinePresenceLeaseFallsOffline(t *testing.T) {
+	st, _, _ := newPresenceTestFixture(t)
+	if got := getStoredPresence(t, st); got != 1 {
+		t.Fatalf("fresh Online lease should produce presence 1, got %d", got)
+	}
+	if _, err := st.DB.Exec(`UPDATE presence_sessions SET expires_at=? WHERE user_id=1 AND session_type='online'`, time.Now().Add(-time.Second).Unix()); err != nil {
+		t.Fatalf("expire Online lease: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	RunPresenceSessionJanitor(ctx, st, testPresenceCodes)
+	if got := getStoredPresence(t, st); got != 0 {
+		t.Fatalf("expired Online lease should produce Offline 0, got %d", got)
+	}
+}
+
+func TestStartOnlinePresenceResetsThisTokenActivity(t *testing.T) {
+	st, am, token := newPresenceTestFixture(t)
+	studio := StartStudioPresenceSession(st, am, testPresenceCodes)
+	_ = presenceSessionID(t, presenceRequest(t, studio, http.MethodPost, "/studio/start", token))
+	if got := getStoredPresence(t, st); got != 2 {
+		t.Fatalf("Studio should override Online, got %d", got)
+	}
+	online := StartOnlinePresenceSession(st, am, testPresenceCodes)
+	rec := presenceRequest(t, online, http.MethodPost, "/online/start", token)
+	_ = presenceSessionID(t, rec)
+	if got := getStoredPresence(t, st); got != 1 {
+		t.Fatalf("explicit Online start should reset this token's Studio state, got %d", got)
+	}
+	var count int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM presence_sessions WHERE user_id=1 AND auth_token_hash=?`, auth.TokenDigest(token)).Scan(&count); err != nil {
+		t.Fatalf("count active token leases: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected one Online lease after reset, found %d", count)
+	}
+}
+
+func TestLogoutClearsOnlineLeaseAndReturnsOffline(t *testing.T) {
+	st, am, token := newPresenceTestFixture(t)
+	logout := Logout(st, am, testPresenceCodes)
+	rec := presenceRequest(t, logout, http.MethodPost, "/auth/logout", token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			LoggedOut bool `json:"logged_out"`
+			Presence  int  `json:"presence"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode logout response: %v", err)
+	}
+	if !response.Data.LoggedOut || response.Data.Presence != 0 {
+		t.Fatalf("logout should confirm Offline 0, response=%s", rec.Body.String())
+	}
+	if got := getStoredPresence(t, st); got != 0 {
+		t.Fatalf("logout should leave user Offline 0, got %d", got)
+	}
+}
+
+func TestLogoutExpiredAuthTokenStillReturnsPresence(t *testing.T) {
+	st, am, token := newPresenceTestFixture(t)
+	if _, err := st.DB.Exec(`UPDATE sessions SET expires_at=? WHERE token=?`, time.Now().Add(-time.Second).Unix(), auth.TokenDigest(token)); err != nil {
+		t.Fatalf("expire auth token: %v", err)
+	}
+	logout := Logout(st, am, testPresenceCodes)
+	rec := presenceRequest(t, logout, http.MethodPost, "/auth/logout", token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout with expired token failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			LoggedOut bool `json:"logged_out"`
+			Presence  int  `json:"presence"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode logout response: %v", err)
+	}
+	if !response.Data.LoggedOut || response.Data.Presence != 0 {
+		t.Fatalf("expired-token logout must return logged_out=true and presence=0, got %+v", response.Data)
+	}
+	if got := getStoredPresence(t, st); got != 0 {
+		t.Fatalf("expired-token logout should reconcile Offline presence, got %d", got)
+	}
+}
+
+func TestLoginCreatesOnlineLeaseAndReturnsPresenceOne(t *testing.T) {
+	st, am, _ := newPresenceTestFixture(t)
+	hash, err := bcrypt.GenerateFromPassword([]byte("Password123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("hash test password: %v", err)
+	}
+	if _, err := st.DB.Exec(`UPDATE users SET password_hash=? WHERE id=1`, string(hash)); err != nil {
+		t.Fatalf("set test password: %v", err)
+	}
+	handler := Login(st, am, testPresenceCodes)
+	req := httptest.NewRequest(http.MethodPost, "/auth/login", bytes.NewBufferString(`{"username":"presence_user","password":"Password123"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Presence  int    `json:"presence"`
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if response.Data.Presence != 1 || len(response.Data.SessionID) != 64 {
+		t.Fatalf("login should return Online presence and a lease id, got %s", rec.Body.String())
+	}
+	var sessionType string
+	if err := st.DB.QueryRow(`SELECT session_type FROM presence_sessions WHERE session_id=?`, response.Data.SessionID).Scan(&sessionType); err != nil {
+		t.Fatalf("load created login lease: %v", err)
+	}
+	if sessionType != "online" {
+		t.Fatalf("login lease type=%q; want online", sessionType)
+	}
+}
+
+func TestRegisterCreatesOnlineLeaseAndPresenceOne(t *testing.T) {
+	st, am, _ := newPresenceTestFixture(t)
+	handler := Register(st, am, int64(bcrypt.MinCost), 100, config.AdminConfig{}, testPresenceCodes)
+	req := httptest.NewRequest(http.MethodPost, "/auth/register", bytes.NewBufferString(`{"username":"new_player","email":"new_player@example.test","password":"Password123"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Presence  int    `json:"presence"`
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode register response: %v", err)
+	}
+	if response.Data.Presence != 1 || len(response.Data.SessionID) != 64 {
+		t.Fatalf("registration should return Online presence and a lease id, got %s", rec.Body.String())
+	}
+	var status int
+	if err := st.DB.QueryRow(`SELECT presence FROM users WHERE username='new_player'`).Scan(&status); err != nil {
+		t.Fatalf("read new user's presence: %v", err)
+	}
+	if status != 1 {
+		t.Fatalf("registered user presence=%d; want 1 (Online)", status)
 	}
 }

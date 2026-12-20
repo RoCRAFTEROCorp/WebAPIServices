@@ -99,6 +99,7 @@ func run() error {
 	mux.Handle("GET /altoriaplay-service/auth/me", gate(f.Auth, "auth", handlers.Me(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 
 	// Profiles and inventory.
+	mux.Handle("GET /altoriaplay-service/users/search", gate(f.Users, "users", handlers.SearchPublicUsers(st, authMgr)))
 	mux.Handle("GET /altoriaplay-service/users/{id}", gate(f.Users, "users", handlers.GetUser(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("GET /altoriaplay-service/users/{id}/profile", gate(f.Users, "users", handlers.GetUserProfile(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("GET /altoriaplay-service/users/me/profile", gate(f.Users, "users", handlers.GetMyProfile(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
@@ -131,6 +132,7 @@ func run() error {
 	// Explicit list alias retained for clients that use /presence/list.
 	mux.Handle("GET /altoriaplay-service/presence/list", presenceListHandler)
 	mux.Handle("PUT /altoriaplay-service/presence", gate(f.Presence, "presence", handlers.SetPresenceWithCodes(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
+	mux.Handle("POST /altoriaplay-service/presence/sessions/online/start", gate(f.Presence, "presence", handlers.StartOnlinePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/studio/start", gate(f.Presence, "presence", handlers.StartStudioPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/games/{game_id}/start", gate(f.Presence, "presence", handlers.StartGamePresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
 	mux.Handle("POST /altoriaplay-service/presence/sessions/{session_id}/heartbeat", gate(f.Presence, "presence", handlers.HeartbeatPresenceSession(st, authMgr, cfg.AltoriaPlay.PresenceCodes)))
