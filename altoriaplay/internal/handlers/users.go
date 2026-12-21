@@ -144,6 +144,10 @@ func GetUserInventory(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		if !requireUserExists(st, id, w, "user not found") {
 			return
 		}
+		if err := st.BackfillUserInventoryFromPurchaseTransactions(id); err != nil {
+			errJSON(w, http.StatusInternalServerError, "inventory purchase history could not be reconciled")
+			return
+		}
 		rows, err := st.DB.Query(`SELECT ui.id,ui.catalog_item_id,ui.acquired_at,ui.equipped,c.name,c.description,c.asset_type FROM user_inventory ui JOIN catalog_items c ON c.id=ui.catalog_item_id WHERE ui.user_id=? ORDER BY ui.acquired_at DESC,ui.id DESC LIMIT 500`, id)
 		if err != nil {
 			errJSON(w, 500, "inventory lookup failed")

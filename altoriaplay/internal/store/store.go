@@ -306,11 +306,73 @@ func strconvBool(v bool) string {
 func strconvI(v int) string     { return fmt.Sprint(v) }
 func strconvI64(v int64) string { return fmt.Sprint(v) }
 
+// BackfillUserInventoryFromPurchaseTransactions restores missing ownership
+// rows for one account from the durable catalog purchase ledger. It only
+// accepts the exact description format written by PurchaseCatalogItem
+// ("Catalog purchase #<id>"); unrelated economy transactions are ignored.
+// This is also called by inventory reads so purchases made by an older server
+// process are repaired without requiring another restart.
+func (s *Store) BackfillUserInventoryFromPurchaseTransactions(userID int64) error {
+	if s == nil || s.DB == nil || userID <= 0 {
+		return fmt.Errorf("store and a positive user id are required")
+	}
+	rows, err := s.DB.Query(`SELECT description,created_at FROM transactions WHERE user_id=? AND kind=?`, userID, "purchase")
+	if err != nil {
+		return err
+	}
+	type purchaseRecord struct {
+		catalogItemID int64
+		acquiredAt    int64
+	}
+	const descriptionPrefix = "Catalog purchase #"
+	records := make([]purchaseRecord, 0)
+	for rows.Next() {
+		var createdAt sql.NullInt64
+		var description sql.NullString
+		if err := rows.Scan(&description, &createdAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !description.Valid {
+			continue
+		}
+		descriptionText := strings.TrimSpace(description.String)
+		if !strings.HasPrefix(descriptionText, descriptionPrefix) {
+			continue
+		}
+		catalogItemID, parseErr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(descriptionText, descriptionPrefix)), 10, 64)
+		if parseErr != nil || catalogItemID <= 0 {
+			continue
+		}
+		acquiredAt := int64(0)
+		if createdAt.Valid {
+			acquiredAt = createdAt.Int64
+		}
+		records = append(records, purchaseRecord{catalogItemID: catalogItemID, acquiredAt: acquiredAt})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, record := range records {
+		if _, err := s.DB.Exec(
+			`INSERT OR IGNORE INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`,
+			userID, record.catalogItemID, record.acquiredAt,
+		); err != nil {
+			return fmt.Errorf("restore user %d catalog item %d: %w", userID, record.catalogItemID, err)
+		}
+	}
+	return nil
+}
+
 // backfillInventoryFromPurchaseTransactions restores legacy catalog ownership
-// rows from the purchase ledger. It only accepts the exact description format
-// written by PurchaseCatalogItem ("Catalog purchase #<id>"); unrelated economy
-// transactions are ignored. Re-running this during startup is safe because
-// user_inventory has a unique index on (user_id,catalog_item_id).
+// rows from the purchase ledger at startup. The user-specific version above is
+// also used by inventory reads to repair purchases added while this process is
+// running. Re-running either migration is safe because user_inventory has a
+// unique index on (user_id,catalog_item_id).
 func (s *Store) backfillInventoryFromPurchaseTransactions() error {
 	rows, err := s.DB.Query(`SELECT user_id,description,created_at FROM transactions WHERE kind=?`, "purchase")
 	if err != nil {

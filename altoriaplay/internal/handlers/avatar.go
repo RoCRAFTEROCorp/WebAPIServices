@@ -403,6 +403,13 @@ func GetUserInventoryWithCategories(st *store.Store, am *auth.Manager, categorie
 			errJSON(w, http.StatusNotFound, "user inventory not found")
 			return
 		}
+		// Reconcile the account's purchase ledger on every inventory read. This
+		// repairs missing ownership rows from purchases made by older releases
+		// or by another server process, even when this process has not restarted.
+		if err := st.BackfillUserInventoryFromPurchaseTransactions(id); err != nil {
+			errJSON(w, http.StatusInternalServerError, "inventory purchase history could not be reconciled")
+			return
+		}
 		filter := strings.TrimSpace(r.URL.Query().Get("category"))
 		rows, err := st.DB.Query(`SELECT ui.id,ui.catalog_item_id,ui.acquired_at,
 			CASE WHEN ui.equipped=1 OR EXISTS(SELECT 1 FROM user_avatar_items uai WHERE uai.user_id=ui.user_id AND uai.catalog_item_id=ui.catalog_item_id) THEN 1 ELSE 0 END,
