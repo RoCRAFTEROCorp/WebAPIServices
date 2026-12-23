@@ -1,3 +1,4 @@
-res://Main.cs
-res://CoreGuiRuntime.cs
 res://control.tscn
+res://Main.cs
+res://AltoriaDataModel.cs
+res://CoreGuiRuntime.cs

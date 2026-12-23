@@ -294,7 +294,9 @@ public partial class Main
         container.AddChild(viewport);
 
         worldRoot = new Node3D { Name = name + "World" };
-        viewport.AddChild(worldRoot);
+        var dataModel = new AltoriaDataModel();
+        dataModel.Initialize(worldRoot);
+        viewport.AddChild(dataModel);
 
         var ground = new MeshInstance3D
         {
@@ -307,7 +309,18 @@ public partial class Main
                 Roughness = 0.95f
             }
         };
+        ground.SetMeta("AltoriaPersistentSceneNode", true);
         worldRoot.AddChild(ground);
+
+        var groundPhysics = new StaticBody3D { Name = "GroundPhysics" };
+        groundPhysics.AddChild(new CollisionShape3D
+        {
+            Name = "GroundCollider",
+            Shape = new BoxShape3D { Size = new Vector3(30, 0.12f, 30) },
+            Position = new Vector3(0, -0.06f, 0)
+        });
+        groundPhysics.SetMeta("AltoriaPersistentSceneNode", true);
+        worldRoot.AddChild(groundPhysics);
 
         var light = new DirectionalLight3D
         {
@@ -316,6 +329,7 @@ public partial class Main
             LightEnergy = 1.15f,
             ShadowEnabled = true
         };
+        light.SetMeta("AltoriaPersistentSceneNode", true);
         worldRoot.AddChild(light);
 
         camera = new Camera3D
@@ -324,6 +338,7 @@ public partial class Main
             Current = true,
             Fov = 65
         };
+        camera.SetMeta("AltoriaPersistentSceneNode", true);
         worldRoot.AddChild(camera);
         camera.Position = cameraPosition;
         camera.LookAt(new Vector3(0, 0.5f, 0), Vector3.Up);

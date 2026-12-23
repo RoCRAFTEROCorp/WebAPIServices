@@ -8,7 +8,7 @@ Este proyecto es la aplicación cliente C# de Godot. No es el proyecto nativo Al
 - Se limpió `Main.API.cs`: el archivo de entrada recibido mezclaba una línea de compilador, una copia de `Main.cs` y el código real de API. Se conservó únicamente el archivo C# API.
 - Se corrigió `PUT /games/{id}/assets` para enviar `{"assets":[{"asset_id":...,"required":true}]}`
 - Se añadió descarga directa `GET /assets/{id}/download`.
-- `POST /games/{id}/join` solicita el transporte `tcp`.
+- `POST /games/{id}/join` anuncia TCP y UDP y elige una instancia compatible.
 - Se retiraron del cliente Godot las funciones de control interno de servidores. Las rutas `/internal/game-servers/*` requieren `X-AltoriaPlay-Server-Key` y solo están en el proceso dedicado.
 - La navegación secundaria de Studio permanece en todas las pestañas.
 - La subida de desarrollo usa `POST /assets/uploads`, `PUT /assets/uploads/{upload_id}/chunks/{index}`, `GET` de estado, `POST` de finalización y `DELETE` de cancelación; envía SHA-256 por sesión.
@@ -22,25 +22,28 @@ Este proyecto es la aplicación cliente C# de Godot. No es el proyecto nativo Al
 - La vista previa descarga los blobs de artículos equipados mediante el endpoint de avatar e importa geometría GLB/glTF con el importador nativo de Godot. Los blobs ATPM/ATXM y prendas basadas en texturas todavía necesitan sus importadores/renderizadores específicos; cuando no se reconoce un formato, el editor conserva el cuerpo base y muestra el estado.
 
 ### Player C# y servidor dedicado de referencia
-- Player solicita matchmaking, obtiene un ticket de un solo uso, descarga la versión ATPF inmutable, comprueba SHA-256, conecta al host TCP anunciado y envía el ticket. El token Bearer del usuario nunca se reenvía al servidor de juego.
-- Inicia/termina la sesión de presencia del juego con los endpoints de presencia.
-- Se añadió `DedicatedServer/AltoriaPlayDedicatedServer.csproj`, un proceso .NET separado que registra el servidor, renueva heartbeat, canjea tickets y se desregistra al cerrar.
-- El Player y ese servidor C# usan un protocolo de referencia local: prefijo de longitud de 4 bytes little-endian + JSON UTF-8. Primer mensaje `{"type":"join","ticket":"..."}`; después admite `leave` y `ping`.
-
-**Compatibilidad:** este protocolo C# de referencia no implementa el sobre ATN2 descrito para el motor C++ nativo. No es interoperable con el Game Server C++ hasta implementar el mismo protocolo de transporte. La conexión de juego no cifra los mensajes; no debe exponerse a redes no confiables en producción.
+- Player solicita matchmaking anunciando TCP y UDP, obtiene un ticket de un solo uso, descarga la versión ATPF inmutable, comprueba SHA-256 y conecta usando el transporte devuelto por el backend. El token Bearer del usuario nunca se reenvía al servidor de juego.
+- Al aceptar el ticket, el cliente instancia un `AltoriaPlayer` y un `CharacterBody3D` real dentro del `Workspace` del DataModel activo. El personaje incluye colisión física, malla/cabeza y `Humanoid`; la cámara lo sigue y WASD/Espacio controla su movimiento.
+- El cliente crea un DataModel Godot-backed (`game`, `Workspace`, `Players`, `ReplicatedStorage`, `ServerStorage`, `ServerScriptService` y servicios adicionales). Las acciones de creación/cambio/parentado/destrucción del puente Luau se aplican como nodos Godot reales.
+- Cliente y servidor procesan `PlayerAdded`, `CharacterAdded`, `CharacterRemoving` y `PlayerRemoving`; el servidor publica estados de jugador, recibe movimiento secuenciado, valida velocidad declarada y transmite `player_left`.
+- `DedicatedServer/AltoriaPlayDedicatedServer.csproj` es un proceso .NET separado que registra el servidor, renueva heartbeat y canjea tickets. `ALTORIAPLAY_TRANSPORT=tcp|udp` selecciona el transporte por proceso. Para ofrecer ambos, ejecuta una instancia TCP y otra UDP para la misma versión del juego.
+- El protocolo TCP de referencia usa un prefijo de longitud de 4 bytes little-endian + JSON UTF-8. UDP usa datagramas JSON con token de sesión, validación de secuencia de movimiento, reintento de saludo y expiración por inactividad. El backend Go admite matchmaking TCP/UDP y filtra por las capacidades anunciadas por el Player.
+- La física del avatar se ejecuta en el cliente; el servidor conserva posiciones y limita velocidad/altura declaradas, pero no es todavía una simulación física autoritativa. UDP no implementa fiabilidad/orden general ni DTLS. Este protocolo C# tampoco equivale al sobre ATN2 del motor C++ nativo.
 
 ### CoreGUI y Luau
 - `CoreGuiRuntime` añade HUD y consola de desarrollo dentro de la vista del Player. Es una capa UI propia de Godot, no paridad con la API CoreGui de Roblox.
-- `LuauRuntime` detecta y ejecuta el CLI externo `luau`, configurable con `ALTORIAPLAY_LUAU_EXECUTABLE` o PATH. El binario no está incluido en el ZIP y no existe un runtime Luau embebido en esta entrega.
-- El puente externo no implementa un sandbox de sistema operativo. Ejecutar solo scripts locales confiables.
+- `LuauRuntime` ejecuta el CLI oficial externo `luau`, configurable con `ALTORIAPLAY_LUAU_EXECUTABLE` o PATH. El binario no está incluido en el ZIP y no existe un VM embebido en esta entrega.
+- El adaptador de scripts expone un subconjunto DataModel (`game:GetService`, objetos, jerarquía, `Instance.new`, señales, `Vector3`, `Color3`, `CFrame` básico, `Humanoid`, `RemoteEvent`, `ModuleScript.Source` y `require`). Los scripts pueden crear/cambiar/parentar/destruir objetos; las acciones de servidor se conservan en el contexto lógico y se replican a nodos Godot reales en los clientes.
+- Los procesos Luau son independientes por callback: variables y conexiones no persisten entre callbacks; `task.spawn/defer/delay` son síncronos, `task.wait` no suspende y `Signal:Wait` no está implementado. No es paridad completa Roblox.
+- El puente externo no implementa un sandbox de sistema operativo. Ejecuta solo scripts locales/confiables y aplica límites de tamaño/salida/tiempo.
 
 ## Qué sigue siendo necesario para un motor de juego completo
 
 Este ZIP todavía no incluye:
 - Simulación autoritativa del servidor (física, colisiones y reglas del juego).
-- Replicación de DataModel, snapshots/deltas, predicción y reconciliación.
-- Runtime Luau embebido con contextos separados cliente/servidor, remoting y límites de ejecución.
-- ATN2, canales, negociación de capacidades, compresión y transporte cifrado.
+- Runtime Luau persistente/embebido con scheduler, estado entre callbacks y paridad completa de API.
+- Física autoritativa del mundo en servidor, predicción/reconciliación avanzada y propiedad de red.
+- ATN2, canales, compresión y transporte cifrado/DTLS; el UDP añadido es una base datagrama sin fiabilidad general.
 - Importador específico ATPM/ATXM y soporte OBJ, además del renderizado de prendas clásicas/texturas. En esta versión solo se importan mallas GLB/glTF; los demás blobs todavía no se convierten en geometría.
 - Integración completa de CoreGUI con servicios replicados y ciclo de vida de scripts.
 

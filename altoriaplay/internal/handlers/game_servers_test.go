@@ -211,6 +211,79 @@ func TestMatchmakingHonorsPlayerTransportCapabilities(t *testing.T) {
 	}
 }
 
+func TestMatchmakingDoesNotAllocateUnsupportedEnetFromTcpUdpCapabilitySet(t *testing.T) {
+	f := newJoinTicketFixture(t)
+	enetBody := `{"game_id":1,"host":"192.0.2.18","port":27018,"transport":"enet","max_players":8}`
+	if rec := doServiceRequest(t, RegisterGameServer(f.store, f.key), http.MethodPost, "/register", f.key, enetBody); rec.Code != http.StatusOK {
+		t.Fatalf("ENet server registration returned %d: %s", rec.Code, rec.Body.String())
+	}
+
+	joinWithTcpUdp := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/games/1/join", strings.NewReader(`{"transports":["tcp","udp"]}`))
+		req.Header.Set("Authorization", "Bearer "+f.user)
+		req.SetPathValue("id", "1")
+		rec := httptest.NewRecorder()
+		RequestGameJoin(f.store, f.auth).ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := joinWithTcpUdp(); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("TCP+UDP client was unexpectedly allocated ENet: %d %s", rec.Code, rec.Body.String())
+	}
+
+	udpBody := `{"game_id":1,"host":"192.0.2.19","port":27019,"transport":"udp","max_players":8}`
+	if rec := doServiceRequest(t, RegisterGameServer(f.store, f.key), http.MethodPost, "/register", f.key, udpBody); rec.Code != http.StatusOK {
+		t.Fatalf("UDP server registration returned %d: %s", rec.Code, rec.Body.String())
+	}
+	rec := joinWithTcpUdp()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("TCP+UDP matchmaking returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var allocation struct {
+		Data struct {
+			Server struct {
+				Transport string `json:"transport"`
+			} `json:"server"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &allocation); err != nil {
+		t.Fatalf("decode TCP+UDP allocation: %v", err)
+	}
+	if allocation.Data.Server.Transport != "udp" {
+		t.Fatalf("TCP+UDP client received unsupported transport %q", allocation.Data.Server.Transport)
+	}
+}
+
+func TestMatchmakingAcceptsAndSelectsUdpDedicatedServers(t *testing.T) {
+	f := newJoinTicketFixture(t)
+	registerBody := `{"game_id":1,"host":"192.0.2.17","port":27017,"transport":"udp","max_players":8}`
+	registered := doServiceRequest(t, RegisterGameServer(f.store, f.key), http.MethodPost, "/register", f.key, registerBody)
+	if registered.Code != http.StatusOK {
+		t.Fatalf("UDP server registration returned %d: %s", registered.Code, registered.Body.String())
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/games/1/join", strings.NewReader(`{"transports":["udp"]}`))
+	request.Header.Set("Authorization", "Bearer "+f.user)
+	request.SetPathValue("id", "1")
+	recorder := httptest.NewRecorder()
+	RequestGameJoin(f.store, f.auth).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("UDP matchmaking returned %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var allocation struct {
+		Data struct {
+			Server struct {
+				Transport string `json:"transport"`
+			} `json:"server"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &allocation); err != nil {
+		t.Fatalf("decode UDP allocation: %v", err)
+	}
+	if allocation.Data.Server.Transport != "udp" {
+		t.Fatalf("UDP-only Player received transport %q", allocation.Data.Server.Transport)
+	}
+}
+
 func TestMatchmakingTicketIsBoundToServerAndOneUse(t *testing.T) {
 	f := newJoinTicketFixture(t)
 	serverID := registerTestGameServer(t, f)

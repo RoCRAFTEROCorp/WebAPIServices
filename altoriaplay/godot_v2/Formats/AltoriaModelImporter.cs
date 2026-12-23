@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using Godot;
 
@@ -67,6 +68,11 @@ internal static class AltoriaSceneBuilder
             var hasExternalGeometry = binaryMeshOwners.Contains(id) || HasEmbeddedMeshReference(properties);
             var node = CreateInstanceNode(className, name, properties, textureMap, hasExternalGeometry);
             ApplyTransform(node, item);
+            var stableId = string.IsNullOrWhiteSpace(id) ? index.ToString(System.Globalization.CultureInfo.InvariantCulture) : id;
+            node.SetMeta("LuauObjectId", "ATPF:" + stableId);
+            node.SetMeta("LuauClassName", className);
+            node.SetMeta("AtpfInstance", true);
+            PreserveLuauProperties(node, properties);
             var record = new InstanceRecord { Json = item, Id = id, ParentId = parentId, Class = className, Name = name, Node = node };
             records.Add(record);
             if (!string.IsNullOrWhiteSpace(id))
@@ -194,6 +200,33 @@ internal static class AltoriaSceneBuilder
                 record.Node.AddChild(imported);
             }
         }
+    }
+
+
+    private static void PreserveLuauProperties(Node node, JsonElement properties)
+    {
+        if (properties.ValueKind != JsonValueKind.Object) return;
+        foreach (var property in properties.EnumerateObject())
+        {
+            var propertyName = ToLuauPropertyName(property.Name);
+            node.SetMeta("LuauPropertyJson_" + propertyName, property.Value.GetRawText());
+            if (string.Equals(property.Name, "source", StringComparison.OrdinalIgnoreCase))
+                node.SetMeta("LuauSource", property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() ?? "" : property.Value.ToString());
+            if (string.Equals(property.Name, "attributes", StringComparison.OrdinalIgnoreCase) && property.Value.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var attribute in property.Value.EnumerateObject())
+                    node.SetMeta("LuauAttributeJson_" + attribute.Name, attribute.Value.GetRawText());
+            }
+        }
+    }
+
+    private static string ToLuauPropertyName(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "Property";
+        var parts = value.Split(new[] { '_', '-', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 1)
+            return char.ToUpperInvariant(value[0]) + value[1..];
+        return string.Concat(parts.Select(part => char.ToUpperInvariant(part[0]) + part[1..]));
     }
 
     private static bool HasEmbeddedMeshReference(JsonElement properties)

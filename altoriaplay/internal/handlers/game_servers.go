@@ -101,8 +101,8 @@ func RegisterGameServer(st *store.Store, serviceKey string) http.HandlerFunc {
 		body.Host = strings.TrimSpace(body.Host)
 		body.Transport = strings.ToLower(strings.TrimSpace(body.Transport))
 		if body.GameID <= 0 || body.GameVersion < 0 || !validAdvertiseHost(body.Host) || body.Port < 1 || body.Port > 65535 ||
-			(body.Transport != "tcp" && body.Transport != "enet") || body.MaxPlayers < 1 || body.MaxPlayers > 256 || len(body.BuildVersion) > 64 {
-			errJSON(w, http.StatusBadRequest, "game_id, public host, valid port, tcp/enet transport, and max_players (1-256) are required")
+			(body.Transport != "tcp" && body.Transport != "enet" && body.Transport != "udp") || body.MaxPlayers < 1 || body.MaxPlayers > 256 || len(body.BuildVersion) > 64 {
+			errJSON(w, http.StatusBadRequest, "game_id, public host, valid port, tcp/enet/udp transport, and max_players (1-256) are required")
 			return
 		}
 		var published bool
@@ -271,21 +271,21 @@ func RequestGameJoin(st *store.Store, am *auth.Manager) http.HandlerFunc {
 			decodeFailure(w, err, "invalid matchmaking request")
 			return
 		}
-		// Older clients omit this field and are treated as dual-transport clients.
-		// New Player builds advertise only the transports compiled into the binary.
+		// Older clients omit this field and retain the historical TCP/ENet
+		// capabilities. The Godot UDP client explicitly advertises UDP.
 		if len(request.Transports) == 0 {
 			request.Transports = []string{"tcp", "enet"}
 		}
 		transportSet := make(map[string]bool, len(request.Transports))
 		for _, transport := range request.Transports {
 			transport = strings.ToLower(strings.TrimSpace(transport))
-			if transport != "tcp" && transport != "enet" {
-				errJSON(w, http.StatusBadRequest, "transports may contain only tcp and enet")
+			if transport != "tcp" && transport != "enet" && transport != "udp" {
+				errJSON(w, http.StatusBadRequest, "transports may contain only tcp, enet, and udp")
 				return
 			}
 			transportSet[transport] = true
 		}
-		if len(transportSet) == 0 || len(transportSet) > 2 {
+		if len(transportSet) == 0 || len(transportSet) > 3 {
 			errJSON(w, http.StatusBadRequest, "at least one supported transport is required")
 			return
 		}
@@ -395,14 +395,18 @@ func RequestGameJoin(st *store.Store, am *auth.Manager) http.HandlerFunc {
 		serverQuery := `SELECT server_id,host,port,transport,max_players,player_count,reserved_players FROM game_servers
 			WHERE game_id=? AND game_version=? AND status='online' AND last_heartbeat>? AND player_count+reserved_players<max_players`
 		serverArgs := []any{gameID, versionNumber, now.Add(-gameServerHeartbeatTTL).Unix()}
-		if len(transportSet) == 1 {
-			for supported := range transportSet {
-				serverQuery += ` AND transport=?`
-				serverArgs = append(serverArgs, supported)
-			}
-		} else {
-			serverQuery += ` AND transport IN ('tcp','enet')`
+		supportedTransports := make([]string, 0, len(transportSet))
+		for supported := range transportSet {
+			supportedTransports = append(supportedTransports, supported)
 		}
+		// Use the caller's exact capability set. In particular, a TCP+UDP
+		// client must never be allocated an ENet-only endpoint.
+		placeholders := make([]string, len(supportedTransports))
+		for i, supported := range supportedTransports {
+			placeholders[i] = `?`
+			serverArgs = append(serverArgs, supported)
+		}
+		serverQuery += ` AND transport IN (` + strings.Join(placeholders, ",") + `)`
 		serverQuery += ` ORDER BY player_count+reserved_players ASC,last_heartbeat DESC LIMIT 1`
 		err = tx.QueryRow(serverQuery, serverArgs...).
 			Scan(&serverID, &host, &port, &transport, &capacity, &playerCount, &reservedPlayers)

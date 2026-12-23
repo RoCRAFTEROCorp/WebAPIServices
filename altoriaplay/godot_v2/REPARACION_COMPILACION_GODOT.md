@@ -1,67 +1,61 @@
-# AltoriaPlay Godot 4.8 .NET — apertura y compilación desde el editor
+# Reparación de compilación — AltoriaPlay Godot 4.8 .NET
 
-## Abrir el proyecto correcto
+## Causa confirmada por el registro
 
-Desde el Project Manager de Godot 4.8 .NET, usa **Importar** y selecciona el
-archivo `project.godot` de esta misma carpeta (`godot_v2`). No abras el proyecto
-C# que pueda existir en la raíz de la solución superior.
+El comando de compilación apunta correctamente a:
 
-La estructura correcta es:
+`altoriaplay/godot_v2/AltoriaPlayCSharp.csproj`
 
-```text
-WebAPIServices/
-└── altoriaplay/
-    └── godot_v2/
-        ├── project.godot
-        ├── AltoriaPlayCSharp.csproj
-        ├── AltoriaPlayCSharp.sln
-        ├── Main.cs
-        ├── Main.API.cs
-        ├── Main.Avatar.cs
-        ├── Main.Pages.cs
-        ├── Main.Player.cs
-        ├── Main.Studio.cs
-        ├── Main.ThreeD.cs
-        ├── LuauRuntime.cs
-        ├── CoreGuiRuntime.cs
-        └── DedicatedServer/
-            └── AltoriaPlayDedicatedServer.csproj
-```
+El problema era la inclusión automática recursiva de archivos C# del SDK de
+.NET. Dentro de esa carpeta del proyecto también hay subcarpetas `altoriaplay/`
+y `godot_v2/` con copias anidadas del repositorio/proyectos. La configuración
+anterior excluía `godot_v2/**/*.cs`, pero no `altoriaplay/**/*.cs`.
 
-Godot usa el `AltoriaPlayCSharp.csproj` situado junto al `project.godot`.
+Por eso el mismo build mezclaba:
 
-## Por qué aparecían las definiciones duplicadas
+- Las fuentes del cliente Godot V2 de la raíz.
+- Otras fuentes del cliente en `altoriaplay/godot/`.
+- Copias anidadas de `Main.cs`, `LuauRuntime.cs` y `DedicatedServer/Program.cs`.
 
-El registro de compilación proporcionado muestra que se estaba publicando un
-`AltoriaPlayCSharp.csproj` de la carpeta superior. Ese proyecto incorporaba por
-globbing los archivos `.cs` de su raíz y volvía a incorporar los de
-`WebAPIServices/altoriaplay/godot_v2`. También incorporaba fuentes de la carpeta
-extraída `altoriaplay_settings_purchase_fix`. Esto provocaba errores como
-`CS0101`, `CS0102` y `CS0111`.
+Esto provocaba los errores `CS0101`, `CS0111`, `CS0102` y errores secundarios
+`CS0246`. No se deben ocultar esos errores ni editar las clases para cambiarles
+el nombre: se debe impedir que el proyecto compile las copias ajenas.
 
-El proyecto correcto es el de `godot_v2`. Su archivo `.csproj` excluye de forma
-explícita `DedicatedServer/**/*.cs`, de modo que el programa del servidor no se
-compila como parte del cliente Godot.
+## Corrección aplicada
 
-## Compilar y exportar desde Godot
+`AltoriaPlayCSharp.csproj` ahora excluye del cliente:
 
-1. Abre `godot_v2/project.godot` desde el Project Manager.
-2. Espera a que Godot complete la importación y la restauración de NuGet.
-3. Pulsa **Build** (icono de martillo) en la barra superior del editor.
-4. Para ejecutar el cliente, pulsa **Play**.
-5. Para exportar, abre **Proyecto > Exportar**, elige **Windows Desktop** y usa
-   **Exportar proyecto**.
+- `DedicatedServer/**/*.cs` — el servidor tiene su propio `.csproj`.
+- `altoriaplay/**/*.cs` — copias de otros proyectos anidadas bajo esa carpeta.
+- `godot_v2/**/*.cs` — copias anidadas del cliente Godot V2.
 
-El preset Windows Desktop ya tiene `binary_format/architecture="x86_64"`.
-No selecciones `win-arm64` para un equipo Windows Intel/AMD.
+El cliente sigue compilando sus archivos C# de la raíz y los importadores de
+`Formats/`.
+
+## Abrir y compilar
+
+1. Extrae el ZIP en una carpeta nueva (no encima de la extracción con errores).
+2. En Godot **4.8 .NET**, importa el `project.godot` de `altoriaplay/godot_v2/`.
+3. Espera a que termine la importación y la restauración de NuGet.
+4. Pulsa **Build** en el editor. Después pulsa **Play**.
+
+Si Godot conserva resultados de la compilación anterior, cierra el editor,
+elimina la carpeta `altoriaplay/godot_v2/.godot/` y vuelve a abrir el proyecto.
+Godot regenerará esa caché; no elimines los archivos `.cs`, `.tscn` ni el
+`project.godot`.
 
 ## Servidor dedicado
 
-`DedicatedServer/AltoriaPlayDedicatedServer.csproj` permanece independiente.
-No se debe agregar al proyecto cliente ni abrirlo para compilar el cliente.
+El servidor es independiente y se compila desde:
 
-## Limitación de validación
+`altoriaplay/godot_v2/DedicatedServer/AltoriaPlayDedicatedServer.csproj`
 
-Este paquete se ha preparado para abrirse y compilarse desde Godot 4.8 .NET,
-pero no se pudo ejecutar el editor Godot ni una compilación .NET completa en el
-entorno donde se generó. La validación final debe hacerse desde el editor local.
+No se debe agregar `DedicatedServer/Program.cs` al ensamblado del cliente.
+
+## Alcance de la verificación
+
+La corrección se basa en los errores y la lista de fuentes del registro aportado:
+las declaraciones duplicadas y los `CS0246` procedían de las carpetas anidadas
+que ahora se excluyen. Este entorno no dispone de Godot 4.8 .NET ni del SDK
+.NET 10 para ejecutar aquí la compilación de Windows; por tanto, el resultado
+final debe confirmarse con **Build** en el editor local.

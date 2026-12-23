@@ -3,10 +3,19 @@
     <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
+
   <ItemGroup>
-    <!-- El servidor dedicado es un proyecto .NET separado y no debe compilarse dentro de Godot. -->
+    <!-- El servidor dedicado se compila por separado. -->
     <Compile Remove="DedicatedServer/**/*.cs" />
-    <!-- This nested folder is a separate duplicate Godot project. -->
+
+    <!--
+      Esta carpeta contiene copias anidadas del repositorio (incluidos otros
+      clientes Godot y copias anteriores de godot_v2). El SDK de .NET incluye
+      por defecto todos los *.cs de forma recursiva; sin estas exclusiones,
+      compila varias veces Main/LuauRuntime y mezcla código de otros proyectos.
+      El cliente actual compila únicamente sus fuentes de la raíz y Formats/.
+    -->
+    <Compile Remove="altoriaplay/**/*.cs" />
     <Compile Remove="godot_v2/**/*.cs" />
   </ItemGroup>
 </Project>

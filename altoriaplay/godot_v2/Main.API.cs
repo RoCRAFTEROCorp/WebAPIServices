@@ -740,7 +740,7 @@ public partial class Main
 
 	public Task<ApiResult> DeleteGameAsync(long gameId) => DeleteAsync($"{ApiRoot}/games/{gameId}");
 	public Task<ApiResult> DownloadGameAsync(long gameId, string destination) => DownloadAsync($"{ApiRoot}/games/{gameId}/download", destination);
-	public Task<ApiResult> JoinGameAsync(long gameId) => PostJsonAsync($"{ApiRoot}/games/{gameId}/join", new { transports = new[] { "tcp" } });
+	public Task<ApiResult> JoinGameAsync(long gameId) => PostJsonAsync($"{ApiRoot}/games/{gameId}/join", new { transports = new[] { "tcp", "udp" } });
 
 	// Assets de desarrollo
 	public Task<ApiResult> GetDevelopmentAssetsAsync() => GetAsync($"{ApiRoot}/assets");
