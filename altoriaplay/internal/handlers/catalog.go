@@ -180,7 +180,16 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 			errJSON(w, 413, "asset exceeds allowed size")
 			return
 		}
-		res, err := st.DB.Exec(`INSERT INTO catalog_items(name,description,price_bricks,asset_type,asset_blob,creator_id,published,created_at) VALUES(?,?,?,?,?,?,0,?)`,
+		// Catalog creation and creator ownership must be atomic. Inventory is
+		// the canonical ownership source used by the avatar editor.
+		tx, err := st.DB.Begin()
+		if err != nil {
+			errJSON(w, 500, "could not start item creation")
+			return
+		}
+		defer tx.Rollback()
+
+		res, err := tx.Exec(`INSERT INTO catalog_items(name,description,price_bricks,asset_type,asset_blob,creator_id,published,created_at) VALUES(?,?,?,?,?,?,0,?)`,
 			body.Name, body.Description, body.PriceBricks, body.AssetType, blob, uid, time.Now().Unix())
 		if err != nil {
 			errJSON(w, 500, "could not create item")
@@ -188,10 +197,19 @@ func CreateCatalogItem(st *store.Store, am *auth.Manager, maxBytes int64, allowe
 		}
 		id, err := res.LastInsertId()
 		if err != nil {
-			errJSON(w, 500, "item created but its identifier could not be read")
+			errJSON(w, 500, "could not read created item identifier")
 			return
 		}
-		ok(w, map[string]any{"id": id})
+		if _, err := tx.Exec(`INSERT INTO user_inventory(user_id,catalog_item_id,acquired_at) VALUES(?,?,?)`,
+			uid, id, time.Now().Unix()); err != nil {
+			errJSON(w, 500, "could not add created item to owner inventory")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			errJSON(w, 500, "could not commit item creation")
+			return
+		}
+		ok(w, map[string]any{"id": id, "inventory_added": true})
 	}
 }
 
