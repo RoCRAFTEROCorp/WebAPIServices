@@ -21,6 +21,38 @@ func TestDefaultsValidate(t *testing.T) {
 	}
 }
 
+func TestAIAssistantDefaultsAndProviderValidation(t *testing.T) {
+	cfg := Defaults()
+	if cfg.AIAssistant.Provider != "ollama" || cfg.AIAssistant.BaseURL != "http://127.0.0.1:11434" {
+		t.Fatalf("unexpected AI assistant Ollama defaults: provider=%q base_url=%q", cfg.AIAssistant.Provider, cfg.AIAssistant.BaseURL)
+	}
+	if !cfg.AIAssistant.AllowModelSelection || cfg.AIAssistant.TimeoutSeconds != 120 {
+		t.Fatalf("unexpected AI assistant runtime defaults: allow_model_selection=%v timeout=%d", cfg.AIAssistant.AllowModelSelection, cfg.AIAssistant.TimeoutSeconds)
+	}
+
+	cfg.AIAssistant.Provider = "openai-compatible"
+	cfg.AIAssistant.BaseURL = "http://127.0.0.1:1234/v1"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid OpenAI-compatible provider should validate: %v", err)
+	}
+
+	cfg = Defaults()
+	cfg.AIAssistant.Provider = "unsupported"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected unsupported AI provider to be rejected")
+	}
+}
+
+func TestAIAssistantRejectsUnsafeProviderURL(t *testing.T) {
+	for _, baseURL := range []string{"localhost:11434", "ftp://localhost:11434", "http://user:pass@localhost:11434"} {
+		cfg := Defaults()
+		cfg.AIAssistant.BaseURL = baseURL
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("unsafe AI provider URL %q should be rejected", baseURL)
+		}
+	}
+}
+
 func TestValidateRejectsUnsafeEconomyConfig(t *testing.T) {
 	cfg := Defaults()
 	cfg.AltoriaPlay.Economy.CreatorRevenueSharePct = 101

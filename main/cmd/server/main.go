@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"altoriaplay/internal/assistant"
 	"altoriaplay/internal/auth"
 	"altoriaplay/internal/config"
 	"altoriaplay/internal/handlers"
@@ -72,6 +73,7 @@ func run() error {
 
 	authMgr := auth.New(time.Duration(cfg.Auth.TokenTTLHours) * time.Hour)
 	f, ai := cfg.AltoriaPlay.Features, cfg.AIAssistant
+	aiService := assistant.New(ai)
 	groupAssets := cfg.AltoriaPlay.Groups.Assets
 	if err := os.MkdirAll(groupAssets.StorageDir, 0750); err != nil {
 		return fmt.Errorf("create group asset storage: %w", err)
@@ -83,8 +85,10 @@ func run() error {
 	downloadSlots := make(chan struct{}, 1)
 
 	// RoCRAFTERO AI Assistant (separate service namespace).
-	mux.Handle("POST /ai-assistant-service/chat", gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(st, ai)))
-	mux.Handle("GET /ai-assistant-service/info", gate(ai.Enabled, "ai_assistant", handlers.AssistantInfo(ai)))
+	mux.Handle("POST /ai-assistant-service/chat", gate(ai.Enabled, "ai_assistant", handlers.AssistantChat(aiService)))
+	mux.Handle("GET /ai-assistant-service/info", gate(ai.Enabled, "ai_assistant", handlers.AssistantInfo(aiService)))
+	mux.Handle("GET /ai-assistant-service/models", gate(ai.Enabled, "ai_assistant", handlers.AssistantModels(aiService)))
+	mux.Handle("PUT /ai-assistant-service/model", gate(ai.Enabled, "ai_assistant", handlers.AssistantSelectModel(aiService)))
 	features := f
 	features.Avatar = features.Avatar && cfg.AltoriaPlay.Avatar.Enabled
 	mux.Handle("GET /altoriaplay-service/features", handlers.FeatureStatus(features))

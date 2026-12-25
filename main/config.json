@@ -634,7 +634,11 @@
     "enabled": true,
     "brand_name": "RoCRAFTERO AI Assistant",
     "owner": "RoCRAFTERO Corp",
-    "provider": "stub",
+    "provider": "ollama",
+    "base_url": "http://127.0.0.1:11434",
+    "model": "",
+    "timeout_seconds": 120,
+    "allow_model_selection": true,
     "system_prompt": "You are the RoCRAFTERO AI Assistant, the official assistant for our products and services. You are exclusive of our fictional community-run brand and company \"Answer\". Respond clearly, directly, and helpfully based solely on the Product Information provided. Do not hallucinate features. Do not refer to yourself as AltoriaPlay — AltoriaPlay is a separate product."
   }
 }

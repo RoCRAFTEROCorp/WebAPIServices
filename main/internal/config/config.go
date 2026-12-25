@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -144,11 +145,16 @@ type FormatsConfig struct {
 }
 
 type AIAssistantConfig struct {
-	Enabled      bool   `json:"enabled"`
-	BrandName    string `json:"brand_name"`
-	Owner        string `json:"owner"`
-	Provider     string `json:"provider"`
-	SystemPrompt string `json:"system_prompt"`
+	Enabled             bool   `json:"enabled"`
+	BrandName           string `json:"brand_name"`
+	Owner               string `json:"owner"`
+	Provider            string `json:"provider"`
+	BaseURL             string `json:"base_url"`
+	Model               string `json:"model"`
+	APIKey              string `json:"api_key,omitempty"`
+	TimeoutSeconds      int    `json:"timeout_seconds"`
+	AllowModelSelection bool   `json:"allow_model_selection"`
+	SystemPrompt        string `json:"system_prompt"`
 }
 
 func Defaults() Config {
@@ -184,7 +190,8 @@ func Defaults() Config {
 		},
 		AIAssistant: AIAssistantConfig{
 			Enabled:   true,
-			BrandName: "RoCRAFTERO AI Assistant", Owner: "RoCRAFTERO Corp", Provider: "stub",
+			BrandName: "RoCRAFTERO AI Assistant", Owner: "RoCRAFTERO Corp", Provider: "ollama",
+			BaseURL: "http://127.0.0.1:11434", TimeoutSeconds: 120, AllowModelSelection: true,
 			SystemPrompt: `You are the RoCRAFTERO AI Assistant, the official assistant for our products and services.
 You are exclusive of our fictional community-run brand and company "Answer".
 Respond clearly, directly, and helpfully based solely on the Product Information provided.
@@ -216,6 +223,18 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("DB_DRIVER"); v != "" {
 		cfg.Database.Driver = v
+	}
+	if v := os.Getenv("AI_ASSISTANT_PROVIDER"); v != "" {
+		cfg.AIAssistant.Provider = v
+	}
+	if v := os.Getenv("AI_ASSISTANT_BASE_URL"); v != "" {
+		cfg.AIAssistant.BaseURL = v
+	}
+	if v := os.Getenv("AI_ASSISTANT_MODEL"); v != "" {
+		cfg.AIAssistant.Model = v
+	}
+	if v := os.Getenv("AI_ASSISTANT_API_KEY"); v != "" {
+		cfg.AIAssistant.APIKey = v
 	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
@@ -538,6 +557,36 @@ func (c *Config) Validate() error {
 	if c.AIAssistant.BrandName == "" {
 		c.AIAssistant.BrandName = "RoCRAFTERO AI Assistant"
 	}
+	c.AIAssistant.Provider = strings.ToLower(strings.TrimSpace(c.AIAssistant.Provider))
+	if c.AIAssistant.Provider == "" {
+		c.AIAssistant.Provider = "ollama"
+	}
+	switch c.AIAssistant.Provider {
+	case "ollama", "openai-compatible", "stub":
+	default:
+		return fmt.Errorf("ai_assistant.provider must be one of: ollama, openai-compatible, stub")
+	}
+	if c.AIAssistant.BaseURL == "" {
+		if c.AIAssistant.Provider == "ollama" {
+			c.AIAssistant.BaseURL = "http://127.0.0.1:11434"
+		} else if c.AIAssistant.Provider == "openai-compatible" {
+			return fmt.Errorf("ai_assistant.base_url is required for the openai-compatible provider")
+		}
+	}
+	if c.AIAssistant.Provider != "stub" {
+		parsed, err := url.ParseRequestURI(strings.TrimSpace(c.AIAssistant.BaseURL))
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("ai_assistant.base_url must be an absolute http(s) URL without embedded credentials")
+		}
+		c.AIAssistant.BaseURL = strings.TrimRight(parsed.String(), "/")
+	}
+	if c.AIAssistant.TimeoutSeconds <= 0 {
+		c.AIAssistant.TimeoutSeconds = 120
+	}
+	if c.AIAssistant.TimeoutSeconds > 600 {
+		return fmt.Errorf("ai_assistant.timeout_seconds must not exceed 600")
+	}
+	c.AIAssistant.Model = strings.TrimSpace(c.AIAssistant.Model)
 	return nil
 }
 
